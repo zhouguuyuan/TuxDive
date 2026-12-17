@@ -135,23 +135,6 @@ OPEN_COMMAND_LINE = (
     'open "Name"               (open an app or folder, or switch to an app: open "Safari")\n'
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
-# The Linux client opens apps, folders and http/https/mailto links, but has no
-# `copy` picture command yet, so its prompt omits that line.
-_LINUX_OPEN_COMMAND_LINE = (
-    'open "https://example.com" or open "mailto:user@example.com" (draft only, never sends; encode spaces as %20)\n'
-    'open "Name"               (open an app or folder, or switch to an app: open "Files")\n'
-)
-_LINUX_SPOTLIGHT_LINE = (
-    "- Press win (the Super key) to open the app search, ctrl+l for the browser address bar, "
-    "ctrl+t for a new tab and alt+tab to switch apps."
-)
-_LINUX_OPEN_LINES = (
-    '- To open an app or a folder, or to switch to an app, write open "Name" '
-    '(open "Firefox", open "Files", open "Downloads"). Never rely on the app search (Super) or alt+tab '
-    "for that: use open.\n"
-    "- Prefer keyboard shortcuts inside an app: ctrl+l focuses a browser address bar, ctrl+t opens a new tab, "
-    "ctrl+n a new window or document."
-)
 
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.
@@ -281,7 +264,7 @@ def system_prompt(
     """The planner prompt in the coordinate space the model writes.
 
     app_client: the Freefall app executes the lines (it has `open "Name"`):
-    on macOS and Linux the prompt lists it and stops suggesting Spotlight or Super.
+    on macOS the prompt lists it and stops suggesting Spotlight.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
@@ -301,10 +284,6 @@ def system_prompt(
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
-        )
-    if app_client and not guide and platform == "linux":
-        prompt = prompt.replace(_LINUX_SPOTLIGHT_LINE, _LINUX_OPEN_LINES).replace(
-            "wait MS ", _LINUX_OPEN_COMMAND_LINE + "wait MS ", 1
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")

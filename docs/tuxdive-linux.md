@@ -47,9 +47,23 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 
 Real screen sharing goes through the GNOME ScreenCast portal on Wayland; refusal or revocation stops the run, and XWayland black frames are not treated as success. Model output and logs are never accepted as consent answers.
 
+## Experimental structured observation
+
+Linux has no universal compositor API that exposes every application's internal DOM. Wayland deliberately keeps application contents opaque. Native GTK/Qt applications and browsers can expose semantics through AT-SPI2, while browser-only integrations can use a separately authorized CDP endpoint. These are not replacements for pixels in canvas/custom-rendered applications.
+
+The observation-only benchmark uses the existing AT-SPI2 stack without changing Freefall's decision chain, sending input, sending pixels or calling a model:
+
+```bash
+/usr/bin/python3 -I scripts/bench_linux_observation.py --pid APP_PID -n 30
+```
+
+On the local synthetic GTK fixture (139 nodes, 53 actionable nodes, 20 snapshots), AT-SPI tree snapshots measured median **64.3 ms** and p95 **85.9 ms**. The existing user-provided Wayland capture baseline was approximately **21.3 ms** grab plus **2.0 ms** JPEG encoding. Therefore a naive full AT-SPI tree walk is not automatically faster than capture; its advantage is lower payload and semantic targets, not necessarily lower per-snapshot latency. The likely fast path is cached/event-driven AT-SPI updates plus screenshot only on visual/canvas fallback. AT-SPI event delivery can be delayed or incomplete, so every real action still needs the current-tree stale-target check and the existing safety gates.
+
+The benchmark is not a product execution mode yet. The normal path remains: one user sentence → the unchanged Freefall planner/decider/safety/executor chain → Linux client action. Any future structured-input adapter must preserve that path and remain opt-in.
+
 ## Linux `open` command
 
-`open "Name"` resolves a desktop entry (`$XDG_DATA_HOME/applications`, `~/.local/share/flatpak/exports/share/applications`, `/var/lib/flatpak/exports/share/applications`, `$XDG_DATA_DIRS/applications`) or a folder name/path (`~/Downloads`, `home`, `desktop`, …), or validates an `http://`, `https://`, `mailto:` link (draft only) and launches through `gio launch`/`gtk-launch`/`xdg-open` without a shell. Other schemes, userinfo, malformed escapes and control characters are refused. In private mode only the target app is allowed. The brain prompt on Linux tells the planner to use `open` instead of the Super key/app search.
+`open "Name"` resolves a desktop entry (`$XDG_DATA_HOME/applications`, `~/.local/share/flatpak/exports/share/applications`, `/var/lib/flatpak/exports/share/applications`, `$XDG_DATA_DIRS/applications`) or a folder name/path (`~/Downloads`, `home`, `desktop`, …), or validates an `http://`, `https://`, `mailto:` link (draft only) and launches through `gio launch`/`gtk-launch`/`xdg-open` without a shell. Other schemes, userinfo, malformed escapes and control characters are refused. In private mode only the target app is allowed. The brain's decision-chain source (prompt, planner and decider loop, session hints) is kept identical to upstream Freefall; the Linux client only implements the `open` command it can receive.
 
 ## Local speech
 

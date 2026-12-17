@@ -89,20 +89,6 @@ def test_desktop_roles(monkeypatch):
     assert seen == ["agentos-superior"] + ["agentos-subordinate"] * 3
 
 
-def test_linux_prompt_prefers_open_over_super(monkeypatch):
-    from freefall.brain.prompt import system_prompt
-
-    linux = system_prompt(platform="linux", app_client=True)
-    assert 'open "Name"' in linux
-    assert 'open "Firefox"' in linux
-    assert "Press win (the Super key)" not in linux
-    assert "copy X Y W H" not in linux
-    mac = system_prompt(platform="macos", app_client=True)
-    assert "Press win (the Super key)" not in mac
-    plain = system_prompt(platform="linux", app_client=False)
-    assert '- To open an app or a folder, or to switch to an app, write open "Name"' not in plain
-
-
 def test_desktop_status_reports_without_touching_the_network(monkeypatch):
     from freefall import desktop
 
