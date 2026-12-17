@@ -104,10 +104,20 @@ venv:
 	@if [ ! -x $(PY) ]; then if command -v uv >/dev/null 2>&1; then uv venv --quiet --python ">=3.11" .venv; else python3 -m venv .venv; fi; fi
 	@if command -v uv >/dev/null 2>&1; then uv pip install --quiet --python $(PY) -e '.[dev]'; else $(PY) -m pip install --quiet --disable-pip-version-check -e '.[dev]'; fi
 
-.PHONY: linux-portal
+.PHONY: linux-portal linux-desktop
 linux-portal: venv
 	cargo build --locked --release --manifest-path $(CLIENTS) -p freefall-linux --bin freefall-portal --features pipewire
 	install -m 755 "$${CARGO_TARGET_DIR:-clients/target}/release/freefall-portal" .venv/bin/freefall-portal
+
+.PHONY: linux-app
+linux-app: linux-portal
+	cargo build --locked --release --manifest-path $(CLIENTS) -p freefall-linux --bin tuxdive-session --features pipewire
+	install -m 755 "$${CARGO_TARGET_DIR:-clients/target}/release/tuxdive-session" .venv/bin/tuxdive-session
+	install -m 755 scripts/tuxdive.py .venv/bin/tuxdive
+
+.PHONY: linux-desktop
+linux-desktop: linux-app
+	scripts/install-tuxdive-desktop.sh
 
 test-all: test-brain test-macos test-clients
 

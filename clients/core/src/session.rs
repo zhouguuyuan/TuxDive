@@ -144,6 +144,7 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    pub confirmation: Option<crate::consent::Ask>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +176,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirmation: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -427,7 +429,15 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else if let Some(ask) = self.confirmation.as_mut() {
+                    let yes = ask(&r.summary).as_deref() == Some("yes");
+                    let decision = self.poll_user()?;
+                    yes && decision == Decision::Ignore && !self.stopped
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -630,19 +640,31 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
-        let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
+    /// that app (`Notepad` is `notepad.exe`, `Calculator.app` is
+    /// `Calculator`). The backend resolves the target (dry-run reports its
+    /// kind without launching anything) or refuses when it has no launcher.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
+        let app = |s: &str| {
+            s.trim()
+                .to_lowercase()
+                .trim_end_matches(".exe")
+                .trim_end_matches(".app")
+                .to_string()
+        };
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
         {
             return Err("off_target_app".into());
         }
+        let opened = self.b.input.open(name, self.cfg.mode)?;
         if self.cfg.mode == Mode::DryRun {
-            return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+            return Ok(json!({ "via": "dry-run", "planned": ["open"], "open": opened.kind }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let mut observed = json!({ "via": opened.via, "open": opened.kind });
+        if let Some(app) = opened.opened_app {
+            observed["opened_app"] = json!(app);
+        }
+        Ok(observed)
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

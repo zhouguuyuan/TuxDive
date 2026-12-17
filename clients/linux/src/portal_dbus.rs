@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use zbus::blocking::Connection;
@@ -407,11 +407,80 @@ impl Capture for PortalCapture {
 /// compositor's dialog).
 pub struct RemoteInput {
     session: Rc<PortalSession>,
+    held: Held,
 }
 
 impl RemoteInput {
     pub fn new(session: Rc<PortalSession>) -> Self {
-        RemoteInput { session }
+        RemoteInput {
+            session,
+            held: Held::default(),
+        }
+    }
+
+    fn run_op(&mut self, op: &Op) -> Result<(), String> {
+        let s = &self.session;
+        let handle = ObjectPath::from(&s.handle);
+        let origin = s.stream.position.unwrap_or([0, 0]);
+        match op {
+            Op::Motion { x, y } => s.notify(
+                "NotifyPointerMotionAbsolute",
+                &(
+                    &handle,
+                    Options::new(),
+                    s.stream.node,
+                    x - origin[0] as f64,
+                    y - origin[1] as f64,
+                ),
+            ),
+            Op::Button { button, press } => s.notify(
+                "NotifyPointerButton",
+                &(&handle, Options::new(), keysyms::evdev_button(*button), *press as u32),
+            ),
+            Op::Scroll { x_button, count } => {
+                let axis: u32 = if *x_button >= 6 { 1 } else { 0 };
+                let steps = if *x_button == 4 || *x_button == 6 {
+                    -(*count as i32)
+                } else {
+                    *count as i32
+                };
+                s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))
+            }
+            Op::Key { keysym, press } => s.notify(
+                "NotifyKeyboardKeysym",
+                &(&handle, Options::new(), *keysym as i32, *press as u32),
+            ),
+            Op::Sleep { ms } => {
+                std::thread::sleep(std::time::Duration::from_millis(*ms));
+                Ok(())
+            }
+        }
+    }
+
+    fn run_ops(&mut self, ops: &[Op]) -> Result<(), String> {
+        for op in ops {
+            self.run_op(op)?;
+        }
+        Ok(())
+    }
+
+    fn release_with(&mut self, back: bool) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        let events = if back {
+            self.held.let_go_events()
+        } else {
+            self.held.release_events()
+        };
+        for event in &events {
+            let ops = input::ops(std::slice::from_ref(event))?;
+            self.run_ops(&ops)?;
+            self.held.apply(event);
+        }
+        self.held.clear();
+        Ok(names)
     }
 }
 
@@ -429,42 +498,41 @@ impl Input for RemoteInput {
         if mode != Mode::Drive {
             return input::ElementsOnly.post(events, mode, target);
         }
-        let s = &self.session;
-        let handle = ObjectPath::from(&s.handle);
-        let origin = s.stream.position.unwrap_or([0, 0]);
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => s.notify(
-                    "NotifyPointerMotionAbsolute",
-                    &(
-                        &handle,
-                        Options::new(),
-                        s.stream.node,
-                        x - origin[0] as f64,
-                        y - origin[1] as f64,
-                    ),
-                )?,
-                Op::Button { button, press } => s.notify(
-                    "NotifyPointerButton",
-                    &(&handle, Options::new(), keysyms::evdev_button(button), press as u32),
-                )?,
-                Op::Scroll { x_button, count } => {
-                    let axis: u32 = if x_button >= 6 { 1 } else { 0 };
-                    let steps = if x_button == 4 || x_button == 6 {
-                        -(count as i32)
-                    } else {
-                        count as i32
-                    };
-                    s.notify("NotifyPointerAxisDiscrete", &(&handle, Options::new(), axis, steps))?
+        let mut planned = Vec::with_capacity(events.len());
+        for event in events {
+            planned.push((event, input::ops(std::slice::from_ref(event))?));
+        }
+        for (event, ops) in planned {
+            for (i, op) in ops.iter().enumerate() {
+                if let Err(err) = self.run_op(op) {
+                    // The failed portal call is not known to have reached
+                    // the compositor; undo only completed operations.
+                    let _ = self.run_ops(&input::inverse_ops(&ops[..i]));
+                    let _ = self.let_go();
+                    return Err(err);
                 }
-                Op::Key { keysym, press } => s.notify(
-                    "NotifyKeyboardKeysym",
-                    &(&handle, Options::new(), keysym as i32, press as u32),
-                )?,
-                Op::Sleep { ms } => std::thread::sleep(std::time::Duration::from_millis(ms)),
             }
+            self.held.apply(event);
         }
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release_with(false)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_with(true)
+    }
+    fn open(&mut self, name: &str, mode: Mode) -> Result<freefall_client_core::backend::Opened, String> {
+        if mode != Mode::Drive {
+            return input::ElementsOnly.open(name, mode);
+        }
+        crate::launch::open(name, mode)
     }
 }
 
@@ -472,7 +540,7 @@ impl Input for RemoteInput {
 
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
 /// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     // An unsandboxed client must name an app id on the bus before it can bind
@@ -509,7 +577,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
         .map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
     // Only a shortcut the compositor bound to real keys can stop the agent.
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-    monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
+    let trigger = monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
     let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
         .destination(DESTINATION)
         .map_err(e)?
@@ -543,7 +611,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String>
             }
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
-    Ok(())
+    Ok(trigger)
 }
 
 #[cfg(test)]

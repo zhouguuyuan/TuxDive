@@ -1,0 +1,115 @@
+"""GTK 启动的独占 Brain；不复用其他进程的默认端口。"""
+
+import asyncio
+import json
+import os
+import sys
+from contextlib import aclosing
+
+from .config import Config
+from .providers.orchestra import DECIDER, PLANNER, gateway
+
+
+def desktop_config(demo=False):
+    return Config(
+        provider="fake:demo" if demo else PLANNER,
+        decider="local" if demo else DECIDER,
+        stt="off",
+        grounder="",
+        confirmations=True,
+    )
+
+
+async def brain(demo):
+    from .cli import exit_with_app
+    from .server import Hub, listen, take_owner_token, ws_logger
+
+    token = take_owner_token()
+    if not token:
+        raise RuntimeError("需要从 TuxDive 启动")
+    exit_with_app()
+    if not demo:
+        os.environ["TUXDIVE_ORCHESTRA_URL"] = gateway().removesuffix("/v1")
+    cfg = desktop_config(demo)
+    hub = Hub(cfg, owner_token=token)
+    async with listen(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None], logger=ws_logger()) as server:
+        port = server.sockets[0].getsockname()[1]
+        print(json.dumps(dict(port=port, planner=cfg.provider, decider=cfg.decider)), flush=True)
+        await asyncio.Future()
+
+
+def _orchestra_models(url):
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url + "/models", headers={"accept": "application/json"})
+    with opener.open(request, timeout=2) as response:
+        data = json.load(response)
+    return [str(item["id"]) for item in data.get("data", []) if isinstance(item, dict) and item.get("id")]
+
+
+def status():
+    """Local diagnostics for the GTK app: no screen, microphone or model call."""
+    from . import __version__
+    from .audio import local_speech
+
+    info = {
+        "version": __version__,
+        "planner": PLANNER,
+        "decider": DECIDER,
+        "orchestra": {"url": None, "models": [], "error": None},
+        "speech": {"python_supported": None, "runtime": None, "models": {}, "error": None},
+    }
+    try:
+        url = gateway()
+        info["orchestra"]["url"] = url
+        try:
+            info["orchestra"]["models"] = _orchestra_models(url)
+        except Exception as exc:
+            info["orchestra"]["error"] = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:
+        info["orchestra"]["error"] = str(exc)
+    try:
+        info["speech"] = {
+            "python_supported": bool(local_speech.python_supported()),
+            "runtime": bool(local_speech.runtime_available()),
+            "models": {spec: bool(local_speech.installed(spec)) for spec in local_speech.MODELS},
+            "error": None,
+        }
+    except Exception as exc:
+        info["speech"]["error"] = f"{type(exc).__name__}: {exc}"
+    return info
+
+
+async def dictate(spec):
+    from .audio.local_speech import is_local, problem
+    from .audio.sources import mic_chunks
+    from .audio.stt import make_stt
+
+    if not is_local(spec):
+        raise ValueError("仅允许已安装的本地语音模型")
+    if why := problem(spec):
+        raise RuntimeError(why)
+    stt = make_stt(spec, Config(stt=spec))
+    pcm = bytearray()
+    async with asyncio.timeout(12), aclosing(mic_chunks()) as chunks:
+        async for data, rate in chunks:
+            pcm.extend(data)
+            if len(pcm) >= 2 * rate * 8:
+                break
+    return await stt.transcribe(bytes(pcm), rate)
+
+
+if __name__ == "__main__":
+    try:
+        match sys.argv[1:]:
+            case ["dictate", model]:
+                print(asyncio.run(dictate(model)))
+            case ["brain"] | ["demo"]:
+                asyncio.run(brain(sys.argv[1] == "demo"))
+            case ["status"]:
+                print(json.dumps(status(), ensure_ascii=False, indent=1))
+            case _:
+                raise ValueError("需要 brain、demo、status 或 dictate MODEL")
+    except Exception as exc:
+        sys.exit(str(exc) or type(exc).__name__)

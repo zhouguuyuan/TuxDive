@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Opened};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -108,6 +108,8 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// `open "name"` calls that reached the backend, with their mode.
+    pub opened: Rc<RefCell<Vec<(Mode, String)>>>,
 }
 
 impl Input for FakeInput {
@@ -150,6 +152,24 @@ impl Input for FakeInput {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
     }
+    fn open(&mut self, name: &str, mode: Mode) -> Result<Opened, String> {
+        self.opened.borrow_mut().push((mode, name.to_string()));
+        let low = name.trim().to_ascii_lowercase();
+        let kind = if low.starts_with("mailto:") {
+            "draft"
+        } else if low.starts_with("http://") || low.starts_with("https://") {
+            "url"
+        } else if low.starts_with('/') || low.starts_with("~/") || low == "~" {
+            "folder"
+        } else {
+            "app"
+        };
+        Ok(Opened {
+            via: "fake",
+            kind,
+            opened_app: None,
+        })
+    }
 }
 
 impl FakeInput {
@@ -184,6 +204,7 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub opened: Rc<RefCell<Vec<(Mode, String)>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -212,6 +233,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        opened: input.opened.clone(),
         alive: probe.alive.clone(),
     };
     (

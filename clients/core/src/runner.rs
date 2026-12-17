@@ -202,8 +202,20 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_interactive(client_name, a, backends, hooks, output, None)
+}
+
+/// App-only entry. Headless launches have no interactive approval channel.
+pub fn run_interactive(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
     mut output: impl FnMut(String),
+    confirm: Option<consent::Ask>,
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
@@ -214,7 +226,13 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
+    if confirm.is_some() && (!verified || hooks.consent.is_none() || a.yes) {
+        return Err("interactive sessions need owner authentication and a sharing prompt".into());
+    }
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive {
+        return Err("drive requires a supported app input backend".into());
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -235,6 +253,7 @@ pub fn run_with_output(
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
+    c.confirmation = confirm;
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
@@ -259,6 +278,10 @@ pub fn run_with_output(
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
     }
+    c.poll_user()?;
+    if c.stopped() {
+        return Err("stopped before capture".into());
+    }
     let sent = c.capture_once()?;
     for line in log_lines("capture", c.log.drain(..)) {
         output(line);
@@ -266,11 +289,14 @@ pub fn run_with_output(
     if !sent {
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
+        if c.confirmation.is_some() {
+            return Err("first capture sent no frame".into());
+        }
         output("first capture sent no frame".into());
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -282,11 +308,12 @@ pub fn run_with_output(
             r.error.as_deref().unwrap_or_default()
         ));
     }
-    for s in &c.said {
-        output(format!("say: {s}"));
-    }
     if c.stopped() {
-        output("stopped: Esc pressed twice".into());
+        output(if c.confirmation.is_some() {
+            "stopped: user stop or monitor disconnected".into()
+        } else {
+            "stopped: Esc pressed twice".into()
+        });
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -330,6 +357,7 @@ fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    mut output: impl FnMut(String),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
@@ -346,6 +374,8 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
+            Some(BrainEvent::Label(l)) => output(format!("status: {}", l.label)),
+            Some(BrainEvent::Say(s)) => output(format!("say: {}", s.text)),
             Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
                 "done" => return Ok(()),
                 "stopped" => return Err("task stopped".into()),
@@ -373,6 +403,65 @@ fn wait_for_task<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_confirmation_needs_an_explicit_yes_and_a_live_monitor() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+        for (answer, stop, approved) in [
+            (Some("yes"), false, true),
+            (Some("no"), false, false),
+            (None, false, false),
+            (Some(""), false, false),
+            (Some("yes"), true, false),
+        ] {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("test"), transport, fakes::backends(None).0);
+            let timeout = Duration::from_secs(1);
+            let created = json!({"session":"s_1","brain":"test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(timeout).unwrap();
+            brain.recv(timeout).unwrap();
+            c.confirmation = Some(Box::new(move |text| {
+                assert_eq!(text, "send it");
+                answer.map(String::from)
+            }));
+            c.set_user_monitor(Box::new(move || {
+                if stop {
+                    vec![
+                        UserEvent {
+                            kind: UserEventKind::KeyDown { escape: true },
+                            tag: 0,
+                            t: 1.0
+                        };
+                        2
+                    ]
+                } else {
+                    vec![]
+                }
+            }));
+            let request = json!({"confirm_id":"k_1","summary":"send it","countdown_s":60.0});
+            brain
+                .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.1, 2, &request))
+                .unwrap();
+            c.pump(timeout).unwrap();
+            loop {
+                let Some(Incoming::Text(msg)) = brain.recv(timeout).unwrap() else {
+                    panic!("no reply")
+                };
+                let msg: Value = serde_json::from_str(&msg).unwrap();
+                if msg["type"] == ev::CONFIRM_REPLY {
+                    assert_eq!(msg["data"]["confirm_id"], "k_1");
+                    assert_eq!(msg["data"]["approved"], approved);
+                    break;
+                }
+            }
+        }
+    }
 
     #[test]
     fn log_lines_prefix_each_line_and_count_repeats() {
@@ -703,7 +792,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), |_| {});
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -739,7 +828,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), |_| {});
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);

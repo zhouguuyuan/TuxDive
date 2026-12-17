@@ -106,6 +106,8 @@ make linux-portal
 
 `doctor` does not open the picker. For each capture session leave `--capture-backend auto --display 0` and select one monitor in the desktop dialog. The benchmark and offline demo do not upload frames; dry-run with a hosted model still sends the shared screen to that model. Stop sharing in the desktop UI or exit the command. Restart the session after revocation or a resolution change. There is no fallback to XWayland, and `--exclude-app` is refused on Linux. For private window sharing use the [Rust client](clients/README.md#linux-client).
 
+**TuxDive GTK front end (Linux).** This repository also carries a Linux port with a GTK 4 front end, local Orchestra Super/Sub planning, local speech and the Linux `open` command. See [docs/tuxdive-linux.md](docs/tuxdive-linux.md) for build, run, modes, safety limits and what is not yet verified.
+
 For an interactive local check, run `FREEFALL_TEST_WAYLAND=1 .venv/bin/python -m pytest -s tests/test_portal_capture.py::test_real_wayland`, select a monitor and move a window on it for five seconds. The test checks for nonblack pixels and scene changes without saving or uploading frames.
 
 To try the offline demo with a simulated screen, use two terminals. Start with no other Freefall brain running.

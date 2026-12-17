@@ -50,6 +50,15 @@ pub trait Accessibility {
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
 }
 
+/// What `open "name"` resolved to: an app, folder, link or mail draft.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    pub via: &'static str,
+    pub kind: &'static str,
+    /// The app's display name when the session opened an app in drive mode.
+    pub opened_app: Option<String>,
+}
+
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
@@ -80,6 +89,12 @@ pub trait Input {
     /// fire. Backends that hold a button override it.
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
+    }
+    /// `open "name"`: open an app or folder, or a validated http, https or
+    /// mailto link. Dry-run resolves the target and reports its kind without
+    /// launching anything. Clients without a launcher refuse.
+    fn open(&mut self, _name: &str, _mode: Mode) -> Result<Opened, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
     }
 }
 

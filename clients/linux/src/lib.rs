@@ -32,6 +32,7 @@ pub mod ax;
 pub mod display;
 pub mod input;
 pub mod keysyms;
+pub mod launch;
 pub mod monitor;
 pub mod pixels;
 pub mod portal;
@@ -87,6 +88,7 @@ pub struct Real {
     /// Why no monitor started; folded into the "needs a way to stop" refusal
     /// so a portal error (for example "An app id is required") is visible.
     pub monitor_error: Option<String>,
+    pub stop_shortcut: Option<String>,
 }
 
 /// Acting modes need a way for the user to stop the agent.
@@ -292,6 +294,7 @@ mod linux {
                         probe: Box::new(ProcProbe),
                     },
                     target,
+                    stop_shortcut: monitor.as_ref().map(|_| "Esc × 2".into()),
                     monitor,
                     monitor_error,
                 })
@@ -313,11 +316,12 @@ mod linux {
                     Box::new(input::ElementsOnly)
                 };
                 // No bound stop shortcut means no monitor: acting modes are refused.
-                let (monitor, monitor_error) = match portal_dbus::start_shortcut_monitor(tx) {
-                    Ok(()) => (Some(monitor), None),
-                    Err(err) => (None, Some(err)),
+                let (monitor, monitor_error, stop_shortcut) = match portal_dbus::start_shortcut_monitor(tx) {
+                    Ok(trigger) => (Some(monitor), None, Some(trigger)),
+                    Err(err) => (None, Some(err), None),
                 };
                 Ok(Real {
+                    stop_shortcut,
                     backends: Backends {
                         capture: Box::new(capture),
                         ax: ax_backend(atspi),

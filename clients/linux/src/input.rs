@@ -6,7 +6,7 @@
 //! posts system input through XTest (X11) or the RemoteDesktop portal
 //! (Wayland); both use the operations below.
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Input, Opened};
 use freefall_client_core::lines::Button;
 use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::TargetBinding;
@@ -78,6 +78,25 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
     Ok(out)
 }
 
+/// Releases for the keys and buttons pressed by a batch that failed part
+/// way through: the session only knows the holds of completed events.
+pub fn inverse_ops(done: &[Op]) -> Vec<Op> {
+    done.iter()
+        .rev()
+        .filter_map(|op| match op {
+            Op::Button { button, press: true } => Some(Op::Button {
+                button: *button,
+                press: false,
+            }),
+            Op::Key { keysym, press: true } => Some(Op::Key {
+                keysym: *keysym,
+                press: false,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts on elements only (press #N, type #N, focus #N); pointer and keys need drive mode";
 
 /// Background and dry-run input: posts nothing. Drive mode gets a real backend.
@@ -98,6 +117,9 @@ impl Input for ElementsOnly {
             Mode::Drive => Err("bad_command: drive mode was not set up for this session".into()),
             Mode::DryRun | Mode::Guide => Err("bad_command: this mode posts nothing".into()),
         }
+    }
+    fn open(&mut self, name: &str, mode: Mode) -> Result<Opened, String> {
+        crate::launch::open(name, mode)
     }
 }
 
@@ -183,6 +205,38 @@ mod tests {
         );
         assert!(ops(&[PlannedEvent::KeyDown { key: "hyper".into() }]).is_err());
         assert!(ops(&[PlannedEvent::Unicode { text: "\u{7}".into() }]).is_err());
+    }
+
+    #[test]
+    fn inverse_ops_release_presses_in_reverse() {
+        let done = vec![
+            Op::Key {
+                keysym: 0xffe3,
+                press: true,
+            },
+            Op::Motion { x: 1.0, y: 2.0 },
+            Op::Button {
+                button: Button::Left,
+                press: true,
+            },
+            Op::Key {
+                keysym: 0x61,
+                press: false,
+            },
+        ];
+        assert_eq!(
+            inverse_ops(&done),
+            vec![
+                Op::Button {
+                    button: Button::Left,
+                    press: false
+                },
+                Op::Key {
+                    keysym: 0xffe3,
+                    press: false
+                },
+            ]
+        );
     }
 
     #[test]

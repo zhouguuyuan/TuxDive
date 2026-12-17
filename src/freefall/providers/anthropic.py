@@ -42,6 +42,9 @@ class AnthropicProvider:
         self.base_url = base_url
         self.timing = StreamTiming()
 
+    def auth_headers(self, key: str) -> dict[str, str]:
+        return {"x-api-key": key}
+
     async def stream(
         self,
         messages: list[Message],
@@ -53,7 +56,7 @@ class AnthropicProvider:
         if not self._key:
             raise ProviderError("no Anthropic API key (set ANTHROPIC_API_KEY)")
         self.timing = StreamTiming()
-        headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
+        headers = {**self.auth_headers(self._key), "anthropic-version": API_VERSION, "content-type": "application/json"}
         payload = build_payload(self.model, messages, images, max_tokens)
         async for ev in sse_json(
             f"{self.base_url}/messages",
