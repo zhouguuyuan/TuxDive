@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "freefall"
 version = "0.3.0"
-description = "Open-source, model-agnostic voice-and-screen computer-use agent for macOS, with an experimental Windows CLI"
+description = "Open-source, model-agnostic voice-and-screen computer-use agent for macOS, with preview Windows and Linux clients"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ authors = [{ name = "Freefall contributors" }]
 classifiers = [
   "Operating System :: MacOS :: MacOS X",
   "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "License :: OSI Approved :: MIT License",
 ]

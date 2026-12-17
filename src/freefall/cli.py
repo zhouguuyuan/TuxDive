@@ -162,16 +162,41 @@ def _vendor_has_key(cfg: Config, spec: str) -> bool:
 
 
 # ---------------------------------------------------------------------- doctor
+def _microphone_row() -> tuple[str, str, str]:
+    """Probe the default input format used by --voice without opening the microphone."""
+    try:
+        import sounddevice
+    except ImportError:
+        return ("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'")
+    except Exception:  # PortAudio missing or broken; doctor must still finish.
+        return ("Microphone", "unavailable", "--voice could not load PortAudio")
+    try:
+        # Query the same format as mic_chunks without starting a recording.
+        _call_with_timeout(
+            lambda: sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16"),
+            _MIC_QUERY_TIMEOUT_S,
+        )
+    except TimeoutError:
+        return (
+            "Microphone",
+            "unverified",
+            f"--voice: the default input did not answer the 16 kHz mono PCM16 query"
+            f" within {_MIC_QUERY_TIMEOUT_S:g} s (audio driver stuck?)",
+        )
+    except Exception:
+        return ("Microphone", "unavailable", "--voice needs a default input supporting 16 kHz mono PCM16")
+    return ("Microphone", "ok", "--voice (default input supports 16 kHz mono PCM16)")
+
+
 def _perm_checks_windows() -> list[tuple[str, str, str]]:
     """Windows has no TCC-style permission prompts; report what applies."""
-    rows = []
     try:
         import ctypes
 
         elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         elevated = False
-    rows.append(("Screen capture", "ok", "capture (no permission prompt on Windows)"))
+    rows = [("Screen capture", "ok", "capture (no permission prompt on Windows)")]
     rows.append(
         (
             "Input injection",
@@ -179,33 +204,30 @@ def _perm_checks_windows() -> list[tuple[str, str, str]]:
             "--live" + ("" if elevated else " (elevated targets need running as administrator)"),
         )
     )
-    try:
-        import sounddevice
-    except ImportError:
-        rows.append(("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'"))
-    except Exception:  # PortAudio missing or broken; doctor must still finish.
-        rows.append(("Microphone", "unavailable", "--voice could not load PortAudio"))
-    else:
-        try:
-            # Query the same format as mic_chunks without starting a recording.
-            _call_with_timeout(
-                lambda: sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16"),
-                _MIC_QUERY_TIMEOUT_S,
-            )
-        except TimeoutError:
-            rows.append(
-                (
-                    "Microphone",
-                    "unverified",
-                    f"--voice: the default input did not answer the 16 kHz mono PCM16 query"
-                    f" within {_MIC_QUERY_TIMEOUT_S:g} s (audio driver stuck?)",
-                )
-            )
-        except Exception:
-            rows.append(("Microphone", "unavailable", "--voice needs a default input supporting 16 kHz mono PCM16"))
-        else:
-            rows.append(("Microphone", "ok", "--voice (default input supports 16 kHz mono PCM16)"))
+    rows.append(_microphone_row())
     return rows
+
+
+def _perm_checks_linux() -> list[tuple[str, str, str]]:
+    """Linux has no TCC prompts; report the X11/Wayland and CLI limits honestly."""
+    from .capture.displays import linux_display_server
+
+    server = linux_display_server()
+    if server == "x11":
+        capture = ("Screen capture", "ok", "X11 capture via mss")
+    elif server == "wayland":
+        capture = (
+            "Screen capture",
+            "unavailable",
+            "Wayland: the Python CLI is X11-only; use the freefall-linux client or Freefall AppImage",
+        )
+    else:
+        capture = ("Screen capture", "unavailable", "no X11 DISPLAY or Wayland session found")
+    return [
+        capture,
+        ("Input injection", "unavailable", "Python CLI is dry-run only on Linux; use freefall-linux for live input"),
+        _microphone_row(),
+    ]
 
 
 # A stuck audio driver can block PortAudio's format query forever; doctor gives up after this.
@@ -271,6 +293,8 @@ def _perm_checks_macos() -> list[tuple[str, str, str]]:
 def _perm_checks() -> list[tuple[str, str, str]]:
     if sys.platform == "win32":
         return _perm_checks_windows()
+    if sys.platform.startswith("linux"):
+        return _perm_checks_linux()
     return _perm_checks_macos()
 
 
@@ -778,7 +802,7 @@ def cmd_doctor(args) -> int:
         from .capture.displays import cursor_position, list_displays
 
         print("\nDisplays:")
-        unit = "px" if sys.platform == "win32" else "pt"
+        unit = "pt" if sys.platform == "darwin" else "px"
         for d in list_displays():
             main = " main" if d.is_main else ""
             print(
@@ -820,14 +844,14 @@ def cmd_doctor(args) -> int:
             print_report(line.strip(), rest="  ")
     print()
     print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
-    selection = (None, None) if sys.platform == "win32" else app_selection()
+    selection = (None, None) if sys.platform != "darwin" else app_selection()
     for line in selected_key_report(cfg, *selection):
         print_report(line, rest="  ")
     brain_up = _port_open("127.0.0.1", 8765)
-    if sys.platform == "win32":
-        how = "start with freefall serve"
-    else:
+    if sys.platform == "darwin":
         how = "Freefall.app starts one by itself; by hand: freefall serve"
+    else:
+        how = "start with freefall serve"
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
     failed_pings = []
     if args.ping:
@@ -966,7 +990,7 @@ async def _run_async(args, cfg: Config) -> int:
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
         on_capture_lost=capture_lost,
     )
-    unit = "px" if sys.platform == "win32" else "pt"
+    unit = "pt" if sys.platform == "darwin" else "px"
     out(
         f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
@@ -999,7 +1023,7 @@ async def _run_async(args, cfg: Config) -> int:
         killswitch=killswitch,
         printer=out,
         cursor=cursor_position,
-        ax_chain=None if sys.platform == "win32" else element_chain,
+        ax_chain=element_chain if sys.platform == "darwin" else None,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
@@ -1017,7 +1041,11 @@ async def _run_async(args, cfg: Config) -> int:
     )
 
     monitor = None
-    if not args.no_tap:
+    if not args.no_tap and sys.platform.startswith("linux"):
+        # Dry-run only: Linux live input and the stop monitor live in the Rust
+        # freefall-linux client; the Python CLI has no Linux input tap.
+        out("note: Linux input monitor is off in the Python CLI (dry-run only; the freefall-linux client has it)")
+    elif not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
@@ -1250,6 +1278,13 @@ def cmd_run(args) -> int:
             return 2
         if sys.platform == "win32" and args.no_tap:
             print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
+            return 2
+        if sys.platform.startswith("linux"):
+            print(
+                "refusing --live: live input on Linux is provided by the freefall-linux client "
+                "(X11 and Wayland); the Python CLI on Linux supports dry-run only.",
+                file=sys.stderr,
+            )
             return 2
     # Before the live confirmation and before capture starts.
     if not (args.voice or args.voice_file or (args.text or "").strip()):
@@ -1489,7 +1524,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
-    r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
+    r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows and Linux)")
     r.add_argument(
         "--no-confirm", action="store_true", help="never ask before sending, deleting, paying or entering credentials"
     )
