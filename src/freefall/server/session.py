@@ -302,6 +302,10 @@ class Session:
         self.status = "Listening"
         self.fresh_after = None
         self.capture = None
+        self._capture_stack = AsyncExitStack()
+        self._capture_start = None
+        self._capture_waiters = 0
+        self._closing = False
         self.transcription = None
         # Transcribes push to talk in the pause before the keys are released
         # (audio/early.py); one per recording, handed to listen() at the end.
@@ -1672,13 +1676,41 @@ class Session:
             await self.label("Paused")
             await self.publish_tasks()
 
+    async def _start_capture(self):
+        from ..capture.backends import open_capture
+        from ..capture.capturer import Capturer
+        from ..capture.gate import ChangeGate
+
+        loop = asyncio.get_running_loop()
+        async with AsyncExitStack() as stack:
+            backend, display, _ = await stack.enter_async_context(
+                open_capture("auto", self.cfg.exclude_bundle_ids, self.cfg.display)
+            )
+            self.capture = Capturer(
+                backend,
+                display,
+                self.clock,
+                self.ring,
+                fps=self.cfg.fps,
+                max_edge=self.cfg.max_edge,
+                jpeg_quality=self.cfg.jpeg_quality,
+                gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
+                on_capture_lost=lambda: loop.call_soon_threadsafe(self.note_frames_held, "screen sharing stopped"),
+            ).start()
+            stack.callback(self.capture.stop)
+            self._capture_stack = stack.pop_all()
+
     async def close(self):
+        self._closing = True
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
             cleanup.callback(self.tasks.close)
-            if self.capture:
-                cleanup.callback(self.capture.stop)
+            cleanup.push_async_callback(self._capture_stack.aclose)
+            if self._capture_start and not self._capture_start.done():
+                self._capture_start.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._capture_start
             cleanup.push_async_callback(self.live_stop, notify=False)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
@@ -1689,22 +1721,26 @@ class Session:
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
-        if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
-            from ..capture.backends import make_backend
-            from ..capture.capturer import Capturer
-            from ..capture.displays import pick_display
-            from ..capture.gate import ChangeGate
-
-            self.capture = Capturer(
-                make_backend("auto", self.cfg.exclude_bundle_ids),
-                pick_display(self.cfg.display),
-                self.clock,
-                self.ring,
-                fps=self.cfg.fps,
-                max_edge=self.cfg.max_edge,
-                jpeg_quality=self.cfg.jpeg_quality,
-                gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
-            ).start()
+        if self.local and op in ("observe", "run_task", "act", "decide"):
+            if self._closing:
+                raise ValueError("session closed")
+            if not self.capture:
+                # Concurrent observers share one picker. Closing the session cancels it.
+                if self._capture_start is None or self._capture_start.done():
+                    self._capture_start = asyncio.create_task(self._start_capture())
+                start = self._capture_start
+                self._capture_waiters += 1
+                try:
+                    await asyncio.shield(start)
+                finally:
+                    self._capture_waiters -= 1
+                    if not self._capture_waiters and not start.done():
+                        # Never leave a picker running for a cancelled MCP request.
+                        start.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await start
+            if self.frames_held is not None:
+                raise ValueError("Screen sharing stopped. Restart the local session.")
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")
         if op in ("act", "observe", "decide") and self.frames_held is not None:

@@ -12,7 +12,7 @@ import socket
 import sys
 import textwrap
 import time
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from pathlib import Path
 from typing import TextIO
 
@@ -216,11 +216,16 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
     if server == "x11":
         capture = ("Screen capture", "ok", "X11 capture via mss")
     elif server == "wayland":
-        capture = (
-            "Screen capture",
-            "unavailable",
-            "Wayland: the Python CLI is X11-only; use the freefall-linux client or Freefall AppImage",
-        )
+        from .capture.portal import INSTALL_HINT, installed
+
+        if installed():
+            capture = (
+                "Screen capture",
+                "unverified",
+                "Wayland: ScreenCast portal + PipeWire; select a monitor at run time",
+            )
+        else:
+            capture = ("Screen capture", "unavailable", INSTALL_HINT)
     else:
         capture = ("Screen capture", "unavailable", "no X11 DISPLAY or Wayland session found")
     return [
@@ -365,18 +370,25 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     import httpx
 
     out = []
-    # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
-    async with (
-        httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
-        httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
-    ):
+    # Local probes should not depend on a proxy configured for remote hosts.
+    async with AsyncExitStack() as stack:
+        local_c = await stack.enter_async_context(httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport))
+        remote_c = None
         for vendor in ("ollama", "lmstudio", "vllm"):
             try:
                 url = cfg.base_url(vendor)
             except ValueError as exc:
                 out.append((vendor, f"misconfigured: {exc}"))
                 continue
-            c = local_c if _is_loopback(url) else remote_c
+            c = local_c
+            if not _is_loopback(url):
+                if remote_c is None:
+                    try:
+                        remote_c = await stack.enter_async_context(httpx.AsyncClient(timeout=0.5, transport=transport))
+                    except (ValueError, ImportError):
+                        out.append((vendor, "check proxy configuration and HTTP client dependencies"))
+                        continue
+                c = remote_c
             # A gateway that asks for a key (public #1283): the vendor's own key,
             # to that vendor's configured address only.
             key = cfg.api_key(vendor)
@@ -542,6 +554,7 @@ def doctor_fixes(
     are then not fixes (they only matter for `freefall run` in this terminal, and
     turning them on does nothing for the app); see terminal_permission_fixes."""
     fixes: list[str] = [] if app_installed else terminal_permission_fixes(perms, host_app)
+    fixes.extend(why for name, status, why in perms if name == "Screen capture" and status == "unavailable")
     _model_fixes(fixes, key_vendors, local_up, cfg, app)
     return fixes
 
@@ -798,20 +811,24 @@ def cmd_doctor(args) -> int:
         for line in app_lines:
             lead = line[: len(line) - len(line.lstrip())]
             print_report(line.lstrip(), first=lead, rest=lead + "    ")
-    try:
-        from .capture.displays import cursor_position, list_displays
+    from .capture.displays import cursor_position, linux_display_server, list_displays
 
-        print("\nDisplays:")
-        unit = "pt" if sys.platform == "darwin" else "px"
-        for d in list_displays():
-            main = " main" if d.is_main else ""
-            print(
-                f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
-            )
-        cx, cy = cursor_position()
-        print(f"  cursor at ({cx:.0f},{cy:.0f})")
-    except Exception as exc:
-        print(f"\nDisplays: error {exc}")
+    if sys.platform.startswith("linux") and linux_display_server() == "wayland":
+        print_report("Displays: choose one monitor in the Wayland portal when capture starts.")
+    else:
+        try:
+            print("\nDisplays:")
+            unit = "pt" if sys.platform == "darwin" else "px"
+            for d in list_displays():
+                main = " main" if d.is_main else ""
+                print(
+                    f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) "
+                    f"{d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x"
+                )
+            cx, cy = cursor_position()
+            print(f"  cursor at ({cx:.0f},{cy:.0f})")
+        except Exception as exc:
+            print(f"\nDisplays: error {exc}")
     print()
     print_report("Provider keys (env var names only, values never printed):")
     for vendor in (
@@ -919,12 +936,16 @@ def watch_user_input(brain, executor, loop):
 
 
 async def _run_async(args, cfg: Config) -> int:
+    async with AsyncExitStack() as cleanup:
+        return await _run_session(args, cfg, cleanup)
+
+
+async def _run_session(args, cfg: Config, cleanup: AsyncExitStack) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
     from .brain import Brain, BrainConfig, Printer, timing_table
-    from .capture.backends import make_backend
+    from .capture.backends import open_capture
     from .capture.capturer import Capturer
-    from .capture.displays import cursor_position, pick_display
     from .capture.gate import ChangeGate
     from .capture.ring import FrameRing
     from .clock import SessionClock
@@ -961,8 +982,9 @@ async def _run_async(args, cfg: Config) -> int:
     )
 
     try:
-        display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        backend, display, cursor_position = await cleanup.enter_async_context(
+            open_capture(args.capture_backend, cfg.exclude_bundle_ids, cfg.display)
+        )
     except Exception as exc:
         out(f"capture unavailable: {exc}")
         tele.close()
@@ -996,6 +1018,7 @@ async def _run_async(args, cfg: Config) -> int:
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated"
     )
     capturer.start()
+    cleanup.callback(capturer.stop)
 
     gate = SafetyGate(
         decider,
@@ -1064,7 +1087,6 @@ async def _run_async(args, cfg: Config) -> int:
                 tasks.close()
                 tele.close()
                 await aclose_all()
-                capturer.stop()
                 return 2
         else:
             out(
@@ -1116,7 +1138,6 @@ async def _run_async(args, cfg: Config) -> int:
             tasks.done(request.id)
     finally:
         executor.release_all()
-        capturer.stop()
         if monitor:
             monitor.stop()
         if voice_task:
@@ -1399,37 +1420,44 @@ def cmd_bench(args) -> int:
             return asyncio.run(bench_live(args, cfg))
         except KeyboardInterrupt:
             return 130
-    from .capture.backends import make_backend
-    from .capture.displays import pick_display
-    from .capture.gate import encode_jpeg
-
     cfg = _config_from_args(args)
+    if args.n < 1:
+        print("capture needs -n >= 1", file=sys.stderr)
+        return 2
     try:
-        display = pick_display(cfg.display)
-        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+        asyncio.run(_bench_capture(args, cfg))
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         print(f"capture unavailable: {exc}", file=sys.stderr)
         return 2
-    grabs, encs, sizes = [], [], []
-    for _ in range(args.n):
-        t0 = time.perf_counter()
-        img = backend.grab(display, cfg.max_edge)
-        t1 = time.perf_counter()
-        jpeg = encode_jpeg(img, cfg.jpeg_quality)
-        t2 = time.perf_counter()
-        grabs.append((t1 - t0) * 1000)
-        encs.append((t2 - t1) * 1000)
-        sizes.append(len(jpeg))
-    med = lambda xs: sorted(xs)[len(xs) // 2]  # noqa: E731
-    print(
-        f"capture {backend.name}: {img.width}x{img.height}, grab median {med(grabs):.1f} ms, "
-        f"jpeg q{cfg.jpeg_quality} median {med(encs):.1f} ms, {med(sizes) // 1024} KB"
-    )
     if args.provider:
         for _ in range(args.provider_n):
             _, message = asyncio.run(_ping(args.provider, cfg))
             print(f"{args.provider}: {message}")
     return 0
+
+
+async def _bench_capture(args, cfg):
+    from .capture.backends import open_capture
+    from .capture.gate import encode_jpeg
+
+    async with open_capture(args.capture_backend, cfg.exclude_bundle_ids, cfg.display) as (backend, display, _):
+        grabs, encs, sizes = [], [], []
+        for _ in range(args.n):
+            t0 = time.perf_counter()
+            img = backend.grab(display, cfg.max_edge)
+            t1 = time.perf_counter()
+            jpeg = encode_jpeg(img, cfg.jpeg_quality)
+            t2 = time.perf_counter()
+            grabs.append((t1 - t0) * 1000)
+            encs.append((t2 - t1) * 1000)
+            sizes.append(len(jpeg))
+    med = lambda xs: sorted(xs)[len(xs) // 2]  # noqa: E731
+    print(
+        f"capture {backend.name}: {img.width}x{img.height}, grab median {med(grabs):.1f} ms, "
+        f"jpeg q{cfg.jpeg_quality} median {med(encs):.1f} ms, {med(sizes) // 1024} KB"
+    )
 
 
 # ---------------------------------------------------------------------- models
@@ -1524,7 +1552,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
-    r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows and Linux)")
+    r.add_argument(
+        "--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows and Linux)"
+    )
     r.add_argument(
         "--no-confirm", action="store_true", help="never ask before sending, deleting, paying or entering credentials"
     )

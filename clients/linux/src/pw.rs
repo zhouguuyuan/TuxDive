@@ -269,6 +269,8 @@ impl PipeWireFrames {
                 };
                 let first_frame = ready_tx.clone();
                 let failed = ready_tx.clone();
+                let state_frame = shared.clone();
+                let final_frame = shared.clone();
                 let listener = stream
                     .add_local_listener_with_user_data(Negotiated {
                         format: None,
@@ -276,6 +278,12 @@ impl PipeWireFrames {
                         linear: false,
                     })
                     .state_changed(move |_, _, _, new| {
+                        // A paused or revoked share must not keep serving the last image.
+                        if !matches!(&new, pw::stream::StreamState::Streaming) {
+                            if let Ok(mut slot) = state_frame.lock() {
+                                *slot = None;
+                            }
+                        }
                         // Format negotiation failing ("no more input formats",
                         // public #1495) ends here; no frame would ever come.
                         if let pw::stream::StreamState::Error(e) = new {
@@ -361,6 +369,9 @@ impl PipeWireFrames {
                     return fail(&ready_tx, e);
                 }
                 mainloop.run();
+                if let Ok(mut slot) = final_frame.lock() {
+                    *slot = None;
+                }
             })
             .map_err(|e| format!("pipewire thread: {e}"))?;
         // Construct before waiting so Drop also stops the loop on timeout.

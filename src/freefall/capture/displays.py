@@ -1,5 +1,5 @@
 """Display enumeration and cursor position: Quartz on macOS, Win32 on Windows,
-X11 on Linux (Wayland capture is left to the Rust freefall-linux client)."""
+X11 on Linux. Wayland grants a single stream, not global display access."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from collections.abc import Mapping
 from ..types import DisplayGeometry
 
 WAYLAND_CAPTURE_HINT = (
-    "Wayland session: the Python CLI cannot capture Wayland screens. Use the freefall-linux client "
-    "(or the Freefall AppImage), or run in an X11 session."
+    "Wayland does not expose global displays or cursor position. Use --capture-backend auto "
+    "with --display 0 to choose a monitor in the portal, or use the freefall-linux client."
 )
 
 

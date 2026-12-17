@@ -44,7 +44,8 @@ def test_local_servers_loopback_does_not_hit_proxy(monkeypatch):
             )
         )
     )
-    assert seen_trust_env == [False, True]
+    # No proxy-aware client is needed for the three loopback endpoints.
+    assert seen_trust_env == [False]
     assert all(not msg.startswith("reachable") for msg in status.values())
 
 

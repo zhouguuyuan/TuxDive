@@ -11,6 +11,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 
 from PIL import Image
 
@@ -155,11 +156,12 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
         if prefer in ("auto", "mss"):
             from .displays import WAYLAND_CAPTURE_HINT, linux_display_server
 
-            # Wayland's XWayland root window is black to mss; refuse before
-            # sending a blank frame. The Rust freefall-linux client uses the
-            # ScreenCast portal and PipeWire instead.
             if linux_display_server() == "wayland":
-                raise CaptureError(WAYLAND_CAPTURE_HINT)
+                if prefer == "mss":
+                    raise CaptureError(WAYLAND_CAPTURE_HINT)
+                from .portal import PortalBackend
+
+                return PortalBackend()
             prefer = "mss"
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
@@ -172,3 +174,20 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
         except Exception as exc:
             errors.append(f"mss: {exc}")
     raise CaptureError("; ".join(errors) or f"unknown capture backend {prefer}")
+
+
+@asynccontextmanager
+async def open_capture(prefer: str, exclude_bundle_ids: list[str] | None, index: int):
+    """Bind the source before choosing geometry. The portal owns its own coordinate space."""
+    from .displays import cursor_position, pick_display
+    from .portal import PortalBackend
+
+    backend = make_backend(prefer, exclude_bundle_ids)
+    if isinstance(backend, PortalBackend):
+        display = await backend.open(index)
+        try:
+            yield backend, display, None
+        finally:
+            backend.close()
+    else:
+        yield backend, pick_display(index), cursor_position

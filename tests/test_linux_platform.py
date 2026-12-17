@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from types import SimpleNamespace
 
@@ -84,16 +83,25 @@ def test_linux_capture_selection_and_explicit_refusals(monkeypatch):
         backends.make_backend("auto", ["some.app"])
 
     monkeypatch.setattr(displays, "linux_display_server", lambda env=None: "wayland")
-    with pytest.raises(CaptureError, match="freefall-linux"):
-        backends.make_backend("auto")
+    from freefall.capture.portal import PortalBackend
+
+    assert isinstance(backends.make_backend("auto"), PortalBackend)
+    with pytest.raises(CaptureError, match="--capture-backend auto"):
+        backends.make_backend("mss")
+    with pytest.raises(CaptureError, match="requires macOS"):
+        backends.make_backend("auto", ["some.app"])
 
 
 def test_linux_doctor_reports_cli_limits_instead_of_macos_checks(monkeypatch):
     monkeypatch.setattr(cli, "_microphone_row", lambda: ("Microphone", "ok", "fake"))
     monkeypatch.setattr(displays, "linux_display_server", lambda env=None: "wayland")
+    monkeypatch.setattr("freefall.capture.portal.installed", lambda: False)
     rows = cli._perm_checks_linux()
     assert [name for name, _, _ in rows] == ["Screen capture", "Input injection", "Microphone"]
-    assert rows[0][1] == "unavailable" and "freefall-linux" in rows[0][2]
+    assert rows[0][1] == "unavailable" and "make linux-portal" in rows[0][2]
+    monkeypatch.setattr("freefall.capture.portal.installed", lambda: True)
+    _, status, hint = cli._perm_checks_linux()[0]
+    assert status == "unverified" and "PipeWire" in hint
     assert rows[1][1] == "unavailable" and "dry-run only" in rows[1][2]
     assert all(status not in {"MISSING", "DENIED"} for _, status, _ in rows)
 

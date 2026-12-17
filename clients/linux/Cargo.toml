@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+default-run = "freefall-linux"
+
+[[bin]]
+name = "freefall-portal"
+path = "src/portal_helper.rs"
+required-features = ["pipewire"]
 
 [[bin]]
 name = "freefall-linux"

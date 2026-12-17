@@ -95,7 +95,18 @@ The app writes `readiness.json` when it opens and on every request (permissions,
 
 **Linux x86_64 preview.** The one-line installer puts the AppImage in `~/.local/bin/freefall`. Running it without arguments checks the connection and exits. For a downloaded AppImage, run `chmod +x Freefall-linux-x86_64.AppImage` and replace `freefall` below with `./Freefall-linux-x86_64.AppImage`.
 
-On Linux the Rust `freefall-linux` client (inside the AppImage) handles X11 and Wayland, including live input. The Python CLI (`freefall run`) is dry-run only on Linux: it captures X11 displays through `mss`; in a Wayland session it refuses capture instead of reading a black XWayland frame and points to `freefall-linux`. `freefall doctor` reports which path is available.
+**Linux capture from source.** The Python CLI stays dry-run only. X11 uses `mss`. On Wayland, `run`, `bench capture` and local MCP use the Linux client's ScreenCast portal and PipeWire through a capture-only helper. Build it once with Rust/Cargo, pkg-config, libclang and the PipeWire development headers (Ubuntu: `build-essential pkg-config libclang-dev libpipewire-0.3-dev`).
+
+```bash
+make linux-portal
+.venv/bin/freefall doctor
+.venv/bin/freefall bench capture -n 10
+.venv/bin/freefall run --provider fake:demo --decider local --text hi
+```
+
+`doctor` does not open the picker. For each capture session leave `--capture-backend auto --display 0` and select one monitor in the desktop dialog. The benchmark and offline demo do not upload frames; dry-run with a hosted model still sends the shared screen to that model. Stop sharing in the desktop UI or exit the command. Restart the session after revocation or a resolution change. There is no fallback to XWayland, and `--exclude-app` is refused on Linux. For private window sharing use the [Rust client](clients/README.md#linux-client).
+
+For an interactive local check, run `FREEFALL_TEST_WAYLAND=1 .venv/bin/python -m pytest -s tests/test_portal_capture.py::test_real_wayland`, select a monitor and move a window on it for five seconds. The test checks for nonblack pixels and scene changes without saving or uploading frames.
 
 To try the offline demo with a simulated screen, use two terminals. Start with no other Freefall brain running.
 
