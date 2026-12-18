@@ -30,8 +30,74 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
 }
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+// 专用连接只接收目标的信号。消费线程不解析正文，事件风暴合并为一个失效位。
+struct Watch {
+    bus: String,
+    connection: Connection,
+    dirty: Arc<AtomicBool>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl Watch {
+    fn start(address: &str, bus: &str) -> Result<Self, String> {
+        let connection = zbus::blocking::connection::Builder::address(address)
+            .map_err(e)?
+            .method_timeout(CALL_TIMEOUT)
+            .build()
+            .map_err(e)?;
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(zbus::names::UniqueName::try_from(bus).map_err(e)?)
+            .map_err(e)?
+            .build();
+        let events = zbus::blocking::MessageIterator::for_match_rule(rule, &connection, Some(32)).map_err(e)?;
+        connection
+            .call_method(
+                Some(REGISTRY),
+                "/org/a11y/atspi/registry",
+                Some(REGISTRY),
+                "RegisterEvent",
+                &("Object:", Vec::<String>::new(), bus),
+            )
+            .map_err(e)?;
+        let dirty = Arc::new(AtomicBool::new(false));
+        let flag = dirty.clone();
+        let reader = std::thread::Builder::new()
+            .name("atspi-events".into())
+            .spawn(move || {
+                for result in events {
+                    flag.store(true, Ordering::Release);
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(e)?;
+        Ok(Self {
+            bus: bus.into(),
+            connection,
+            dirty,
+            reader,
+        })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.connection.clone().close();
+    }
+}
+
 pub struct DbusSource {
     conn: Connection,
+    address: String,
+    watch: Option<Watch>,
+    unsupported: Option<String>,
 }
 
 impl DbusSource {
@@ -67,7 +133,12 @@ impl DbusSource {
             .method_timeout(CALL_TIMEOUT)
             .build()
             .map_err(e)?;
-        Ok(DbusSource { conn })
+        Ok(DbusSource {
+            conn,
+            address,
+            watch: None,
+            unsupported: None,
+        })
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -108,6 +179,19 @@ impl DbusSource {
 }
 
 impl Source for DbusSource {
+    fn unchanged(&mut self, bus: &str) -> bool {
+        if let Some(w) = &self.watch
+            && w.bus == bus
+        {
+            return !w.reader.is_finished() && !w.dirty.swap(false, Ordering::AcqRel);
+        }
+        if self.unsupported.as_deref() != Some(bus) {
+            self.watch = Watch::start(&self.address, bus).ok();
+            self.unsupported = self.watch.is_none().then(|| bus.to_owned());
+        }
+        false
+    }
+
     fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
         let kids: Vec<(String, OwnedObjectPath)> = self.call(REGISTRY, ROOT, ACCESSIBLE, "GetChildren", &())?;
         Ok(kids
@@ -132,23 +216,45 @@ impl Source for DbusSource {
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
         let (b, p) = (o.bus.as_str(), o.path.as_str());
-        let interfaces: Vec<String> = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
-        let extents = if interfaces.iter().any(|i| i == COMPONENT) {
-            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                .ok()
-                .map(|(x, y, w, h)| [x, y, w, h])
-        } else {
-            None
-        };
-        Ok(NodeInfo {
+        let states = self.call::<_, Vec<u32>>(b, p, ACCESSIBLE, "GetState", &())?;
+        // 应用根没有 SHOWING，隐藏子树只需一次往返。
+        if p != ROOT && !crate::atspi::has_state(&states, crate::atspi::state::SHOWING) {
+            return Ok(NodeInfo {
+                states,
+                ..Default::default()
+            });
+        }
+        let mut info = NodeInfo {
+            states,
             role: self.call(b, p, ACCESSIBLE, "GetRole", &())?,
             role_name: self.call(b, p, ACCESSIBLE, "GetRoleName", &())?,
-            name: self.prop(b, p, ACCESSIBLE, "Name").unwrap_or_default(),
-            description: self.prop(b, p, ACCESSIBLE, "Description").unwrap_or_default(),
-            states: self.call(b, p, ACCESSIBLE, "GetState", &())?,
-            interfaces,
-            extents,
-        })
+            ..Default::default()
+        };
+        if info.secure() {
+            return Ok(info);
+        }
+        info.interfaces = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
+        if info.has(COMPONENT) {
+            info.extents = self
+                .call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+                .ok()
+                .map(|(x, y, w, h)| [x, y, w, h]);
+        }
+        // 一次获取名称、说明与子节点数；旧工具包缺字段时保留单独查询。
+        let mut props: std::collections::HashMap<String, OwnedValue> = self
+            .call(b, p, "org.freedesktop.DBus.Properties", "GetAll", &(ACCESSIBLE,))
+            .unwrap_or_default();
+        let mut string = |key: &str| {
+            props
+                .remove(key)
+                .and_then(|v| String::try_from(v).ok())
+                .or_else(|| self.prop(b, p, ACCESSIBLE, key).ok())
+                .unwrap_or_default()
+        };
+        info.name = string("Name");
+        info.description = string("Description");
+        info.child_count = props.remove("ChildCount").and_then(|v| i32::try_from(v).ok());
+        Ok(info)
     }
 
     fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {

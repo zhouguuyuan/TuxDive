@@ -29,6 +29,7 @@
 
 pub mod atspi;
 pub mod ax;
+pub mod cdp;
 pub mod display;
 pub mod input;
 pub mod keysyms;

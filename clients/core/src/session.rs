@@ -130,7 +130,7 @@ pub struct Client<T: Transport> {
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, [u32; 2])>,
+    last_table: Option<([u32; 2], bool)>,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -354,10 +354,18 @@ impl<T: Transport> Client<T> {
     }
 
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
-        if self.last_table.as_ref() == Some(&(elements.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        let tree = if self.cfg.mode.posts_nothing() {
+            self.b.ax.observe(target, region, size)?
+        } else {
+            Some(self.b.ax.tree(target, region, size)?)
+        };
+        let next = tree.map(|roots| privacy::element_table(&roots, target, size));
+        if let Some((last_size, truncated)) = self.last_table
+            && last_size == size
+            && let Some((table, previous)) = self.tables.back()
+            && next
+                .as_ref()
+                .is_none_or(|(rows, cut)| previous == rows && *cut == truncated)
         {
             let table = table.clone();
             return self.send(
@@ -372,24 +380,24 @@ impl<T: Transport> Client<T> {
                 },
             );
         }
+        let (elements, truncated) = next.ok_or("missing initial accessibility table")?;
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        let update = AxElements {
+            table,
+            frame_seq: seq,
+            frame: size,
+            elements: Some(elements),
+            truncated: truncated.then_some(true),
+            unchanged: None,
+        };
+        self.send(ev::AX_ELEMENTS, &update)?;
+        self.tables.push_back((update.table, update.elements.unwrap()));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), size));
-        self.send(
-            ev::AX_ELEMENTS,
-            &AxElements {
-                table,
-                frame_seq: seq,
-                frame: size,
-                elements: Some(elements),
-                truncated: truncated.then_some(true),
-                unchanged: None,
-            },
-        )
+        self.last_table = Some((size, truncated));
+        Ok(())
     }
 
     /// Receive and handle at most one message, and carry on after a `wait`

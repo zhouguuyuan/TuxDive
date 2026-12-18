@@ -139,6 +139,7 @@ pub struct NodeInfo {
     pub description: String,
     pub states: Vec<u32>,
     pub interfaces: Vec<String>,
+    pub child_count: Option<i32>,
     /// Component.GetExtents in screen coordinates, when it has Component.
     pub extents: Option<[i32; 4]>,
 }
@@ -161,6 +162,10 @@ pub trait Source {
     fn apps(&mut self) -> Result<Vec<ObjRef>, String>;
     /// Unix pid of the D-Bus connection that owns `bus`.
     fn pid(&mut self, bus: &str) -> Option<u32>;
+    /// 首次订阅、无法订阅或事件流中断时不得复用旧表。
+    fn unchanged(&mut self, _bus: &str) -> bool {
+        false
+    }
     fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
     /// Text interface contents, at most `max` characters.
@@ -273,56 +278,52 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
+    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<AxNode> {
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
             return None;
         }
         self.nodes += 1;
         let info = self.src.info(obj).ok()?;
-        // The application root has no SHOWING state; below it, hidden
-        // subtrees (other tabs, closed menus) are skipped.
         if depth > 0 && !has_state(&info.states, state::SHOWING) {
             return None;
         }
-        let secure = info.secure();
+        if info.secure() {
+            return None;
+        }
+        let norm = role(&info.role_name).0;
         let rect = info
             .extents
             .map(|e| to_frame(e, self.region, self.frame))
-            .unwrap_or([0, 0, 0, 0]);
-        let role_name = if secure {
-            "password text".to_string()
-        } else {
-            info.role_name.clone()
-        };
-        let (norm, _) = role(&role_name);
-        // Password text: no Text call, no children, never listed.
-        let text = if !secure && matches!(norm, "field" | "terminal") && info.has("Text") {
-            self.src.text(obj, MAX_TEXT)
-        } else {
-            None
-        };
-        let enabled = has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE);
-        let mut a = Accessible {
-            role_name,
-            name: info.name.clone(),
-            description: info.description.clone(),
-            text,
-            enabled,
+            .unwrap_or_default();
+        let mut a = AxNode {
+            role: norm.into(),
+            value: if matches!(norm, "field" | "terminal") && info.has("Text") {
+                self.src.text(obj, MAX_TEXT)
+            } else {
+                None
+            },
+            title: (!info.name.trim().is_empty()).then_some(info.name),
+            label: (!info.description.trim().is_empty()).then_some(info.description),
+            enabled: has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE),
+            owner: Some(self.target),
             rect,
-            dialog: !secure && is_dialog(info.role, &info.role_name),
-            children: Vec::new(),
+            dialog: is_dialog(info.role, &info.role_name),
+            ..Default::default()
         };
-        if secure {
-            return Some(a);
-        }
         self.listed.push(Listed {
-            role: norm.to_string(),
-            title: some(&a.name),
-            label: some(&a.description),
+            role: a.role.clone(),
+            title: a.title.clone(),
+            label: a.label.clone(),
             rect,
             obj: obj.clone(),
         });
+        if info.child_count == Some(0) || depth == MAX_DEPTH {
+            return Some(a);
+        }
         for child in self.src.children(obj).unwrap_or_default() {
+            if self.nodes >= MAX_NODES {
+                break;
+            }
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
@@ -344,6 +345,17 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
+    Ok(walk_apps(src, target, probe, region, frame, &apps))
+}
+
+pub(crate) fn walk_apps(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    probe: &dyn ProcessProbe,
+    region: [f64; 4],
+    frame: [u32; 2],
+    apps: &[ObjRef],
+) -> (Vec<AxNode>, Vec<Listed>) {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
         src,
@@ -356,12 +368,12 @@ pub fn read_tree(
         listed: Vec::new(),
     };
     let mut roots = Vec::new();
-    for app in &apps {
+    for app in apps {
         if let Some(a) = w.node(app, 0) {
-            roots.push(to_ax(&a, target));
+            roots.push(a);
         }
     }
-    Ok((roots, w.listed))
+    (roots, w.listed)
 }
 
 /// The listed object an element of the table refers to (same role, title,
@@ -502,6 +514,7 @@ pub mod tests {
     /// A scripted AT-SPI bus: two applications, one of them the target.
     #[derive(Default)]
     pub struct FakeBus {
+        pub clean: bool,
         pub pids: HashMap<String, u32>,
         pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
         pub text_reads: Vec<ObjRef>,
@@ -554,6 +567,7 @@ pub mod tests {
                     showing()
                 },
                 interfaces,
+                child_count: None,
                 extents: Some(ext),
             };
             self.nodes.insert(o, (info, kids, text.map(str::to_string)));
@@ -680,6 +694,9 @@ pub mod tests {
     }
 
     impl Source for FakeBus {
+        fn unchanged(&mut self, _: &str) -> bool {
+            self.clean
+        }
         fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
             let root = "/org/a11y/atspi/accessible/root";
             let mut apps: Vec<ObjRef> = self

@@ -516,6 +516,7 @@ dependencies = [
  "pipewire",
  "serde",
  "serde_json",
+ "tungstenite",
  "x11rb",
  "zbus",
 ]

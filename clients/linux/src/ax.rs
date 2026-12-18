@@ -8,7 +8,18 @@ use freefall_client_core::protocol::AxElement;
 
 use crate::atspi::{self, Listed, PRESS_ACTIONS, Source};
 
+use std::time::{Duration, Instant};
+
+struct Snapshot {
+    target: TargetBinding,
+    app: atspi::ObjRef,
+    region: [f64; 4],
+    frame: [u32; 2],
+    since: Instant,
+}
+
 pub struct AtspiAx<S: Source> {
+    snapshot: Option<Snapshot>,
     pub src: S,
     probe: Box<dyn ProcessProbe>,
     /// Objects behind the last tree read (the session re-reads right before acting).
@@ -19,6 +30,7 @@ pub struct AtspiAx<S: Source> {
 impl<S: Source> AtspiAx<S> {
     pub fn new(src: S, probe: Box<dyn ProcessProbe>) -> Self {
         AtspiAx {
+            snapshot: None,
             src,
             probe,
             listed: Vec::new(),
@@ -29,13 +41,55 @@ impl<S: Source> AtspiAx<S> {
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.snapshot = None;
+        self.last_target = None;
         let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)
     }
 
+    fn observe(
+        &mut self,
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Result<Option<Vec<AxNode>>, String> {
+        self.last_target = None;
+        let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
+        let [app] = apps.as_slice() else {
+            self.snapshot = None;
+            return Ok(Some(
+                atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps).0,
+            ));
+        };
+        // 先清事件标记，遍历过程中发生的变化留给下一帧。漏报最多复用两秒。
+        if self.src.unchanged(&app.bus)
+            && self.snapshot.as_ref().is_some_and(|s| {
+                s.target == target
+                    && s.app == *app
+                    && s.region == region
+                    && s.frame == frame
+                    && s.since.elapsed() < Duration::from_secs(2)
+            })
+        {
+            return Ok(None);
+        }
+        let since = Instant::now();
+        let (roots, listed) = atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
+        self.snapshot = (!roots.is_empty() && listed.iter().all(|l| l.obj.bus == app.bus)).then(|| Snapshot {
+            target,
+            app: app.clone(),
+            region,
+            frame,
+            since,
+        });
+        Ok(Some(roots))
+    }
+
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
+        // An action may mutate the UI; never reuse its pre-action observation.
+        self.snapshot = None;
         if self.last_target != Some(target) || self.probe.start_time(target.pid) != Some(target.start_time) {
             return Err("stale_target".into());
         }
@@ -64,6 +118,39 @@ mod tests {
     use crate::atspi::tests::{Alive, FakeBus, obj};
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn observation_cache_requires_same_owner_mapping_pixels_and_clean_events() {
+        let t = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        bus.pids.remove(":1.7");
+        bus.clean = true;
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        let r = [100., 100., 400., 300.];
+        let f = [400, 300];
+        let first = ax.observe(t, r, f).unwrap().unwrap();
+        let go = element_table(&first, t, f)
+            .0
+            .into_iter()
+            .find(|e| e.role == "button")
+            .unwrap();
+        ax.src.info_reads.clear();
+        assert!(ax.observe(t, r, f).unwrap().is_none());
+        assert!(ax.src.info_reads.is_empty());
+        assert!(ax.act(t, &go, &AxAction::Press).is_err());
+        assert!(ax.observe(t, r, f).unwrap().is_some());
+        assert!(ax.observe(t, r, [800, 600]).unwrap().is_some());
+        ax.src.clean = false;
+        assert!(ax.observe(t, r, [800, 600]).unwrap().is_some());
+        ax.src.clean = true;
+        ax.snapshot.as_mut().unwrap().since -= Duration::from_secs(3);
+        assert!(ax.observe(t, r, [800, 600]).unwrap().is_some());
+        ax.src.info_reads.clear();
+        ax.tree(t, r, f).unwrap();
+        assert!(!ax.src.info_reads.is_empty());
+        ax.src.pids.clear();
+        assert!(ax.observe(t, r, f).unwrap().unwrap().is_empty());
+    }
 
     #[test]
     fn acts_on_the_listed_object_and_refuses_stale_ones() {

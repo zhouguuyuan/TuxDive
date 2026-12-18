@@ -55,11 +55,26 @@ The observation-only benchmark uses the existing AT-SPI2 stack without changing 
 
 ```bash
 /usr/bin/python3 -I scripts/bench_linux_observation.py --pid APP_PID -n 30
+/usr/bin/python3 -I scripts/bench_linux_cdp.py -n 30
 ```
 
-On the local synthetic GTK fixture (139 nodes, 53 actionable nodes, 20 snapshots), AT-SPI tree snapshots measured median **64.3 ms** and p95 **85.9 ms**. The existing user-provided Wayland capture baseline was approximately **21.3 ms** grab plus **2.0 ms** JPEG encoding. Therefore a naive full AT-SPI tree walk is not automatically faster than capture; its advantage is lower payload and semantic targets, not necessarily lower per-snapshot latency. The likely fast path is cached/event-driven AT-SPI updates plus screenshot only on visual/canvas fallback. AT-SPI event delivery can be delayed or incomplete, so every real action still needs the current-tree stale-target check and the existing safety gates.
+The AT-SPI benchmark uses a local synthetic GTK fixture (139 nodes, 53 actionable nodes, 20 snapshots): tree snapshots measured median **64.3 ms** and p95 **85.9 ms**. The existing user-provided Wayland capture baseline was approximately **21.3 ms** grab plus **2.0 ms** JPEG encoding. Therefore a naive full AT-SPI tree walk is not automatically faster than capture; its advantage is lower payload and semantic targets, not necessarily lower per-snapshot latency.
 
-The benchmark is not a product execution mode yet. The normal path remains: one user sentence → the unchanged Freefall planner/decider/safety/executor chain → Linux client action. Any future structured-input adapter must preserve that path and remain opt-in.
+The CDP benchmark launches an isolated synthetic Chromium profile and uses only `127.0.0.1`. On 2026-12-17, with 30 repetitions and 138 AX nodes / 13 form rows, the measured results were:
+
+| Read path | Payload median | Median | p95 |
+| --- | ---: | ---: | ---: |
+| `Accessibility.getFullAXTree` | 66,129 B | 6.671 ms | 139.314 ms |
+| `DOMSnapshot.captureSnapshot` | 8,384 B | 0.740 ms | 1.119 ms |
+| `Page.captureScreenshot` (browser-local JPEG control) | 35,998 B | 34.154 ms | 51.607 ms |
+
+The high CDP AX p95 and screenshot max occurred under a loaded host; they are reported rather than discarded. `Page.captureScreenshot` is not the Wayland/PipeWire baseline and is only a browser-local control. No pixels, input or model calls were made. The result supports using a compact DOM snapshot as the browser fast path, while keeping AX for semantics and screenshot fallback for canvas/custom-rendered content.
+
+The Linux client now has an event-coalesced AT-SPI observation fast path: a target-scoped event bit and a bounded two-second snapshot cache can make `ax.elements` send only the existing `unchanged: true` record. A cache hit is never used for a query or action; action paths re-read the live tree and retain `stale_target`, process start-time, password filtering and safety checks. If event subscription is unavailable, the client fails open to a fresh tree read rather than reusing stale data.
+
+`clients/linux/src/cdp.rs` is a read-only CDP adapter for a caller that has already selected and PID-bound a browser target. It accepts only a concrete loopback `ws://` endpoint, maps CDP AX nodes plus DOM layout into the existing `AxNode` shape, drops ignored nodes and password values, and never evaluates JavaScript or dispatches browser actions. It is deliberately not an automatic remote-debugging-port scanner or an action backend; production actions remain on the existing AT-SPI path until browser-window coordinate calibration is verified.
+
+This benchmark is not a product execution mode yet. The normal path remains: one user sentence → the unchanged Freefall planner/decider/safety/executor chain → Linux client action. Structured observation remains an input-side optimization and does not introduce a new Brain or command protocol.
 
 ## Linux `open` command
 

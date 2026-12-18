@@ -240,6 +240,24 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
+fn truncation_alone_replaces_the_table_in_both_directions() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let row = button("Same", [10, 10, 80, 30], true);
+    for (i, extra) in [0, 1, 0].into_iter().enumerate() {
+        h.tree
+            .borrow_mut()
+            .resize(freefall_client_core::privacy::MAX_ELEMENTS + extra, row.clone());
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let t = brain.expect("ax.elements");
+        assert_eq!(t["table"], format!("t{}", i + 1));
+        assert_eq!(t["truncated"] == true, extra == 1);
+        assert!(t["elements"].is_array());
+    }
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([
