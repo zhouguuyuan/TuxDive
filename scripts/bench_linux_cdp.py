@@ -220,12 +220,20 @@ def main() -> int:
             if target is None or not str(target["webSocketDebuggerUrl"]).startswith("ws://127.0.0.1:"):
                 raise RuntimeError("no loopback page target")
             ws = Ws(str(target["webSocketDebuggerUrl"]))
+            enable_started = time.perf_counter_ns()
             ws.call("Accessibility.enable")
+            enable_ms = (time.perf_counter_ns() - enable_started) / 1_000_000
+            warmup_ax = {}
+            for _ in range(3):
+                warmup_ax, _ = ws.call("Accessibility.getFullAXTree")
+                ws.call("DOMSnapshot.captureSnapshot", {"computedStyles": []})
             result = {
                 "method": "cdp-read-only-synthetic-fixture",
                 "target_url": "file://synthetic-fixture",
                 "target_pid": proc.pid,
-                "nodes": 26,
+                "nodes": len(warmup_ax.get("result", {}).get("nodes", [])),
+                "accessibility_enable_ms": round(enable_ms, 3),
+                "warmup_rounds": 3,
                 "accessibility": measure(ws, "Accessibility.getFullAXTree", None, args.repeats),
                 "dom_snapshot": measure(ws, "DOMSnapshot.captureSnapshot", {"computedStyles": []}, args.repeats),
                 "browser_screenshot": measure(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 70}, args.repeats),

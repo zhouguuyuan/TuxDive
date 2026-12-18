@@ -5,7 +5,7 @@
 //! safety checks. A caller must supply the websocket URL discovered for the
 //! already-bound browser process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -45,6 +45,7 @@ pub fn loopback_ws(url: &str) -> Result<(), String> {
 pub struct Observer {
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
     next_id: u64,
+    accessibility_enabled: bool,
 }
 
 impl Observer {
@@ -62,7 +63,11 @@ impl Observer {
             }
             _ => return Err("CDP TLS is disabled; use ws://".into()),
         }
-        Ok(Self { ws, next_id: 0 })
+        Ok(Self {
+            ws,
+            next_id: 0,
+            accessibility_enabled: false,
+        })
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -99,7 +104,10 @@ impl Observer {
 
     /// Capture the browser's semantic tree and DOM layout in one read-only pass.
     pub fn tree(&mut self, owner: TargetBinding, frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        self.call("Accessibility.enable", json!({}))?;
+        if !self.accessibility_enabled {
+            self.call("Accessibility.enable", json!({}))?;
+            self.accessibility_enabled = true;
+        }
         let ax = self.call("Accessibility.getFullAXTree", json!({}))?;
         let dom = self.call("DOMSnapshot.captureSnapshot", json!({"computedStyles": []}))?;
         map_tree(&ax, &dom, owner, frame)
@@ -113,19 +121,6 @@ fn string_at(strings: &[Value], value: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
-}
-
-fn attr_map(node: &Value, strings: &[Value]) -> HashMap<String, String> {
-    let values = node
-        .get("attributes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    values
-        .chunks(2)
-        .filter_map(|pair| Some((string_at(strings, pair.first()?), string_at(strings, pair.get(1)?))))
-        .filter(|(k, _)| !k.is_empty())
-        .collect()
 }
 
 fn dom_bounds(dom: &Value) -> HashMap<i64, [i64; 4]> {
@@ -164,6 +159,40 @@ fn dom_bounds(dom: &Value) -> HashMap<i64, [i64; 4]> {
     out
 }
 
+fn password_backend_ids(dom: &Value) -> HashSet<i64> {
+    let strings = dom
+        .get("strings")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut password_ids = HashSet::new();
+    for document in dom.get("documents").and_then(Value::as_array).into_iter().flatten() {
+        let Some(nodes) = document.get("nodes").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(backends) = nodes.get("backendNodeId").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(attributes) = nodes.get("attributes").and_then(Value::as_array) else {
+            continue;
+        };
+        for (backend, node_attributes) in backends.iter().zip(attributes) {
+            let Some(backend) = backend.as_i64() else { continue };
+            let Some(node_attributes) = node_attributes.as_array() else {
+                continue;
+            };
+            let is_password = node_attributes.chunks(2).any(|pair| {
+                pair.first().map(|v| string_at(strings, v)) == Some("type".into())
+                    && pair.get(1).map(|v| string_at(strings, v)) == Some("password".into())
+            });
+            if is_password {
+                password_ids.insert(backend);
+            }
+        }
+    }
+    password_ids
+}
+
 fn role(value: &str) -> &'static str {
     match value.to_ascii_lowercase().as_str() {
         "button" | "togglebutton" => "button",
@@ -189,7 +218,7 @@ pub fn map_tree(ax: &Value, dom: &Value, owner: TargetBinding, _frame: [u32; 2])
         .and_then(Value::as_array)
         .ok_or("CDP AX tree has no nodes")?;
     let bounds = dom_bounds(dom);
-    let mut by_id = HashMap::new();
+    let password_ids = password_backend_ids(dom);
     let mut built = HashMap::<String, AxNode>::new();
     for node in nodes {
         if node.get("ignored") == Some(&Value::Bool(true)) {
@@ -200,43 +229,13 @@ pub fn map_tree(ax: &Value, dom: &Value, owner: TargetBinding, _frame: [u32; 2])
             .and_then(Value::as_str)
             .ok_or("CDP AX node id is missing")?
             .to_owned();
-        by_id.insert(id.clone(), node);
         let role_name = node
             .get("role")
             .and_then(|r| r.get("value"))
             .and_then(Value::as_str)
             .unwrap_or("generic");
         let backend = node.get("backendDOMNodeId").and_then(Value::as_i64);
-        let secure = backend.is_some_and(|id| {
-            dom.get("documents")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|d| {
-                    let strings = dom
-                        .get("strings")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    d.get("nodes")
-                        .and_then(|n| n.get("backendNodeId"))
-                        .and_then(Value::as_array)
-                        .and_then(|ids| ids.iter().position(|v| v.as_i64() == Some(id)))
-                        .is_some_and(|i| {
-                            d.get("nodes")
-                                .and_then(|n| n.get("attributes"))
-                                .and_then(Value::as_array)
-                                .and_then(|attrs| attrs.get(i))
-                                .and_then(Value::as_array)
-                                .is_some_and(|a| {
-                                    a.chunks(2).any(|p| {
-                                        p.first().map(|v| string_at(&strings, v)) == Some("type".into())
-                                            && p.get(1).map(|v| string_at(&strings, v)) == Some("password".into())
-                                    })
-                                })
-                        })
-                })
-        });
+        let secure = backend.is_some_and(|id| password_ids.contains(&id));
         let name = node
             .get("name")
             .and_then(|n| n.get("value"))

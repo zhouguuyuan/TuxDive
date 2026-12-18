@@ -60,15 +60,15 @@ The observation-only benchmark uses the existing AT-SPI2 stack without changing 
 
 The AT-SPI benchmark uses a local synthetic GTK fixture (139 nodes, 53 actionable nodes, 20 snapshots): tree snapshots measured median **64.3 ms** and p95 **85.9 ms**. The existing user-provided Wayland capture baseline was approximately **21.3 ms** grab plus **2.0 ms** JPEG encoding. Therefore a naive full AT-SPI tree walk is not automatically faster than capture; its advantage is lower payload and semantic targets, not necessarily lower per-snapshot latency.
 
-The CDP benchmark launches an isolated synthetic Chromium profile and uses only `127.0.0.1`. On 2026-12-17, with 30 repetitions and 138 AX nodes / 13 form rows, the measured results were:
+The CDP benchmark launches an isolated synthetic Chromium profile and uses only `127.0.0.1`. On 2026-12-17, with 30 repetitions, three warm-up rounds and 138 AX nodes / 13 form rows, the measured steady-state results were:
 
 | Read path | Payload median | Median | p95 |
 | --- | ---: | ---: | ---: |
-| `Accessibility.getFullAXTree` | 66,129 B | 6.671 ms | 139.314 ms |
-| `DOMSnapshot.captureSnapshot` | 8,384 B | 0.740 ms | 1.119 ms |
-| `Page.captureScreenshot` (browser-local JPEG control) | 35,998 B | 34.154 ms | 51.607 ms |
+| `Accessibility.getFullAXTree` | 66,129 B | 3.951 ms | 5.084 ms |
+| `DOMSnapshot.captureSnapshot` | 8,384 B | 0.849 ms | 1.021 ms |
+| `Page.captureScreenshot` (browser-local JPEG control) | 35,998 B | 34.180 ms | 51.129 ms |
 
-The high CDP AX p95 and screenshot max occurred under a loaded host; they are reported rather than discarded. `Page.captureScreenshot` is not the Wayland/PipeWire baseline and is only a browser-local control. No pixels, input or model calls were made. The result supports using a compact DOM snapshot as the browser fast path, while keeping AX for semantics and screenshot fallback for canvas/custom-rendered content.
+The one-time `Accessibility.enable` setup took 38.327 ms in this run; the Rust adapter now sends it only once per long-lived websocket instead of once per tree read. Its password filtering also pre-indexes protected backend node IDs once per DOM snapshot, avoiding a repeated document scan for every AX node. The high screenshot p95 occurred under a loaded host and is reported rather than discarded. `Page.captureScreenshot` is not the Wayland/PipeWire baseline and is only a browser-local control. No pixels, input or model calls were made. The result supports using a compact DOM snapshot as the browser fast path, while keeping AX for semantics and screenshot fallback for canvas/custom-rendered content.
 
 The Linux client now has an event-coalesced AT-SPI observation fast path: a target-scoped event bit and a bounded two-second snapshot cache can make `ax.elements` send only the existing `unchanged: true` record. A cache hit is never used for a query or action; action paths re-read the live tree and retain `stale_target`, process start-time, password filtering and safety checks. If event subscription is unavailable, the client fails open to a fresh tree read rather than reusing stale data.
 
