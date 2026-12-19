@@ -358,6 +358,25 @@ pub fn run_pending_task<T: Transport>(
     wait_for_task(c, budget, || start.elapsed(), output)
 }
 
+/// 单会话变化帧限频：空闲后最多突发三次，持续变化每 250 ms 补一帧。
+/// 按采集完成时间计费，慢读取后不追赶积压事件。
+#[derive(Default)]
+struct ChangePacer {
+    next: Duration,
+    replenished: Duration,
+}
+
+impl ChangePacer {
+    fn captured(&mut self, finished: Duration) {
+        const PERIOD: Duration = Duration::from_millis(250);
+        const MIN_GAP: Duration = Duration::from_millis(50);
+        self.replenished = self.replenished.max(finished).saturating_add(PERIOD);
+        self.next = finished
+            .saturating_add(MIN_GAP)
+            .max(self.replenished.saturating_sub(PERIOD * 2));
+    }
+}
+
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
@@ -369,8 +388,7 @@ fn wait_for_task<T: Transport>(
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
-    // 首次变化不用等满一个节流周期；只限制连续的提前刷新。
-    let mut next_change = Duration::ZERO;
+    let mut changes = ChangePacer::default();
     loop {
         let before = elapsed();
         let remaining = budget.saturating_sub(before);
@@ -386,8 +404,8 @@ fn wait_for_task<T: Transport>(
         let wait = match c.frame_pending() {
             None => poll,
             // 仅在目标事件流可用、且允许发帧时缩短空闲等待，不增加截图或总线查询。
-            Some(false) if before >= next_change => Duration::from_millis(25),
-            Some(_) => poll.min(next_change.saturating_sub(before)),
+            Some(false) if before >= changes.next => Duration::from_millis(25),
+            Some(_) => poll.min(changes.next.saturating_sub(before)),
         };
         let event = c.pump(remaining.min(wait))?;
         if c.stopped() {
@@ -413,14 +431,14 @@ fn wait_for_task<T: Transport>(
             break;
         }
         // 等待期间也可能收到变化。无事件仍按一秒刷新，采集被拒绝时不因旧标志频繁重试。
-        let changed = now >= next_change && c.frame_pending() == Some(true);
+        let changed = now >= changes.next && c.frame_pending() == Some(true);
         if changed || now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             let sent = c.capture_once()?;
             last_frame = elapsed();
             if !sent {
-                next_change = last_frame.saturating_add(Duration::from_secs(1));
+                changes.next = last_frame.saturating_add(Duration::from_secs(1));
             } else if changed {
-                next_change = last_frame.saturating_add(Duration::from_millis(250));
+                changes.captured(last_frame);
             }
         }
     }
@@ -825,6 +843,23 @@ mod tests {
     }
 
     #[test]
+    fn brief_changes_burst_but_a_storm_keeps_the_long_term_rate() {
+        let ms = Duration::from_millis;
+        let mut changes = ChangePacer::default();
+        for (at, next) in [(0, 50), (50, 100), (100, 250), (250, 500), (500, 750)] {
+            assert_eq!(changes.next, ms(at));
+            changes.captured(ms(at));
+            assert_eq!(changes.next, ms(next));
+        }
+        // 慢采集后不能追发；即使空闲很久，也只恢复三个突发名额。
+        changes.captured(ms(5000));
+        assert_eq!(changes.next, ms(5050));
+        changes.captured(ms(5050));
+        changes.captured(ms(5100));
+        assert_eq!(changes.next, ms(5250));
+    }
+
+    #[test]
     fn private_changes_refresh_early_but_never_after_done_or_on_full_screen() {
         use crate::backend::{Accessibility, AxAction};
         use crate::privacy::AxNode;
@@ -832,7 +867,7 @@ mod tests {
         use crate::transport::mem_pair;
         use serde_json::json;
 
-        // 首个变化可立即刷新，此后连续变化合并，间隔至少 250 ms。
+        // 首个变化立即刷新，随后两个名额各至少间隔 50 ms。
         struct Busy;
         impl Accessibility for Busy {
             fn frame_pending(&self) -> Option<bool> {
@@ -870,12 +905,12 @@ mod tests {
                     .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1., i as u64 + 2, &task))
                     .unwrap();
             }
-            // 第一次变化在 1 ms，250 ms 时只过去 249 ms，251 ms 才允许第二次。
+            // 第一次变化在 1 ms，50 ms 时只过去 49 ms，51 ms 才允许第二次。
             // 全屏不发提前帧，也不读取额外的采集完成时刻。
             let mut clock = if target.is_some() {
-                [0, 1, 1, 1, 250, 250, 251, 251, 501].iter()
+                [0, 1, 1, 1, 50, 50, 51, 51, 101].iter()
             } else {
-                [0, 1, 1, 250, 250, 251, 501].iter()
+                [0, 1, 1, 50, 50, 51, 101].iter()
             };
             wait_for_task(
                 &mut c,

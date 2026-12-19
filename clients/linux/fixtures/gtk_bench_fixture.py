@@ -25,6 +25,9 @@ def main():
     from gi.repository import Gtk  # type: ignore[reportAttributeAccessIssue]
 
     win = Gtk.Window(title="TuxDive bench fixture")
+    # 基准只观察，避免弹窗抢走正在使用的应用的键盘焦点。
+    win.set_accept_focus(False)
+    win.set_focus_on_map(False)
     win.set_default_size(520, 640)
     scroll = Gtk.ScrolledWindow()
     grid = Gtk.Grid(column_spacing=6, row_spacing=4)

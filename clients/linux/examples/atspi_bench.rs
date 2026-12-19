@@ -73,10 +73,19 @@ fn main() {
         elements.iter().any(|e| e.title.as_deref() == Some("Action 0")),
         "未读取到合成按钮"
     );
-    assert!(
-        elements.iter().any(|e| e.value.as_deref() == Some("value 0")),
-        "未读取到合成文本"
-    );
+    if !elements.iter().any(|e| e.value.as_deref() == Some("value 0")) {
+        // 只报告阶段计数，区分读树缺失与元素表过滤，不输出任何字段内容。
+        let mut nodes: Vec<_> = expected.0.iter().collect();
+        let (mut fields, mut values, mut found) = (0, 0, false);
+        while let Some(node) = nodes.pop() {
+            fields += usize::from(node.role == "field");
+            values += usize::from(node.value.is_some());
+            found |= node.value.as_deref() == Some("value 0");
+            nodes.extend(&node.children);
+        }
+        let listed = elements.iter().filter(|e| e.role == "field").count();
+        panic!("未读取到合成文本：树中字段 {fields}，带值 {values}，含预期值 {found}，表中字段 {listed}");
+    }
     assert!(!elements.iter().any(|e| e.value.as_deref() == Some("bench-secret")));
     let mut times = Vec::with_capacity(repeats);
     for _ in 0..repeats {

@@ -25,6 +25,8 @@ make linux-desktop    # optional per-user .desktop launcher
 
 On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLINE=true cargo build --offline --locked ...` after satisfying dependencies.
 
+如果编译 `libspa-sys` 时出现 `ar: ... invalid choice: 'cq'`，用 `type -a ar` 检查是否有同名命令。确认 `/usr/bin/ar --version` 为 GNU Binutils 后可用 `AR=/usr/bin/ar make linux-app`，无需修改系统 PATH。
+
 ```bash
 .venv/bin/python -I -m freefall.desktop status   # local gateway/speech diagnostics, sends nothing
 ```
@@ -81,13 +83,29 @@ TUXDIVE_BENCH_SLOW_PEER=1 clients/linux/scripts/bench_atspi.sh 31 13  # 另开�
 
 ### 私有窗口提前刷新
 
-Linux Private 模式在单个目标应用的 [AT-SPI 事件](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Event.Object.html) 到来时标记变化。任务运行中，首次变化在下一次消息处理后即可走原有 `capture_once` 流程。仅在目标事件订阅有效且不处于限频期时，把空闲消息检查间隔从最多 100 ms 缩短到 25 ms。这增加了本地唤醒次数，不会每次检查都截图或读取总线。有变化待发时，现有 `pump` 最多等到允许刷新的时刻，仍先处理停止消息。连续变化合并，两次提前刷新之间至少间隔 250 ms（从上次采集完成计），持续约每秒最多 4 次，可能增加共享流量。采集被拒绝后等一秒再试。复用已有的超时接收接口和基准的 [Rust 内存通道](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv_timeout)，无需引入 [winit 事件循环](https://docs.rs/winit/latest/winit/event_loop/enum.ControlFlow.html)。
+Linux Private 模式在单个目标应用的 [AT-SPI 事件](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Event.Object.html) 到来时标记变化。任务运行中，首次变化在下一次消息处理后即可走原有 `capture_once` 流程。仅在目标事件订阅有效且不处于限频期时，把空闲消息检查间隔从最多 100 ms 缩短到 25 ms。这增加了本地唤醒次数，不会每次检查都截图或读取总线。有变化待发时，现有 `pump` 最多等到允许刷新的时刻，仍先处理停止消息。空闲后最多可连续快速刷新 3 次，两次之间至少间隔 50 ms（从上次采集完成计）。持续变化每 250 ms 补一个名额，长期平均不超过 4 次/秒，短时流量会增加。限频依据变化的时间，不猜测变化是由用户、动作还是动画引起。采集被拒绝后等一秒再试。复用已有的超时接收接口和基准的 [Rust 内存通道](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv_timeout)，无需引入 [winit 事件循环](https://docs.rs/winit/latest/winit/event_loop/enum.ControlFlow.html)。
 
 无变化、全屏、多应用根、无可用事件流或不支持该通知的后端仍保留约一秒刷新。目标查询和动作前复核都实时读取，不消费帧通知。控制模式即使无变化也不复用观察缓存。事件不授权采集或输入，仍需原有共享授权、窗口归属校验和急停检查；不改 Brain、模型调度或协议。
 
 2026-12-19，同机 13 行 GTK 合成表单，`frame_updates_ms` 每组 5 次。中间版本每次先等 250 ms、按 100 ms 轮询，首次 312.4 ms，其余 309.5–314.6 ms。改为首次变化不节流、连续变化按剩余时间等待后，首次 119.0 ms，其余 264.4–272.5 ms。最终把可刷新时的空闲等待缩到 25 ms，首次 **37.7 ms**，其余 261.7–262.8 ms。以上是三次独立运行，不是上游原版与最终版的对照。
 
 同日加上无响应窗口，首次更新 **42.5 ms**，后续 4 次 259.6–263.0 ms。全名称对照一次耗时 1500.5 ms；指定 PID 查询 31 次，中位数 / P95 为 **0.459 / 0.630 ms**。全量读树 31 次为 **11.822 / 16.299 ms**；静态缓存命中 31/31，为 **0.259 / 0.452 ms**。单独测得 `change_seen_ms` 为 35.6 ms。各项分开采样，不能相加推算整条指令的耗时。
+
+同日换成短时连发后，单窗口 5 次分别为 35.6、65.5、66.2、172.9、225.5 ms。双窗口有一次未读到合成文本，保留失败；增加树与表阶段计数后未复现，尚不能确定原因。为避免干扰用户，合成窗口现在向桌面请求不获取焦点。最终双窗口 5 次为 **47.5、82.7、74.2、115.4、242.4 ms**，合计约 562 ms，之前约 1091 ms。样本仅展示短时响应与限频，不代表持续帧率或每次动作的执行时间。
+
+限频参考 [governor 的突发额度](https://docs.rs/governor/latest/governor/struct.Quota.html)（MIT）。客户端只有一个同步采集循环，直接用已有单调时钟计算允许刷新时间，不额外引入调度器或依赖。上游执行后的 `_settle` 仍以动作之后的像素变化为准；更早收到元素表不等同于已经确认动作成功。
+
+### Wayland 帧内存开销
+
+PipeWire 仍在归还系统缓冲区前取得像素副本。随后发布只读的 [Arc 共享帧](https://doc.rust-lang.org/std/sync/struct.Arc.html)，查询尺寸不再复制像素，整帧不再另分配黑色画布并粘贴。裁剪、越界补黑、Portal 授权和目标检查保留。可在 `clients/` 目录运行：
+
+```bash
+cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_frame_cost -- --ignored --exact --nocapture
+```
+
+使用合成 BGRx 帧，对比旧 Private 读取方式（四份像素复制、转 RGB、画布粘贴）和共享帧路径，先比对输出，再交替测各 21 次。不连接真实桌面，不含系统取帧、锁竞争、缩放、JPEG、模型或网络。
+
+2026-12-19，release 合成帧从读取到 RGB 画布的耗时（中位数 / P95）：1280×720 从 6.65 / 8.57 ms 降至 1.67 / 1.96 ms；1920×1080 从 16.95 / 20.11 ms 降至 3.89 / 5.26 ms。以上不能直接从真实桌面抓取耗时中扣除。
 
 ### 浏览器对照
 

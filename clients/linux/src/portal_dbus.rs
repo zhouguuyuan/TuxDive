@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -306,8 +307,26 @@ pub struct RawFrame {
     pub data: Vec<u8>,
 }
 
+impl RawFrame {
+    fn canvas(&self, rect: [i64; 4]) -> Result<Canvas, String> {
+        let rgb = pixels::to_rgb(&self.data, self.width, self.height, self.stride, self.format)?;
+        let [x, y, w, h] = rect;
+        // Portal 的整屏和单窗口流通常正好覆盖采集区，直接移交 RGB 缓冲区。
+        if rect == [0, 0, i64::from(self.width), i64::from(self.height)] {
+            return Ok(Canvas {
+                width: self.width,
+                height: self.height,
+                rgb,
+            });
+        }
+        let mut canvas = Canvas::black(w.max(1) as u32, h.max(1) as u32);
+        canvas.paste(&rgb, self.width, self.height, -x, -y, [0, 0, w, h]);
+        Ok(canvas)
+    }
+}
+
 pub trait FrameSource {
-    fn latest(&self) -> Option<RawFrame>;
+    fn latest(&self) -> Option<Arc<RawFrame>>;
 }
 
 /// Capture over a portal stream.
@@ -331,8 +350,8 @@ impl PortalCapture {
         self.frames.latest().map(|f| [f.width, f.height])
     }
 
-    fn bounds(&self) -> Option<[f64; 4]> {
-        let b = self.session.stream.bounds(self.frame_size())?;
+    fn bounds(&self, size: Option<[u32; 2]>) -> Option<[f64; 4]> {
+        let b = self.session.stream.bounds(size)?;
         // A window stream is its own display: origin at 0,0.
         Some(if self.target.is_some() {
             [0.0, 0.0, b[2], b[3]]
@@ -344,8 +363,9 @@ impl PortalCapture {
 
 impl Capture for PortalCapture {
     fn displays(&self) -> Vec<DisplayInfo> {
-        let Some(b) = self.bounds() else { return Vec::new() };
-        let scale = self.frame_size().map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
+        let size = self.frame_size();
+        let Some(b) = self.bounds(size) else { return Vec::new() };
+        let scale = size.map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
         vec![DisplayInfo {
             id: 1,
             width_pt: b[2],
@@ -356,7 +376,7 @@ impl Capture for PortalCapture {
     }
 
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
-        (display == 1).then(|| self.bounds()).flatten()
+        (display == 1).then(|| self.bounds(self.frame_size())).flatten()
     }
 
     fn windows(&self) -> Vec<WindowInfo> {
@@ -368,13 +388,8 @@ impl Capture for PortalCapture {
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
-        let bounds = self.bounds().ok_or("unknown stream size")?;
-        let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
-        let full = Canvas {
-            width: f.width,
-            height: f.height,
-            rgb,
-        };
+        // 合成器可能同时发布另一尺寸的帧，换算必须使用手里这帧的尺寸。
+        let bounds = self.bounds(Some([f.width, f.height])).ok_or("unknown stream size")?;
         // The plan's region in buffer pixels (HiDPI buffers are larger than points).
         let region = [
             plan.region[0] - bounds[0],
@@ -383,8 +398,7 @@ impl Capture for PortalCapture {
             plan.region[3],
         ];
         let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
-        let mut canvas = Canvas::black(r[2].max(1) as u32, r[3].max(1) as u32);
-        canvas.paste(&full.rgb, full.width, full.height, -r[0], -r[1], [0, 0, r[2], r[3]]);
+        let canvas = f.canvas(r)?;
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
@@ -617,6 +631,67 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_and_cropped_portal_frames_preserve_rgb_padding_and_clip() {
+        let frame = RawFrame {
+            width: 2,
+            height: 2,
+            stride: 10,
+            format: PixelFormat::BGRX,
+            data: vec![3, 2, 1, 0, 6, 5, 4, 0, 99, 99, 9, 8, 7, 0, 12, 11, 10, 0],
+        };
+        assert_eq!(frame.canvas([0, 0, 2, 2]).unwrap().rgb, (1..=12).collect::<Vec<u8>>());
+        assert_eq!(frame.canvas([1, 0, 1, 2]).unwrap().rgb, [4, 5, 6, 10, 11, 12]);
+        assert_eq!(frame.canvas([-1, 1, 2, 1]).unwrap().rgb, [0, 0, 0, 7, 8, 9]);
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：合成 Private 帧，不请求真实桌面"]
+    fn portal_frame_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            let frame = Arc::new(RawFrame {
+                width: w,
+                height: h,
+                stride: w as usize * 4,
+                format: PixelFormat::BGRX,
+                data: (0..w * h * 4).map(|i| i as u8).collect(),
+            });
+            let rect = [0, 0, i64::from(w), i64::from(h)];
+            let render = |shared: bool| {
+                if shared {
+                    // display_bounds、windows、grab；grab 不再单独读取一次尺寸。
+                    black_box(frame.clone());
+                    black_box(frame.clone());
+                    return black_box(frame.clone()).canvas(rect).unwrap();
+                }
+                black_box((*frame).clone());
+                black_box((*frame).clone());
+                let f = black_box((*frame).clone());
+                black_box((*frame).clone());
+                let rgb = pixels::to_rgb(&f.data, w, h, f.stride, f.format).unwrap();
+                let mut canvas = Canvas::black(w, h);
+                canvas.paste(&rgb, w, h, 0, 0, rect);
+                canvas
+            };
+            assert_eq!(render(true), render(false));
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..21 {
+                for slot in [i % 2, 1 - i % 2] {
+                    let start = Instant::now();
+                    black_box(render(slot == 1));
+                    samples[slot].push(start.elapsed());
+                }
+            }
+            for (path, mut times) in ["copy", "shared"].into_iter().zip(samples) {
+                times.sort_unstable();
+                println!("{w}x{h} {path} median={:?} p95={:?}", times[10], times[19]);
+            }
+        }
+    }
 
     fn streams(props: HashMap<&'static str, Value<'static>>) -> Vec<Stream> {
         parse_streams(&Value::Value(Box::new(Value::from(vec![(99u32, props)]))))
