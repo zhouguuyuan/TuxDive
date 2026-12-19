@@ -148,6 +148,12 @@ impl NodeInfo {
     pub fn secure(&self) -> bool {
         self.role == ROLE_PASSWORD_TEXT || role(&self.role_name).1
     }
+    pub(crate) fn needs_text(&self, root: bool) -> bool {
+        (root || has_state(&self.states, state::SHOWING))
+            && !self.secure()
+            && matches!(role(&self.role_name).0, "field" | "terminal")
+            && self.has("Text")
+    }
     pub fn has(&self, iface: &str) -> bool {
         self.interfaces
             .iter()
@@ -167,6 +173,21 @@ pub trait Source {
         false
     }
     fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
+    /// 仅接收已验证归属的同级子节点，按原顺序保留失败项的位置。
+    fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<(NodeInfo, Option<String>)>> {
+        objects
+            .iter()
+            .map(|obj| {
+                let info = self.info(obj).ok()?;
+                let value = if info.needs_text(false) {
+                    self.text(obj, MAX_TEXT)
+                } else {
+                    None
+                };
+                Some((info, value))
+            })
+            .collect()
+    }
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
     /// Text interface contents, at most `max` characters.
     fn text(&mut self, obj: &ObjRef, max: i32) -> Option<String>;
@@ -278,12 +299,7 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<AxNode> {
-        if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
-            return None;
-        }
-        self.nodes += 1;
-        let info = self.src.info(obj).ok()?;
+    fn node(&mut self, obj: &ObjRef, depth: usize, info: NodeInfo, value: Option<String>) -> Option<AxNode> {
         if depth > 0 && !has_state(&info.states, state::SHOWING) {
             return None;
         }
@@ -297,11 +313,7 @@ impl Walk<'_> {
             .unwrap_or_default();
         let mut a = AxNode {
             role: norm.into(),
-            value: if matches!(norm, "field" | "terminal") && info.has("Text") {
-                self.src.text(obj, MAX_TEXT)
-            } else {
-                None
-            },
+            value,
             title: (!info.name.trim().is_empty()).then_some(info.name),
             label: (!info.description.trim().is_empty()).then_some(info.description),
             enabled: has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE),
@@ -317,18 +329,31 @@ impl Walk<'_> {
             rect,
             obj: obj.clone(),
         });
-        if info.child_count == Some(0) || depth == MAX_DEPTH {
+        if info.child_count == Some(0) || depth == MAX_DEPTH || self.nodes == MAX_NODES {
             return Some(a);
         }
-        for child in self.src.children(obj).unwrap_or_default() {
-            if self.nodes >= MAX_NODES {
+        // 每个对象最多同时发送三个请求。先核对归属并扣除本批预算，
+        // 再按原顺序递归；嵌套遍历不能透支已在途的节点。
+        const BATCH: usize = 8;
+        let mut children = self.src.children(obj).unwrap_or_default().into_iter();
+        while self.nodes < MAX_NODES {
+            let limit = BATCH.min(MAX_NODES - self.nodes);
+            let batch: Vec<_> = children
+                .by_ref()
+                .filter(|child| child.bus == obj.bus || self.owned_by_target(&child.bus))
+                .take(limit)
+                .collect();
+            if batch.is_empty() {
                 break;
             }
-            if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
-                continue;
-            }
-            if let Some(c) = self.node(&child, depth + 1) {
-                a.children.push(c);
+            self.nodes += batch.len();
+            let results = self.src.read_children(&batch);
+            for (child, result) in batch.iter().zip(results) {
+                if let Some((info, value)) = result
+                    && let Some(c) = self.node(child, depth + 1, info, value)
+                {
+                    a.children.push(c);
+                }
             }
         }
         Some(a)
@@ -369,8 +394,15 @@ pub(crate) fn walk_apps(
     };
     let mut roots = Vec::new();
     for app in apps {
-        if let Some(a) = w.node(app, 0) {
-            roots.push(a);
+        if w.nodes == MAX_NODES {
+            break;
+        }
+        w.nodes += 1;
+        if let Ok(info) = w.src.info(app) {
+            let value = info.needs_text(true).then(|| w.src.text(app, MAX_TEXT)).flatten();
+            if let Some(a) = w.node(app, 0, info, value) {
+                roots.push(a);
+            }
         }
     }
     (roots, w.listed)
@@ -803,6 +835,54 @@ pub mod tests {
         };
         let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
         assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
+    }
+
+    #[test]
+    fn batches_keep_depth_first_order_across_missing_and_hidden_siblings() {
+        let mut bus = FakeBus::default();
+        let root = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        let kids: Vec<_> = (0..12).map(|i| obj(":1.5", &format!("/{i}"))).collect();
+        let nested = obj(":1.5", "/nested");
+        bus.pids.insert(root.bus.clone(), 10);
+        bus.add(root.clone(), "application", 75, "app", [0; 4], kids.clone(), None);
+        bus.add(nested.clone(), "button", 43, "nested", [0; 4], vec![], None);
+        for (i, kid) in kids.iter().enumerate() {
+            if i == 3 {
+                continue;
+            }
+            let children = if i == 1 { vec![nested.clone()] } else { vec![] };
+            bus.add(kid.clone(), "entry", 79, "field", [0; 4], children, Some("test"));
+        }
+        bus.nodes.get_mut(&kids[7]).unwrap().0.states.clear();
+        bus.nodes.get_mut(&kids[8]).unwrap().0.role = ROLE_PASSWORD_TEXT;
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let (_, listed) = read_tree(&mut bus, target, &probe, [0., 0., 10., 10.], [10, 10]).unwrap();
+        let paths: Vec<_> = listed.iter().map(|n| n.obj.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                root.path.as_str(),
+                "/0",
+                "/1",
+                "/nested",
+                "/2",
+                "/4",
+                "/5",
+                "/6",
+                "/9",
+                "/10",
+                "/11"
+            ]
+        );
+        assert_eq!(bus.text_reads.len(), 9);
+        assert!(!bus.text_reads.contains(&kids[7]) && !bus.text_reads.contains(&kids[8]));
+
+        // 第一批中的嵌套节点不能使后续读取越过硬上限。
+        bus.nodes.get_mut(&kids[1]).unwrap().1 = vec![nested; MAX_NODES];
+        bus.info_reads.clear();
+        read_tree(&mut bus, target, &probe, [0., 0., 10., 10.], [10, 10]).unwrap();
+        assert_eq!(bus.info_reads.len(), MAX_NODES);
     }
 
     #[test]

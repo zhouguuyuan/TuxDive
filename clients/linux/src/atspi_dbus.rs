@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use futures_util::future::{join, join_all, join3};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
@@ -146,8 +147,18 @@ impl DbusSource {
         B: Serialize + DynamicType,
         R: DeserializeOwned + Type,
     {
+        zbus::block_on(self.call_async(dest, path, iface, method, body))
+    }
+
+    async fn call_async<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
+    where
+        B: Serialize + DynamicType,
+        R: DeserializeOwned + Type,
+    {
         self.conn
+            .inner()
             .call_method(Some(dest), path, Some(iface), method, body)
+            .await
             .map_err(e)?
             .body()
             .deserialize::<R>()
@@ -161,6 +172,59 @@ impl DbusSource {
     {
         let v: OwnedValue = self.call(dest, path, "org.freedesktop.DBus.Properties", "Get", &(iface, name))?;
         T::try_from(v).map_err(e)
+    }
+
+    async fn read_info(&self, o: &ObjRef) -> Result<NodeInfo, String> {
+        let (b, p) = (o.bus.as_str(), o.path.as_str());
+        // 第一批只查询状态和两种角色标识。确认可见、非密码后才取属性。
+        let (states, role, role_name) = join3(
+            self.call_async::<_, Vec<u32>>(b, p, ACCESSIBLE, "GetState", &()),
+            self.call_async(b, p, ACCESSIBLE, "GetRole", &()),
+            self.call_async(b, p, ACCESSIBLE, "GetRoleName", &()),
+        )
+        .await;
+        let mut info = NodeInfo {
+            states: states?,
+            role: role?,
+            role_name: role_name?,
+            ..Default::default()
+        };
+        if info.secure() || (p != ROOT && !crate::atspi::has_state(&info.states, crate::atspi::state::SHOWING)) {
+            return Ok(info);
+        }
+        let (interfaces, props) = join(
+            self.call_async(b, p, ACCESSIBLE, "GetInterfaces", &()),
+            self.call_async::<_, std::collections::HashMap<String, OwnedValue>>(
+                b,
+                p,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                &(ACCESSIBLE,),
+            ),
+        )
+        .await;
+        info.interfaces = interfaces?;
+        let mut props = props.unwrap_or_default();
+        info.child_count = props.remove("ChildCount").and_then(|v| i32::try_from(v).ok());
+        for (key, field) in [("Name", &mut info.name), ("Description", &mut info.description)] {
+            *field = match props.remove(key).and_then(|v| String::try_from(v).ok()) {
+                Some(s) => s,
+                None => self
+                    .call_async::<_, OwnedValue>(b, p, "org.freedesktop.DBus.Properties", "Get", &(ACCESSIBLE, key))
+                    .await
+                    .ok()
+                    .and_then(|v| String::try_from(v).ok())
+                    .unwrap_or_default(),
+            };
+        }
+        if info.has(COMPONENT) {
+            info.extents = self
+                .call_async::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+                .await
+                .ok()
+                .map(|(x, y, w, h)| [x, y, w, h]);
+        }
+        Ok(info)
     }
 
     /// Application names for `--private`, with each application's pid.
@@ -215,46 +279,21 @@ impl Source for DbusSource {
     }
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
-        let (b, p) = (o.bus.as_str(), o.path.as_str());
-        let states = self.call::<_, Vec<u32>>(b, p, ACCESSIBLE, "GetState", &())?;
-        // 应用根没有 SHOWING，隐藏子树只需一次往返。
-        if p != ROOT && !crate::atspi::has_state(&states, crate::atspi::state::SHOWING) {
-            return Ok(NodeInfo {
-                states,
-                ..Default::default()
-            });
-        }
-        let mut info = NodeInfo {
-            states,
-            role: self.call(b, p, ACCESSIBLE, "GetRole", &())?,
-            role_name: self.call(b, p, ACCESSIBLE, "GetRoleName", &())?,
-            ..Default::default()
-        };
-        if info.secure() {
-            return Ok(info);
-        }
-        info.interfaces = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
-        if info.has(COMPONENT) {
-            info.extents = self
-                .call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                .ok()
-                .map(|(x, y, w, h)| [x, y, w, h]);
-        }
-        // 一次获取名称、说明与子节点数；旧工具包缺字段时保留单独查询。
-        let mut props: std::collections::HashMap<String, OwnedValue> = self
-            .call(b, p, "org.freedesktop.DBus.Properties", "GetAll", &(ACCESSIBLE,))
-            .unwrap_or_default();
-        let mut string = |key: &str| {
-            props
-                .remove(key)
-                .and_then(|v| String::try_from(v).ok())
-                .or_else(|| self.prop(b, p, ACCESSIBLE, key).ok())
-                .unwrap_or_default()
-        };
-        info.name = string("Name");
-        info.description = string("Description");
-        info.child_count = props.remove("ChildCount").and_then(|v| i32::try_from(v).ok());
-        Ok(info)
+        zbus::block_on(self.read_info(o))
+    }
+
+    fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<(NodeInfo, Option<String>)>> {
+        zbus::block_on(join_all(objects.iter().map(|obj| async {
+            let info = self.read_info(obj).await.ok()?;
+            let value = if info.needs_text(false) {
+                self.call_async(&obj.bus, &obj.path, TEXT, "GetText", &(0i32, crate::atspi::MAX_TEXT))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            Some((info, value))
+        })))
     }
 
     fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {

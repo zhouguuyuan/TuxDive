@@ -58,7 +58,23 @@ The observation-only benchmark uses the existing AT-SPI2 stack without changing 
 /usr/bin/python3 -I scripts/bench_linux_cdp.py -n 30
 ```
 
-The AT-SPI benchmark uses a local synthetic GTK fixture (139 nodes, 53 actionable nodes, 20 snapshots): tree snapshots measured median **64.3 ms** and p95 **85.9 ms**. The existing user-provided Wayland capture baseline was approximately **21.3 ms** grab plus **2.0 ms** JPEG encoding. Therefore a naive full AT-SPI tree walk is not automatically faster than capture; its advantage is lower payload and semantic targets, not necessarily lower per-snapshot latency.
+The Python AT-SPI benchmark only counts accessible nodes and roles. On a local synthetic GTK fixture (139 nodes, 53 actionable nodes, 20 snapshots), it measured median **64.3 ms** and p95 **85.9 ms**. The existing user-provided Wayland capture baseline was approximately **21.3 ms** grab plus **2.0 ms** JPEG encoding. Therefore a naive full AT-SPI tree walk is not automatically faster than capture; its advantage is lower payload and semantic targets, not necessarily lower per-snapshot latency.
+
+### Rust 客户端的 AT-SPI 实测
+
+```bash
+clients/linux/scripts/bench_atspi.sh 31 13  # 采样次数、表单行数（各 1–100）
+```
+
+需要 Linux 图形会话、Cargo、`dbus-run-session`、`gdbus`、`at-spi2-core` 和系统 Python 的 GTK 3 绑定（`python3-gi`、`gir1.2-gtk-3.0`）。运行时会在当前显示器短暂显示合成窗口，请勿操作。脚本使用独立会话和无障碍总线，只读该窗口，不截图、不发输入、不调用模型。
+
+- `full`：release 版 `read_tree`，含进程归属验证、属性、坐标、文本和树构建，不含编译、窗口启动、预热和后续元素表序列化。每轮计时后比对整棵树和对象顺序，空树、缺失测试控件或结果漂移会报错。
+- `hits`：`AtspiAx::observe` 真正返回 `None` 的次数和耗时，未命中不计入，零命中显示 `null`。`change_seen_ms` 从通知合成窗口修改按钮到读取新标签，包含窗口轮询、事件递送和重新读取；不是单次 D-Bus 耗时。
+- 保留 [zbus 的同一连接](https://docs.rs/zbus/5.13.2/zbus/blocking/connection/struct.Connection.html#method.inner)，用 [futures-util](https://docs.rs/futures-util/0.3.34/futures_util/future/fn.join_all.html)（MIT 或 Apache-2.0）按序收集每批最多 8 个同级节点。两者已在工作区锁定。先验证归属，再读状态和角色，密码节点不取文本、不下钻。不使用 [Cache.GetItems](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Cache.html)，因为它会在可见性与密码过滤前返回整棵应用树的名称、描述等属性，且仍缺坐标。
+
+2026-12-18，13 行合成表单，51 个节点、43 个元素，每组 31 次。首次同窗顺序对照（旧版 → 新版）全量读取中位数 128.983 → 12.002 ms，P95 237.737 → 29.575 ms。新版从脚本独立复测为 19.550 / 145.348 ms（中位数 / P95），静态命中 31/31，命中中位数 0.700 ms，按钮更新在 72.666 ms 后可见。主机负载波动很大，不把这一次顺序对照的倍数当成稳定收益。以上不含截图、模型或执行耗时。
+
+### 浏览器对照
 
 The CDP benchmark launches an isolated synthetic Chromium profile and uses only `127.0.0.1`. On 2026-12-17, with 30 repetitions, three warm-up rounds and 138 AX nodes / 13 form rows, the measured steady-state results were:
 

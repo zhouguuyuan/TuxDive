@@ -512,6 +512,7 @@ name = "freefall-linux"
 version = "0.3.0"
 dependencies = [
  "freefall-client-core",
+ "futures-util",
  "jpeg-encoder",
  "pipewire",
  "serde",
