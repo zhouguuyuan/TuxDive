@@ -22,6 +22,11 @@ pub trait Capture {
     /// coordinates (X11) or cannot change (portal snapshots). The session
     /// calls this at the top of every capture cycle.
     fn refresh(&mut self) {}
+    /// 流式后端是否已经收到与上次采集不同的缓冲帧。不是像素变化判定。
+    /// None 表示无法判断（包括按需抓取），不能等待它或用它代替归属检查。
+    fn frame_advanced(&self) -> Option<bool> {
+        None
+    }
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;

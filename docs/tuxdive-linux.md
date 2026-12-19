@@ -83,7 +83,7 @@ TUXDIVE_BENCH_SLOW_PEER=1 clients/linux/scripts/bench_atspi.sh 31 13  # 另开�
 
 ### 私有窗口提前刷新
 
-Linux Private 模式在单个目标应用的 [AT-SPI 事件](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Event.Object.html) 到来时标记变化。任务运行中，首次变化在下一次消息处理后即可走原有 `capture_once` 流程。仅在目标事件订阅有效且不处于限频期时，把空闲消息检查间隔从最多 100 ms 缩短到 25 ms。这增加了本地唤醒次数，不会每次检查都截图或读取总线。有变化待发时，现有 `pump` 最多等到允许刷新的时刻，仍先处理停止消息。空闲后最多可连续快速刷新 3 次，两次之间至少间隔 50 ms（从上次采集完成计）。持续变化每 250 ms 补一个名额，长期平均不超过 4 次/秒，短时流量会增加。限频依据变化的时间，不猜测变化是由用户、动作还是动画引起。采集被拒绝后等一秒再试。复用已有的超时接收接口和基准的 [Rust 内存通道](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv_timeout)，无需引入 [winit 事件循环](https://docs.rs/winit/latest/winit/event_loop/enum.ControlFlow.html)。
+Linux Private 模式在单个目标应用的 [AT-SPI 事件](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Event.Object.html) 到来时标记变化。任务运行中，首次变化不受限频延迟，处理消息并检查流式帧是否就绪后，仍走原有 `capture_once` 流程。仅在目标事件订阅有效且不处于限频期时，把空闲消息检查间隔从最多 100 ms 缩短到 25 ms。这增加了本地唤醒次数，不会每次检查都截图或读取总线。有变化待发时，现有 `pump` 最多等到允许刷新的时刻，仍先处理停止消息。空闲后最多可连续快速刷新 3 次，两次之间至少间隔 50 ms（从上次采集完成计）。持续变化每 250 ms 补一个名额，长期平均不超过 4 次/秒，短时流量会增加。限频依据变化的时间，不猜测变化是由用户、动作还是动画引起。采集被拒绝后等一秒再试。复用已有的超时接收接口和基准的 [Rust 内存通道](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv_timeout)，无需引入 [winit 事件循环](https://docs.rs/winit/latest/winit/event_loop/enum.ControlFlow.html)。
 
 无变化、全屏、多应用根、无可用事件流或不支持该通知的后端仍保留约一秒刷新。目标查询和动作前复核都实时读取，不消费帧通知。控制模式即使无变化也不复用观察缓存。事件不授权采集或输入，仍需原有共享授权、窗口归属校验和急停检查；不改 Brain、模型调度或协议。
 
@@ -91,9 +91,17 @@ Linux Private 模式在单个目标应用的 [AT-SPI 事件](https://gnome.pages
 
 同日加上无响应窗口，首次更新 **42.5 ms**，后续 4 次 259.6–263.0 ms。全名称对照一次耗时 1500.5 ms；指定 PID 查询 31 次，中位数 / P95 为 **0.459 / 0.630 ms**。全量读树 31 次为 **11.822 / 16.299 ms**；静态缓存命中 31/31，为 **0.259 / 0.452 ms**。单独测得 `change_seen_ms` 为 35.6 ms。各项分开采样，不能相加推算整条指令的耗时。
 
-同日换成短时连发后，单窗口 5 次分别为 35.6、65.5、66.2、172.9、225.5 ms。双窗口有一次未读到合成文本，保留失败；增加树与表阶段计数后未复现，尚不能确定原因。为避免干扰用户，合成窗口现在向桌面请求不获取焦点。最终双窗口 5 次为 **47.5、82.7、74.2、115.4、242.4 ms**，合计约 562 ms，之前约 1091 ms。样本仅展示短时响应与限频，不代表持续帧率或每次动作的执行时间。
+同日换成短时连发后，单窗口 5 次分别为 35.6、65.5、66.2、172.9、225.5 ms。双窗口有一次未读到合成文本，保留失败；增加树与表阶段计数后未复现，尚不能确定原因。为避免干扰用户，合成窗口现在向桌面请求不获取焦点。最终双窗口 5 次为 **47.5、82.7、74.2、115.4、242.4 ms**，合计约 562 ms，之前约 1088 ms。样本仅展示短时响应与限频，不代表持续帧率或每次动作的执行时间。
 
 限频参考 [governor 的突发额度](https://docs.rs/governor/latest/governor/struct.Quota.html)（MIT）。客户端只有一个同步采集循环，直接用已有单调时钟计算允许刷新时间，不额外引入调度器或依赖。上游执行后的 `_settle` 仍以动作之后的像素变化为准；更早收到元素表不等同于已经确认动作成功。
+
+### Wayland：结构化事件早于画面
+
+AT-SPI 通知可能比合成器先到。若立即重发旧图，读树又消费了唯一的变化通知，新画面就可能等到下一秒才发出。现在只有 Private 目标有待处理通知、且 PipeWire 仍提供上次采集的同一缓冲帧时，才给合成器最多 32 ms。期间通过 `pump` 每次最多等待 4 ms，停止和任务结束消息优先。若仍未等到，先送出这一帧及对应元素表；接下来 250 ms 内若检测到新帧，可按原限频补发一次，不依赖第二个通知。按需截图不等待。这里的时间限制针对调度等待，不包含读取、编码、传输或系统调度延迟。
+
+复用 Rust 标准库的 [Weak::ptr_eq](https://doc.rust-lang.org/std/sync/struct.Weak.html#method.ptr_eq) 比较两次读取是否来自同一次 `Arc` 发布，不需要保留旧像素或新建线程。即使内容相同，新发布也有新标识；是否真的发生画面变化仍由上游比较 JPEG 决定。
+
+在 `clients/` 运行 `cargo test --locked -j1 -p freefall-client-core --lib runner::tests::stream_frame_follows_an_early_accessibility_event -- --exact`。2026-12-19，虚拟时钟下，唯一一次通知在 0 ms、新缓冲帧在 16 ms 就绪：旧版在 0 ms 采到旧帧，1000 ms 才采到新帧；修复后首次采集为 **16 ms**。若 80 ms 才就绪，则 32 ms 首发、82 ms 补发；若任务在 8 ms 或 16 ms 结束，则不采集。该测试运行真实客户端调度和采集流程，使用模拟后端和传输，不是实际 Wayland 或自然语言任务的端到端测速。
 
 ### Wayland 帧内存开销
 

@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
@@ -326,13 +326,21 @@ impl RawFrame {
 }
 
 pub trait FrameSource {
+    /// 同一次发布共享同一个 Arc，新发布使用新的分配，即使画面内容相同。
     fn latest(&self) -> Option<Arc<RawFrame>>;
+
+    fn advanced_since(&self, last: &Weak<RawFrame>) -> Option<bool> {
+        let current = self.latest()?;
+        Some(!last.ptr_eq(&Arc::downgrade(&current)))
+    }
 }
 
 /// Capture over a portal stream.
 pub struct PortalCapture {
     session: Rc<PortalSession>,
     frames: Box<dyn FrameSource>,
+    /// 只保留上一帧的分配标识，不延长其像素数据的寿命。
+    last: Weak<RawFrame>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
 }
@@ -342,6 +350,7 @@ impl PortalCapture {
         PortalCapture {
             session,
             frames,
+            last: Weak::new(),
             target,
         }
     }
@@ -362,6 +371,10 @@ impl PortalCapture {
 }
 
 impl Capture for PortalCapture {
+    fn frame_advanced(&self) -> Option<bool> {
+        self.frames.advanced_since(&self.last)
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         let size = self.frame_size();
         let Some(b) = self.bounds(size) else { return Vec::new() };
@@ -406,8 +419,10 @@ impl Capture for PortalCapture {
             (true, _) => return Err("Private mode without a window stream".into()),
         };
         let canvas = canvas.fit_width(pixels::frame_width());
+        let jpeg = canvas.jpeg(pixels::JPEG_QUALITY)?;
+        self.last = Arc::downgrade(&f);
         Ok(Frame {
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
+            jpeg,
             width: canvas.width,
             height: canvas.height,
             owner,
@@ -631,6 +646,33 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_repeated_reads_new_publications_and_closed_streams() {
+        struct StreamSlot(Option<Arc<RawFrame>>);
+        impl FrameSource for StreamSlot {
+            fn latest(&self) -> Option<Arc<RawFrame>> {
+                self.0.clone()
+            }
+        }
+        let frame = || {
+            Arc::new(RawFrame {
+                width: 1,
+                height: 1,
+                stride: 4,
+                format: PixelFormat::BGRX,
+                data: vec![0; 4],
+            })
+        };
+        let mut slot = StreamSlot(Some(frame()));
+        let last = Arc::downgrade(&slot.latest().unwrap());
+        assert_eq!(slot.advanced_since(&last), Some(false));
+        slot.0 = Some(frame());
+        assert!(last.upgrade().is_none(), "不得保留旧像素");
+        assert_eq!(slot.advanced_since(&last), Some(true));
+        slot.0 = None;
+        assert_eq!(slot.advanced_since(&last), None);
+    }
 
     #[test]
     fn full_and_cropped_portal_frames_preserve_rgb_padding_and_clip() {

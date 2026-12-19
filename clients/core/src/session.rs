@@ -209,6 +209,12 @@ impl<T: Transport> Client<T> {
         self.b.ax.frame_pending()
     }
 
+    /// 仅在已经获得目标变化通知后查询流状态；不消费通知或抓取像素。
+    pub(crate) fn frame_advanced(&self) -> Option<bool> {
+        self.binding()?;
+        self.b.capture.frame_advanced()
+    }
+
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
         let mut modes = vec![Mode::DryRun];

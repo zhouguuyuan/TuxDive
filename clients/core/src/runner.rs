@@ -364,12 +364,48 @@ pub fn run_pending_task<T: Transport>(
 struct ChangePacer {
     next: Duration,
     replenished: Duration,
+    align_until: Option<Duration>,
+    follow_until: Duration,
 }
 
 impl ChangePacer {
+    /// 返回下次检查前最多可等多久；零表示已到采集时刻，仍须先处理消息。
+    fn wait<T: Transport>(&mut self, now: Duration, c: &Client<T>) -> Duration {
+        let poll = Duration::from_millis(100);
+        let Some(pending) = c.frame_pending() else {
+            self.align_until = None;
+            self.follow_until = Duration::ZERO;
+            return poll;
+        };
+        if now < self.next {
+            return poll.min(self.next - now);
+        }
+        if !pending {
+            // 纯语义变化已发出。若合成器稍后补上新画面，不必再等第二个 AX 事件。
+            if now < self.follow_until && c.frame_advanced() == Some(true) {
+                return Duration::ZERO;
+            }
+            return Duration::from_millis(25);
+        }
+        if c.frame_advanced() != Some(false) {
+            self.align_until = None;
+            return Duration::ZERO;
+        }
+        // 事件可能领先于合成。在同一事件上只等待一次，不阻塞停止、命令或查询。
+        let until = self
+            .align_until
+            .get_or_insert_with(|| now.saturating_add(Duration::from_millis(32)));
+        until.saturating_sub(now).min(Duration::from_millis(4))
+    }
+
     fn captured(&mut self, finished: Duration) {
         const PERIOD: Duration = Duration::from_millis(250);
         const MIN_GAP: Duration = Duration::from_millis(50);
+        self.follow_until = if self.align_until.take().is_some() {
+            finished.saturating_add(PERIOD)
+        } else {
+            Duration::ZERO
+        };
         self.replenished = self.replenished.max(finished).saturating_add(PERIOD);
         self.next = finished
             .saturating_add(MIN_GAP)
@@ -399,14 +435,7 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        // 已有变化时只等到可刷新时刻；即使到期也先处理已到达的停止消息。
-        let poll = Duration::from_millis(100);
-        let wait = match c.frame_pending() {
-            None => poll,
-            // 仅在目标事件流可用、且允许发帧时缩短空闲等待，不增加截图或总线查询。
-            Some(false) if before >= changes.next => Duration::from_millis(25),
-            Some(_) => poll.min(changes.next.saturating_sub(before)),
-        };
+        let wait = changes.wait(before, c);
         let event = c.pump(remaining.min(wait))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
@@ -431,13 +460,16 @@ fn wait_for_task<T: Transport>(
             break;
         }
         // 等待期间也可能收到变化。无事件仍按一秒刷新，采集被拒绝时不因旧标志频繁重试。
-        let changed = now >= changes.next && c.frame_pending() == Some(true);
+        let changed = changes.wait(now, c).is_zero();
         if changed || now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             let sent = c.capture_once()?;
             last_frame = elapsed();
             if !sent {
-                changes.next = last_frame.saturating_add(Duration::from_secs(1));
-            } else if changed {
+                changes = ChangePacer {
+                    next: last_frame.saturating_add(Duration::from_secs(1)),
+                    ..Default::default()
+                };
+            } else if changed || changes.align_until.is_some() {
                 changes.captured(last_frame);
             }
         }
@@ -921,6 +953,107 @@ mod tests {
             .unwrap();
             assert_eq!(*h.grabs.borrow(), expected);
         }
+    }
+
+    #[test]
+    fn stream_frame_follows_an_early_accessibility_event() {
+        use crate::backend::{Accessibility, AxAction, Capture, Frame};
+        use crate::privacy::{AxNode, CapturePlan, WindowInfo};
+        use crate::protocol::{AxElement, DisplayInfo, encode, ev};
+        use crate::transport::Incoming;
+        use serde_json::json;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        // 虚拟时间：首帧发完立即收到唯一一次 AX 事件，合成器稍后才交付新像素。
+        struct Event(Cell<bool>);
+        impl Accessibility for Event {
+            fn frame_pending(&self) -> Option<bool> {
+                Some(self.0.get())
+            }
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+                self.0.set(false);
+                Ok(Vec::new())
+            }
+            fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+                unreachable!()
+            }
+        }
+        struct Stream {
+            inner: Box<dyn Capture>,
+            clock: Rc<Cell<Duration>>,
+            ready: Option<Duration>,
+            frames: Rc<RefCell<Vec<(u128, bool)>>>,
+        }
+        impl Capture for Stream {
+            fn frame_advanced(&self) -> Option<bool> {
+                self.ready.map(|at| self.clock.get() >= at)
+            }
+            fn displays(&self) -> Vec<DisplayInfo> {
+                self.inner.displays()
+            }
+            fn display_bounds(&self, id: u32) -> Option<[f64; 4]> {
+                self.inner.display_bounds(id)
+            }
+            fn windows(&self) -> Vec<WindowInfo> {
+                self.inner.windows()
+            }
+            fn grab(&mut self, id: u32, plan: &CapturePlan) -> Result<Frame, String> {
+                let frame = self.inner.grab(id, plan)?;
+                self.frames
+                    .borrow_mut()
+                    .push((self.clock.get().as_millis(), self.frame_advanced() != Some(false)));
+                Ok(frame)
+            }
+        }
+        struct Clock(Rc<Cell<Duration>>, Duration);
+        impl Transport for Clock {
+            fn send_binary(&mut self, _: Vec<u8>) -> Result<(), String> {
+                Ok(())
+            }
+            fn send_text(&mut self, _: String) -> Result<(), String> {
+                Ok(())
+            }
+            fn recv(&mut self, wait: Duration) -> Result<Option<Incoming>, String> {
+                let now = self.0.get() + wait;
+                self.0.set(now);
+                if now < self.1 {
+                    return Ok(None);
+                }
+                let done = json!({"task_id":1,"state":"done","title":"test"});
+                Ok(Some(Incoming::Text(encode(ev::TASK_UPDATED, Some("s"), 0., 1, &done))))
+            }
+        }
+        let check = |ready: Option<u64>, end| {
+            let clock = Rc::new(Cell::new(Duration::ZERO));
+            let frames = Rc::new(RefCell::new(Vec::new()));
+            let (mut b, _) = fakes::backends(Some(FAKE_TARGET));
+            b.ax = Box::new(Event(Cell::new(true)));
+            b.capture = Box::new(Stream {
+                inner: b.capture,
+                clock: clock.clone(),
+                ready: ready.map(Duration::from_millis),
+                frames: frames.clone(),
+            });
+            let mut cfg = ClientConfig::new("test");
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Fixture".into(),
+            };
+            let mut client = Client::new(cfg, Clock(clock.clone(), Duration::from_millis(end)), b);
+            wait_for_task(&mut client, Duration::from_secs(2), || clock.get(), |_| {}).unwrap();
+            frames.take()
+        };
+        let normal = check(Some(16), 1100);
+        assert_eq!(normal[0], (16, true), "采集时间及新帧状态: {normal:?}");
+        assert_eq!(check(Some(16), 8), []);
+        assert_eq!(check(Some(16), 16), [], "结束与新帧同时到达时，结束优先");
+        assert_eq!(check(None, 100), [(0, true)]);
+        assert_eq!(check(Some(0), 100), [(0, true)]);
+        assert_eq!(check(Some(5000), 500), [(32, false)]);
+        assert_eq!(check(Some(80), 500), [(32, false), (82, true)]);
+        assert_eq!(check(Some(320), 500), [(32, false)], "补发窗口不能无限延续");
     }
 
     #[test]
