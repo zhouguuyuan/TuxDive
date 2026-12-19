@@ -45,6 +45,14 @@ pub trait Accessibility {
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String>;
+    /// 只窥视变化标记，不做 I/O，也不清除标记。None 表示没有可用的事件订阅。
+    fn frame_pending(&self) -> Option<bool> {
+        None
+    }
+    /// 控制模式的帧必须实时读取；与单次查询分开，避免查询消耗帧通知。
+    fn live_frame(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.tree(target, region, frame)
+    }
     /// 仅供连续观察。None 表示上次观察的表仍有效；查询及动作必须调用 tree。
     fn observe(
         &mut self,

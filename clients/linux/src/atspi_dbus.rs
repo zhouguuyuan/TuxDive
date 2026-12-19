@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use futures_util::future::{join, join_all, join3};
+use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
@@ -26,6 +27,8 @@ const ACTION: &str = "org.a11y.atspi.Action";
 const COORD_SCREEN: u32 = 0;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+// 限制并发占用，避免一次把整个桌面的请求塞进连接队列。
+const APP_WINDOW: usize = 16;
 
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
@@ -227,22 +230,59 @@ impl DbusSource {
         Ok(info)
     }
 
-    /// Application names for `--private`, with each application's pid.
+    async fn connection_pid(&self, bus: &str) -> Option<u32> {
+        self.call_async(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            &(bus,),
+        )
+        .await
+        .ok()
+    }
+
     pub fn app_names(&mut self) -> Vec<(u32, String)> {
-        let mut out = Vec::new();
-        for app in self.apps().unwrap_or_default() {
-            if let (Some(pid), Some(name)) = (
-                self.pid(&app.bus),
-                self.prop::<String>(&app.bus, &app.path, ACCESSIBLE, "Name").ok(),
-            ) {
-                out.push((pid, name));
-            }
-        }
-        out
+        self.app_names_for(None)
+    }
+
+    /// pid:N 只请求目标的名称。按名匹配时仍须等所有候选返回，不能抢选第一个。
+    pub fn app_names_for(&mut self, target_pid: Option<u32>) -> Vec<(u32, String)> {
+        let apps = self.app_pids().unwrap_or_default();
+        let selected = apps.iter().filter(|(_, pid)| target_pid.is_none_or(|t| t == *pid));
+        let src = &*self;
+        zbus::block_on(
+            stream::iter(selected)
+                .map(|(app, pid)| async move {
+                    let name = src
+                        .call_async::<_, OwnedValue>(
+                            &app.bus,
+                            &app.path,
+                            "org.freedesktop.DBus.Properties",
+                            "Get",
+                            &(ACCESSIBLE, "Name"),
+                        )
+                        .await
+                        .ok()?;
+                    Some((*pid, String::try_from(name).ok()?))
+                })
+                .buffered(APP_WINDOW)
+                .filter_map(std::future::ready)
+                .collect(),
+        )
     }
 }
 
 impl Source for DbusSource {
+    fn change_pending(&self) -> Option<bool> {
+        let watch = self.watch.as_ref()?;
+        (!watch.reader.is_finished()).then(|| watch.dirty.load(Ordering::Acquire))
+    }
+
+    fn stop_watching(&mut self) {
+        self.watch = None;
+    }
+
     fn unchanged(&mut self, bus: &str) -> bool {
         if let Some(w) = &self.watch
             && w.bus == bus
@@ -268,14 +308,22 @@ impl Source for DbusSource {
     }
 
     fn pid(&mut self, bus: &str) -> Option<u32> {
-        self.call(
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "GetConnectionUnixProcessID",
-            &(bus,),
-        )
-        .ok()
+        zbus::block_on(self.connection_pid(bus))
+    }
+
+    fn app_pids(&mut self) -> Result<Vec<(ObjRef, u32)>, String> {
+        let apps = self.apps()?;
+        let src = &*self;
+        Ok(zbus::block_on(
+            stream::iter(apps)
+                .map(|app| async move {
+                    let pid = src.connection_pid(&app.bus).await?;
+                    Some((app, pid))
+                })
+                .buffered(APP_WINDOW)
+                .filter_map(std::future::ready)
+                .collect(),
+        ))
     }
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {

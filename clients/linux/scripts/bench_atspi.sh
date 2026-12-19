@@ -36,17 +36,24 @@ if ! gdbus wait --session --timeout 5 org.a11y.Bus; then
   cat "$SCRATCH/atspi.log" >&2
   exit 1
 fi
-/usr/bin/python3 -I "$ROOT/clients/linux/fixtures/gtk_bench_fixture.py" "$SCRATCH/ready" --rows "$ROWS" \
-  >"$SCRATCH/fixture.log" 2>&1 &
-fixture=$!
-PIDS+=("$fixture")
-for _ in $(seq 200); do
-  [[ -s $SCRATCH/ready ]] && break
-  kill -0 "$fixture" 2>/dev/null || break
-  sleep 0.05
-done
-if [[ ! -s $SCRATCH/ready ]]; then
-  cat "$SCRATCH/fixture.log" >&2
+start_fixture() {
+  local ready=$1 pid
+  shift
+  /usr/bin/python3 -I "$ROOT/clients/linux/fixtures/gtk_bench_fixture.py" "$ready" "$@" >"$ready.log" 2>&1 &
+  pid=$!
+  PIDS+=("$pid")
+  for _ in $(seq 200); do
+    [[ -s $ready ]] && return 0
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  cat "$ready.log" >&2
   exit 1
+}
+start_fixture "$SCRATCH/ready" --rows "$ROWS"
+args=("${PIDS[-1]}" "$REPEATS" "$SCRATCH/ready.change")
+if [[ ${TUXDIVE_BENCH_SLOW_PEER:-0} == 1 ]]; then
+  start_fixture "$SCRATCH/peer" --rows 1 --slow-peer
+  args+=("${PIDS[-1]}")
 fi
-"$ROOT/clients/target/release/examples/atspi_bench" "$fixture" "$REPEATS" "$SCRATCH/ready.change"
+"$ROOT/clients/target/release/examples/atspi_bench" "${args[@]}"

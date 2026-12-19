@@ -295,8 +295,7 @@ pub fn run_interactive(
         output("first capture sent no frame".into());
     }
     c.send_text(text)?;
-    let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), &mut output);
+    let outcome = run_pending_task(&mut c, Duration::from_secs(a.seconds), &mut output);
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -349,6 +348,16 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
         .collect()
 }
 
+/// 在首帧和请求已发送的会话中处理任务。退出后由调用方释放输入。
+pub fn run_pending_task<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    let start = Instant::now();
+    wait_for_task(c, budget, || start.elapsed(), output)
+}
+
 /// Answer the brain until the task ends. `Ok` when it is done or the user
 /// pressed Esc twice (their own stop, reported as a line); an error when the
 /// brain stopped it or `budget` ran out. Polls take the remaining budget, so a
@@ -360,8 +369,11 @@ fn wait_for_task<T: Transport>(
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    // 首次变化不用等满一个节流周期；只限制连续的提前刷新。
+    let mut next_change = Duration::ZERO;
     loop {
-        let remaining = budget.saturating_sub(elapsed());
+        let before = elapsed();
+        let remaining = budget.saturating_sub(before);
         if remaining.is_zero() {
             break;
         }
@@ -369,7 +381,15 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        // 已有变化时只等到可刷新时刻；即使到期也先处理已到达的停止消息。
+        let poll = Duration::from_millis(100);
+        let wait = match c.frame_pending() {
+            None => poll,
+            // 仅在目标事件流可用、且允许发帧时缩短空闲等待，不增加截图或总线查询。
+            Some(false) if before >= next_change => Duration::from_millis(25),
+            Some(_) => poll.min(next_change.saturating_sub(before)),
+        };
+        let event = c.pump(remaining.min(wait))?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -392,9 +412,16 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
-            c.capture_once()?;
+        // 等待期间也可能收到变化。无事件仍按一秒刷新，采集被拒绝时不因旧标志频繁重试。
+        let changed = now >= next_change && c.frame_pending() == Some(true);
+        if changed || now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            let sent = c.capture_once()?;
             last_frame = elapsed();
+            if !sent {
+                next_change = last_frame.saturating_add(Duration::from_secs(1));
+            } else if changed {
+                next_change = last_frame.saturating_add(Duration::from_millis(250));
+            }
         }
     }
     Err(TASK_TIMEOUT.into())
@@ -794,6 +821,70 @@ mod tests {
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
             let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), |_| {});
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
+        }
+    }
+
+    #[test]
+    fn private_changes_refresh_early_but_never_after_done_or_on_full_screen() {
+        use crate::backend::{Accessibility, AxAction};
+        use crate::privacy::AxNode;
+        use crate::protocol::{AxElement, encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        // 首个变化可立即刷新，此后连续变化合并，间隔至少 250 ms。
+        struct Busy;
+        impl Accessibility for Busy {
+            fn frame_pending(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+                panic!("观察不应执行动作")
+            }
+        }
+        for (target, expected) in [(Some(FAKE_TARGET), 3), (None, 1)] {
+            let (transport, mut brain) = mem_pair();
+            let (mut backends, h) = fakes::backends(target);
+            backends.ax = Box::new(Busy);
+            let mut cfg = ClientConfig::new("test");
+            if let Some(binding) = target {
+                cfg.scope = CaptureScope::Private {
+                    display: 1,
+                    binding,
+                    name: "Fixture".into(),
+                };
+            }
+            let mut c = Client::new(cfg, transport, backends);
+            let created = json!({"session":"s_1","brain":"test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0., 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            assert!(c.capture_once().unwrap());
+            for (i, state) in ["active", "active", "active", "done"].iter().enumerate() {
+                let task = json!({"task_id":1,"state":state,"title":"test"});
+                brain
+                    .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1., i as u64 + 2, &task))
+                    .unwrap();
+            }
+            // 第一次变化在 1 ms，250 ms 时只过去 249 ms，251 ms 才允许第二次。
+            // 全屏不发提前帧，也不读取额外的采集完成时刻。
+            let mut clock = if target.is_some() {
+                [0, 1, 1, 1, 250, 250, 251, 251, 501].iter()
+            } else {
+                [0, 1, 1, 250, 250, 251, 501].iter()
+            };
+            wait_for_task(
+                &mut c,
+                Duration::from_secs(2),
+                || Duration::from_millis(*clock.next().unwrap()),
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(*h.grabs.borrow(), expected);
         }
     }
 

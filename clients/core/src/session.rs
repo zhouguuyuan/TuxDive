@@ -203,6 +203,12 @@ impl<T: Transport> Client<T> {
         self.cfg.scope.binding()
     }
 
+    /// 事件只允许提前采集已绑定窗口，不能代替 capture_once 的逐帧校验。
+    pub(crate) fn frame_pending(&self) -> Option<bool> {
+        self.binding()?;
+        self.b.ax.frame_pending()
+    }
+
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
         let mut modes = vec![Mode::DryRun];
@@ -357,7 +363,7 @@ impl<T: Transport> Client<T> {
         let tree = if self.cfg.mode.posts_nothing() {
             self.b.ax.observe(target, region, size)?
         } else {
-            Some(self.b.ax.tree(target, region, size)?)
+            Some(self.b.ax.live_frame(target, region, size)?)
         };
         let next = tree.map(|roots| privacy::element_table(&roots, target, size));
         if let Some((last_size, truncated)) = self.last_table

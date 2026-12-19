@@ -49,6 +49,26 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         Ok(roots)
     }
 
+    fn frame_pending(&self) -> Option<bool> {
+        self.src.change_pending()
+    }
+
+    fn live_frame(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
+        self.snapshot = None;
+        self.last_target = None;
+        let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
+        if let [app] = apps.as_slice() {
+            // 只在采集帧时消费变化。控制模式即使没有变化也要实时读取。
+            self.src.unchanged(&app.bus);
+        } else {
+            self.src.stop_watching();
+        }
+        let (roots, listed) = atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
+        self.listed = listed;
+        self.last_target = Some(target);
+        Ok(roots)
+    }
+
     fn observe(
         &mut self,
         target: TargetBinding,
@@ -58,6 +78,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         self.last_target = None;
         let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
         let [app] = apps.as_slice() else {
+            self.src.stop_watching();
             self.snapshot = None;
             return Ok(Some(
                 atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps).0,
@@ -140,14 +161,24 @@ mod tests {
         assert!(ax.act(t, &go, &AxAction::Press).is_err());
         assert!(ax.observe(t, r, f).unwrap().is_some());
         assert!(ax.observe(t, r, [800, 600]).unwrap().is_some());
+        assert_eq!(ax.frame_pending(), Some(false));
         ax.src.clean = false;
+        assert_eq!(ax.frame_pending(), Some(true));
+        assert_eq!(ax.frame_pending(), Some(true));
         assert!(ax.observe(t, r, [800, 600]).unwrap().is_some());
-        ax.src.clean = true;
+        assert_eq!(ax.frame_pending(), Some(false));
         ax.snapshot.as_mut().unwrap().since -= Duration::from_secs(3);
         assert!(ax.observe(t, r, [800, 600]).unwrap().is_some());
         ax.src.info_reads.clear();
+        ax.live_frame(t, r, [800, 600]).unwrap();
+        assert!(!ax.src.info_reads.is_empty());
+        ax.src.clean = false;
+        ax.src.info_reads.clear();
         ax.tree(t, r, f).unwrap();
         assert!(!ax.src.info_reads.is_empty());
+        assert_eq!(ax.frame_pending(), Some(true), "单次查询不应消费变化通知");
+        ax.live_frame(t, r, f).unwrap();
+        assert_eq!(ax.frame_pending(), Some(false));
         ax.src.pids.clear();
         assert!(ax.observe(t, r, f).unwrap().unwrap().is_empty());
     }

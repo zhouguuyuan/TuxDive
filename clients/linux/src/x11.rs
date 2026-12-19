@@ -280,12 +280,26 @@ impl X11 {
     /// Candidates for `--private`: every process that owns a window, by
     /// /proc name, executable and WM_CLASS.
     pub fn candidates(&self, probe: &dyn ProcessProbe) -> Vec<Candidate> {
+        self.candidates_for(probe, None)
+    }
+
+    pub(crate) fn candidates_for(&self, probe: &dyn ProcessProbe, pid_filter: Option<u32>) -> Vec<Candidate> {
         let mut out = Vec::new();
         for w in self.list() {
             let Some(pid) = w.pid else { continue };
+            if pid_filter.is_some_and(|wanted| wanted != pid) {
+                continue;
+            }
             let Some(start_time) = probe.start_time(pid) else {
                 continue;
             };
+            if pid_filter.is_some() {
+                out.push(Candidate {
+                    binding: TargetBinding { pid, start_time },
+                    names: Vec::new(),
+                });
+                continue;
+            }
             let mut names = crate::proc::names(pid);
             let class = self
                 .conn

@@ -237,13 +237,20 @@ mod linux {
     const REGISTER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     const REGISTER_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-    fn atspi_candidates(src: &mut atspi_dbus::DbusSource, probe: &ProcProbe) -> Vec<Candidate> {
-        src.app_names()
+    fn atspi_candidates(
+        src: &mut atspi_dbus::DbusSource,
+        probe: &ProcProbe,
+        pid_filter: Option<u32>,
+    ) -> Vec<Candidate> {
+        src.app_names_for(pid_filter)
             .into_iter()
             .filter_map(|(pid, name)| {
                 let start_time = probe.start_time(pid)?;
-                let mut names = crate::proc::names(pid);
-                names.push(name);
+                let mut names = Vec::new();
+                if pid_filter.is_none() {
+                    names = crate::proc::names(pid);
+                    names.push(name);
+                }
                 Some(Candidate {
                     binding: TargetBinding { pid, start_time },
                     names,
@@ -253,6 +260,7 @@ mod linux {
     }
 
     pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
+        let pid_filter = private.map(target::pid_filter).transpose()?.flatten();
         let server = display::detect(&|k| std::env::var(k).ok());
         let probe = ProcProbe;
         let (monitor, tx) = ChannelMonitor::new();
@@ -271,8 +279,8 @@ mod linux {
                 let x = x11::X11::connect()?;
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
-                        let mut candidates = x.candidates(&probe);
-                        candidates.extend(atspi_candidates(a, &probe));
+                        let mut candidates = x.candidates_for(&probe, pid_filter);
+                        candidates.extend(atspi_candidates(a, &probe, pid_filter));
                         candidates
                     })?),
                     _ => None,
@@ -303,7 +311,7 @@ mod linux {
             DisplayServer::Wayland => {
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
-                        atspi_candidates(a, &probe)
+                        atspi_candidates(a, &probe, pid_filter)
                     })?),
                     _ => None,
                 };

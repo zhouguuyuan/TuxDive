@@ -21,7 +21,7 @@ fn main() {
 
     use freefall_client_core::backend::Accessibility;
     use freefall_client_core::privacy::{ProcessProbe, TargetBinding, element_table};
-    use freefall_linux::atspi::read_tree;
+    use freefall_linux::atspi::{Source, read_tree};
     use freefall_linux::atspi_dbus::DbusSource;
     use freefall_linux::ax::AtspiAx;
     use freefall_linux::proc::ProcProbe;
@@ -37,6 +37,35 @@ fn main() {
     let start_time = ProcProbe.start_time(pid).expect("合成窗口进程未运行");
     let target = TargetBinding { pid, start_time };
     let mut src = DbusSource::connect().expect("无障碍总线不可用");
+    let slow_peer = args.next().map(|s| s.parse::<u32>().expect("无效的对照窗口 PID"));
+    if let Some(peer) = slow_peer {
+        assert!(
+            src.app_pids().unwrap().iter().any(|(_, p)| *p == peer),
+            "对照窗口未注册"
+        );
+    }
+    let mut lookup = Vec::with_capacity(repeats);
+    for _ in 0..repeats {
+        let started = Instant::now();
+        let names = src.app_names_for(Some(pid));
+        lookup.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert!(matches!(names.as_slice(), [(p, _)] if *p == pid), "PID 筛选结果错误");
+    }
+    let all_names_ms = slow_peer.map(|peer| {
+        let started = Instant::now();
+        let names = src.app_names();
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(names.iter().any(|(p, _)| *p == pid));
+        assert!(
+            !names.iter().any(|(p, _)| *p == peer) && elapsed >= 1400.0,
+            "未复现无关窗口超时"
+        );
+        assert!(
+            lookup.iter().all(|&ms| ms < elapsed),
+            "PID 筛选未避开无关窗口的超时延迟"
+        );
+        elapsed
+    });
     let (region, frame) = ([0.0, 0.0, 1920.0, 1080.0], [1920, 1080]);
     let expected = read_tree(&mut src, target, &ProcProbe, region, frame).expect("预热读取失败");
     let (elements, _) = element_table(&expected.0, target, frame);
@@ -58,12 +87,12 @@ fn main() {
     }
 
     let mut ax = AtspiAx::new(src, Box::new(ProcProbe));
-    let mut observe = || ax.observe(target, region, frame).expect("观察失败");
-    assert!(observe().as_ref() == Some(&expected.0));
+    let observe = |ax: &mut AtspiAx<DbusSource>| ax.observe(target, region, frame).expect("观察失败");
+    assert!(observe(&mut ax).as_ref() == Some(&expected.0));
     let mut hits = Vec::new();
     for _ in 0..repeats {
         let started = Instant::now();
-        let current = observe();
+        let current = observe(&mut ax);
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if let Some(tree) = current {
             assert!(tree == expected.0);
@@ -73,10 +102,14 @@ fn main() {
     }
     // 合成窗口自行更新标签；在两秒缓存过期前必须收到变化。
     let started = Instant::now();
-    std::fs::File::create_new(trigger).expect("无法通知合成窗口");
+    std::fs::File::create_new(&trigger).expect("无法通知合成窗口");
     loop {
         std::thread::sleep(Duration::from_millis(10));
-        let changed = observe().is_some_and(|tree| {
+        assert!(started.elapsed() < Duration::from_secs(1), "未收到提前刷新通知");
+        if !ax.frame_pending().expect("合成窗口事件订阅失效") {
+            continue;
+        }
+        let changed = observe(&mut ax).is_some_and(|tree| {
             element_table(&tree, target, frame)
                 .0
                 .iter()
@@ -87,14 +120,103 @@ fn main() {
             break;
         }
     }
+    let change_seen_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let frame_updates = frame_updates(ax, target, region, trigger, repeats.min(5));
     println!(
         "{}",
         serde_json::json!({
+            "pid_lookup": timings(lookup), "all_names_control_ms": all_names_ms,
             "listed_nodes": expected.1.len(), "elements": elements.len(),
             "full": timings(times), "hits": timings(hits),
-            "change_seen_ms": started.elapsed().as_secs_f64() * 1000.0,
+            "change_seen_ms": change_seen_ms, "frame_updates_ms": frame_updates,
         })
     );
+}
+
+/// 合成截图和内存接收端，使用真实 GTK 事件、任务循环、归属检查和元素表序列化。
+#[cfg(target_os = "linux")]
+fn frame_updates(
+    ax: freefall_linux::ax::AtspiAx<freefall_linux::atspi_dbus::DbusSource>,
+    target: freefall_client_core::privacy::TargetBinding,
+    region: [f64; 4],
+    trigger: String,
+    count: usize,
+) -> Vec<f64> {
+    use freefall_client_core::fakes::{self, FakeCapture};
+    use freefall_client_core::privacy::{CaptureScope, WindowInfo};
+    use freefall_client_core::protocol::{encode, ev};
+    use freefall_client_core::runner::run_pending_task;
+    use freefall_client_core::session::{Client, ClientConfig};
+    use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
+
+    let (mut backends, _) = fakes::backends(None);
+    let mut capture = FakeCapture::new();
+    capture.display.width_pt = region[2];
+    capture.display.height_pt = region[3];
+    capture.windows.push(WindowInfo {
+        owner: target,
+        rect: region,
+        on_screen: true,
+    });
+    capture.owner = Some(target);
+    backends.capture = Box::new(capture);
+    backends.ax = Box::new(ax);
+    backends.probe = Box::new(freefall_linux::proc::ProcProbe);
+    let mut cfg = ClientConfig::new("bench");
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "fixture".into(),
+    };
+    let (transport, mut peer) = mem_pair();
+    let mut client = Client::new(cfg, transport, backends);
+    let created = json!({"session":"s_1", "brain":"fixture"});
+    peer.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0., 1, &created))
+        .unwrap();
+    client.start(Duration::from_secs(1)).unwrap();
+    assert!(client.capture_once().unwrap());
+    client.send_text("bench").unwrap();
+    let receiver = std::thread::spawn(move || {
+        let mut times = Vec::new();
+        let mut started = Instant::now();
+        for revision in 0..=count {
+            let title = if revision == 0 {
+                "Updated".to_owned()
+            } else {
+                format!("Updated{revision}")
+            };
+            loop {
+                let timeout = Duration::from_secs(1).saturating_sub(started.elapsed());
+                let msg = peer.recv(timeout).unwrap().expect("未在兜底刷新前收到更新表");
+                let Incoming::Text(text) = msg else { continue };
+                let msg: Value = serde_json::from_str(&text).unwrap();
+                if msg["type"] == ev::AX_ELEMENTS
+                    && msg["data"]["elements"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["title"] == title))
+                {
+                    break;
+                }
+            }
+            if revision > 0 {
+                times.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            if revision < count {
+                started = Instant::now();
+                std::fs::File::create_new(format!("{trigger}{}", revision + 1)).unwrap();
+            }
+        }
+        let done = json!({"task_id":1, "state":"done", "title":"bench"});
+        peer.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1., 2, &done))
+            .unwrap();
+        times
+    });
+    let outcome = run_pending_task(&mut client, Duration::from_secs(7), |_| {});
+    let times = receiver.join().unwrap();
+    outcome.unwrap();
+    times
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import time
 
 import gi
 from gi.repository import Gio, GLib  # type: ignore[reportAttributeAccessIssue]
@@ -11,6 +12,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("ready")
     p.add_argument("--rows", type=int, default=13)
+    p.add_argument("--slow-peer", action="store_true")
     a = p.parse_args()
     # GTK 初始化前指定私有总线，避免 X11 从根窗口取到桌面的无障碍总线。
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -46,13 +48,20 @@ def main():
         with open(tmp, "w") as f:
             f.write(str(os.getpid()))
         os.replace(tmp, a.ready)
+        if a.slow_peer:
+            # 只让第二个合成窗口暂停处理请求，模拟无响应的无关应用。
+            time.sleep(5)
         return False
 
+    revision = 0
+
     def change():
-        if not os.path.exists(a.ready + ".change"):
-            return True
-        grid.get_child_at(2, 0).set_label("Updated")
-        return False
+        nonlocal revision
+        suffix = str(revision) if revision else ""
+        if os.path.exists(a.ready + ".change" + suffix):
+            grid.get_child_at(2, 0).set_label("Updated" + suffix)
+            revision += 1
+        return True
 
     GLib.timeout_add(300, ready)
     GLib.timeout_add(20, change)

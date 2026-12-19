@@ -64,15 +64,30 @@ The Python AT-SPI benchmark only counts accessible nodes and roles. On a local s
 
 ```bash
 clients/linux/scripts/bench_atspi.sh 31 13  # 采样次数、表单行数（各 1–100）
+TUXDIVE_BENCH_SLOW_PEER=1 clients/linux/scripts/bench_atspi.sh 31 13  # 另开一个暂停响应的合成窗口
 ```
 
-需要 Linux 图形会话、Cargo、`dbus-run-session`、`gdbus`、`at-spi2-core` 和系统 Python 的 GTK 3 绑定（`python3-gi`、`gir1.2-gtk-3.0`）。运行时会在当前显示器短暂显示合成窗口，请勿操作。脚本使用独立会话和无障碍总线，只读该窗口，不截图、不发输入、不调用模型。
+需要 Linux 图形会话、Cargo、`dbus-run-session`、`gdbus`、`at-spi2-core` 和系统 Python 的 GTK 3 绑定（`python3-gi`、`gir1.2-gtk-3.0`）。运行时会在当前显示器短暂显示合成窗口，请勿操作。脚本使用独立会话和无障碍总线，只读合成窗口，不截图、不发输入、不调用模型。
 
+若已知目标进程，在 Private 目标栏填 `pid:N`（N 为实际 PID）。客户端先向 [D-Bus](https://dbus.freedesktop.org/doc/dbus-specification.html) 核实连接归属，再只向目标请求 [AT-SPI 名称](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Accessible.html)。按名称选择仍会检查所有候选，重名不会抢选。每次读树都重新核对连接 PID 和进程启动时间，不跨帧缓存身份。PID 查询和应用名查询各自最多并发 16 个。
+
+- `pid_lookup`：只统计从注册表查询到按 PID 筛选并取得目标名称，不含启动、进程启动时间核验、Portal 授权和读树。开启 `TUXDIVE_BENCH_SLOW_PEER=1` 时，第二个合成应用暂停响应 5 秒；`all_names_control_ms` 是同一连接上对所有名称查询一次的耗时，不是旧版二进制的计时。脚本要求第二个应用已注册且全名称查询实际发生超时，否则对照失败。
 - `full`：release 版 `read_tree`，含进程归属验证、属性、坐标、文本和树构建，不含编译、窗口启动、预热和后续元素表序列化。每轮计时后比对整棵树和对象顺序，空树、缺失测试控件或结果漂移会报错。
 - `hits`：`AtspiAx::observe` 真正返回 `None` 的次数和耗时，未命中不计入，零命中显示 `null`。`change_seen_ms` 从通知合成窗口修改按钮到读取新标签，包含窗口轮询、事件递送和重新读取；不是单次 D-Bus 耗时。
+- `frame_updates_ms`：首帧后连续触发最多 5 次标签修改，每次等内存接收端解析到对应新标签再触发下一次。计时包括合成窗口轮询、AT-SPI 通知、客户端任务循环、读树、序列化和内存消息传输。使用固定测试 JPEG，不测真实截图、WebSocket、模型或动作耗时。第一项看首次变化，其余项看连续变化下的限频；不是用户指令端到端延迟。
 - 保留 [zbus 的同一连接](https://docs.rs/zbus/5.13.2/zbus/blocking/connection/struct.Connection.html#method.inner)，用 [futures-util](https://docs.rs/futures-util/0.3.34/futures_util/future/fn.join_all.html)（MIT 或 Apache-2.0）按序收集每批最多 8 个同级节点。两者已在工作区锁定。先验证归属，再读状态和角色，密码节点不取文本、不下钻。不使用 [Cache.GetItems](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Cache.html)，因为它会在可见性与密码过滤前返回整棵应用树的名称、描述等属性，且仍缺坐标。
 
-2026-12-18，13 行合成表单，51 个节点、43 个元素，每组 31 次。首次同窗顺序对照（旧版 → 新版）全量读取中位数 128.983 → 12.002 ms，P95 237.737 → 29.575 ms。新版从脚本独立复测为 19.550 / 145.348 ms（中位数 / P95），静态命中 31/31，命中中位数 0.700 ms，按钮更新在 72.666 ms 后可见。主机负载波动很大，不把这一次顺序对照的倍数当成稳定收益。以上不含截图、模型或执行耗时。
+2026-12-18，13 行合成表单，51 个节点、43 个元素，每组 31 次。首次同窗顺序对照（旧版 → 新版）全量读取中位数 128.983 → 12.002 ms，P95 237.737 → 29.575 ms。新版从脚本独立复测为 19.550 / 145.348 ms（中位数 / P95），静态命中 31/31，命中中位数 0.700 ms，按钮更新在 72.666 ms 后可见。反向同窗对照（新版 → 旧版）全量读取中位数 12.202 → 42.486 ms，P95 38.953 → 166.539 ms。随后一次复测未读到合成文本，按失败处理，无有效速度数据。主机负载波动很大，不把单次对照的倍数当成稳定收益。以上不含截图、模型或执行耗时。以上历史数据中 `change_seen_ms` 由基准主动轮询测得，不是到达 Brain 的端到端延迟。
+
+### 私有窗口提前刷新
+
+Linux Private 模式在单个目标应用的 [AT-SPI 事件](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Event.Object.html) 到来时标记变化。任务运行中，首次变化在下一次消息处理后即可走原有 `capture_once` 流程。仅在目标事件订阅有效且不处于限频期时，把空闲消息检查间隔从最多 100 ms 缩短到 25 ms。这增加了本地唤醒次数，不会每次检查都截图或读取总线。有变化待发时，现有 `pump` 最多等到允许刷新的时刻，仍先处理停止消息。连续变化合并，两次提前刷新之间至少间隔 250 ms（从上次采集完成计），持续约每秒最多 4 次，可能增加共享流量。采集被拒绝后等一秒再试。复用已有的超时接收接口和基准的 [Rust 内存通道](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv_timeout)，无需引入 [winit 事件循环](https://docs.rs/winit/latest/winit/event_loop/enum.ControlFlow.html)。
+
+无变化、全屏、多应用根、无可用事件流或不支持该通知的后端仍保留约一秒刷新。目标查询和动作前复核都实时读取，不消费帧通知。控制模式即使无变化也不复用观察缓存。事件不授权采集或输入，仍需原有共享授权、窗口归属校验和急停检查；不改 Brain、模型调度或协议。
+
+2026-12-19，同机 13 行 GTK 合成表单，`frame_updates_ms` 每组 5 次。中间版本每次先等 250 ms、按 100 ms 轮询，首次 312.4 ms，其余 309.5–314.6 ms。改为首次变化不节流、连续变化按剩余时间等待后，首次 119.0 ms，其余 264.4–272.5 ms。最终把可刷新时的空闲等待缩到 25 ms，首次 **37.7 ms**，其余 261.7–262.8 ms。以上是三次独立运行，不是上游原版与最终版的对照。
+
+同日加上无响应窗口，首次更新 **42.5 ms**，后续 4 次 259.6–263.0 ms。全名称对照一次耗时 1500.5 ms；指定 PID 查询 31 次，中位数 / P95 为 **0.459 / 0.630 ms**。全量读树 31 次为 **11.822 / 16.299 ms**；静态缓存命中 31/31，为 **0.259 / 0.452 ms**。单独测得 `change_seen_ms` 为 35.6 ms。各项分开采样，不能相加推算整条指令的耗时。
 
 ### 浏览器对照
 

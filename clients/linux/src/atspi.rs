@@ -168,6 +168,18 @@ pub trait Source {
     fn apps(&mut self) -> Result<Vec<ObjRef>, String>;
     /// Unix pid of the D-Bus connection that owns `bus`.
     fn pid(&mut self, bus: &str) -> Option<u32>;
+    /// 每次重新核对注册表中的连接归属，无法核实的连接不参与匹配。
+    fn app_pids(&mut self) -> Result<Vec<(ObjRef, u32)>, String> {
+        Ok(self
+            .apps()?
+            .into_iter()
+            .filter_map(|app| self.pid(&app.bus).map(|pid| (app, pid)))
+            .collect())
+    }
+    fn change_pending(&self) -> Option<bool> {
+        None
+    }
+    fn stop_watching(&mut self) {}
     /// 首次订阅、无法订阅或事件流中断时不得复用旧表。
     fn unchanged(&mut self, _bus: &str) -> bool {
         false
@@ -265,8 +277,8 @@ pub fn target_apps(
     probe: &dyn ProcessProbe,
 ) -> Result<Vec<ObjRef>, String> {
     let mut out = Vec::new();
-    for app in src.apps()? {
-        if src.pid(&app.bus) == Some(target.pid) && probe.start_time(target.pid) == Some(target.start_time) {
+    for (app, pid) in src.app_pids()? {
+        if pid == target.pid && probe.start_time(target.pid) == Some(target.start_time) {
             out.push(app);
         }
     }
@@ -726,8 +738,11 @@ pub mod tests {
     }
 
     impl Source for FakeBus {
+        fn change_pending(&self) -> Option<bool> {
+            Some(!self.clean)
+        }
         fn unchanged(&mut self, _: &str) -> bool {
-            self.clean
+            std::mem::replace(&mut self.clean, true)
         }
         fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
             let root = "/org/a11y/atspi/accessible/root";

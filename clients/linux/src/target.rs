@@ -53,18 +53,24 @@ pub fn resolve_waiting(
     }
 }
 
-/// The instances `query` names, sorted and without duplicates.
-fn hits(query: &str, candidates: &[Candidate]) -> Result<Vec<TargetBinding>, String> {
+/// 探测前和最终匹配共用解析规则，避免非法 PID 退化成全桌面名称查询。
+pub(crate) fn pid_filter(query: &str) -> Result<Option<u32>, String> {
     let q = query.trim();
     if q.is_empty() {
         return Err("--private needs an app name".into());
     }
+    q.strip_prefix("pid:")
+        .map(|pid| pid.parse().map_err(|_| "pid:N needs a number".into()))
+        .transpose()
+}
+
+/// The instances `query` names, sorted and without duplicates.
+fn hits(query: &str, candidates: &[Candidate]) -> Result<Vec<TargetBinding>, String> {
     let mut hits: Vec<TargetBinding> = Vec::new();
-    if let Some(pid) = q.strip_prefix("pid:") {
-        let pid: u32 = pid.parse().map_err(|_| "pid:N needs a number")?;
+    if let Some(pid) = pid_filter(query)? {
         hits.extend(candidates.iter().filter(|c| c.binding.pid == pid).map(|c| c.binding));
     } else {
-        let q = q.to_lowercase();
+        let q = query.trim().to_lowercase();
         hits.extend(
             candidates
                 .iter()
@@ -108,6 +114,17 @@ mod tests {
                 start_time: pid as u64 * 10,
             },
             names: names.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn pid_filter_matches_the_final_resolver_without_names() {
+        let list = [c(10, &[]), c(20, &[])];
+        assert_eq!(pid_filter(" pid:010 "), Ok(Some(10)));
+        assert_eq!(resolve(" pid:010 ", &list), Ok(list[0].binding));
+        assert_eq!(pid_filter(" editor "), Ok(None));
+        for invalid in [" ", "pid:", "pid:-1", "pid:4294967296"] {
+            assert!(pid_filter(invalid).is_err());
         }
     }
 
