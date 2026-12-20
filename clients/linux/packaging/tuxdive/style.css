@@ -95,6 +95,9 @@
 .tuxdive .keycap { color: @muted; font-size: 12px; padding: 2px 6px; border: 1px solid @edge; border-radius: 5px; }
 .tuxdive .keycap:not(:first-child) { margin-left: 16px; }
 .tuxdive .logbar { margin-top: 10px; border-bottom: 1px solid @edge; padding-bottom: 8px; }
+.tuxdive .logbar button.jump { padding: 2px 8px; font-size: 13px; font-weight: 600; }
+.tuxdive .logbar button.jump.reply { color: @accent; }
+.tuxdive .logbar button.jump.error { color: @warning; }
 .tuxdive .page textview, .tuxdive .page textview text { color: @ink; background: transparent; }
 .tuxdive .page textview text selection { background: @action; color: @on_action; }
 .tuxdive .log { font-family: "Ubuntu Mono", "Noto Sans Mono CJK SC", monospace; font-size: 14px; }

@@ -37,7 +37,7 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 
 首次使用，点 **填入离线示例**，再点 **开始任务**。示例不会共享屏幕或调用模型。真实模式下请先检查共享目标和费用提示；点击“新任务”右侧的像素数可调整截图宽度。工作台中按 `Ctrl+Enter` 开始。运行期间，按 `Esc` 或点击顶栏出现的 **停止** 取消。窄窗或矮窗中，侧栏会折叠成图标，悬停可查看名称。
 
-运行记录默认显示回复、服务披露、错误和命令回执汇总。勾选 **技术细节** 可查看会话编号、状态和成功命令的逐条回执；上翻阅读时暂停跟随，滚回底部后恢复。回执只说明命令返回结果，预演成功并不意味着已经对桌面执行了操作。界面仍用 GTK 自带的 [TextTag](https://docs.gtk.org/gtk4/class.TextTag.html) 切换可见性，不需要第二份日志或新的查看器依赖。
+运行记录默认显示回复、服务披露、错误和命令回执汇总。勾选 **技术细节** 可查看会话编号、状态和成功命令的逐条回执；上翻阅读时暂停跟随，滚回底部后恢复。回执只说明命令返回结果，预演成功并不意味着已经对桌面执行了操作。记录超过一屏时，可点击 **最近回复** 或 **最近错误** 跳到对应段落；没有相应事件时不显示按钮。定位范围是上次清空显示以来的记录。使用 GTK 原生 [TextMark](https://docs.gtk.org/gtk4/class.TextMark.html) 标记协议事件的起点，与 [TextTag](https://docs.gtk.org/gtk4/class.TextTag.html) 共用一个文本缓冲区。展开技术细节不改变定位目标，也无需从助手正文中搜索错误关键字。
 
 在图形桌面中运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py`，用临时配置检查导航、设置、历史载入、快捷键、日志跟随和授权默认拒绝。用 `.venv/bin/tuxdive --self-test` 检查安装后的离线会话，不写入日常设置或历史。可在命令前加 `GTK_THEME=Adwaita`、`GTK_THEME=Adwaita:dark` 或 `GTK_THEME=HighContrast` 复测主题。
 

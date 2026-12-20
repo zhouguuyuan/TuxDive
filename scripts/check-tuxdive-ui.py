@@ -194,7 +194,8 @@ def check(directory=None):
         assert window.state.get_text() == "思考中" and not window.saw_reply
         window.receive(job, "log", "say: <b>yes</b>\nc_123 ok=false")
         assert "<b>yes</b>" in visible_log() and window.saw_reply
-        assert job.failed_count == 0
+        assert job.failed_count == 0 and window.buffer.get_mark("error") is None
+        window.receive(job, "log", "say: 最近一次回复\n错误详情\n<b>原样显示</b>")
         window.receive(job, "log", "hosted services: Example")
         window.receive(job, "log", "c_000000000001 ok=true ")
         window.receive(job, "log", "c_000000000002 ok=false target_unavailable")
@@ -233,8 +234,22 @@ def check(directory=None):
         window.log("追加一行")
         await_paint(GLib, window, "保留阅读位置", window.logview)
         assert abs(adj.get_value() - 55) < 2
+
+        def jump(kind, prefix):
+            link = window.log_links[kind]
+            assert link.get_mapped()
+            start = window.buffer.get_iter_at_mark(window.buffer.get_mark(kind))
+            assert window.buffer.get_text(start, window.buffer.get_end_iter(), False).startswith(prefix)
+            y = window.logview.get_iter_location(start).y
+            link.emit("clicked")
+            await_paint(GLib, window, kind, link, lambda: abs(window.logview.get_visible_rect().y - y) < 2)
+
+        jump("error", "错误详情\n操作失败：c_000000000002")
+        jump("reply", "助手回复\n最近一次回复\n错误详情\n<b>原样显示</b>")
         window.clear_log.emit("clicked")
         assert not window.details.get_visible() and not visible_log()
+        for kind, link in window.log_links.items():
+            assert window.buffer.get_mark(kind) is None and not link.get_visible()
         assert not window.stop_hint.get_text() and window.start.get_sensitive()
         assert window.job is None and window.dialog is None
         assert window.history_box.get_row_at_index(0).get_child() == line

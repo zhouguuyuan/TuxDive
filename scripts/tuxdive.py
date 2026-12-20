@@ -549,12 +549,23 @@ class Window(Gtk.ApplicationWindow):
         logbar = style(row(9), "logbar")
         heading = label("运行记录", "section")
         heading.set_hexpand(True)
-        logbar.append(heading)
+        self.wrap_rows.append(logbar)
+        links = row(4)
+        links.append(heading)
+        logbar.append(links)
+        self.log_links = {}
+        for kind, name in (("reply", "最近回复"), ("error", "最近错误")):
+            link = button(name, lambda _, key=kind: jump_to_event(key), None, "flat", "jump", kind)
+            link.set_tooltip_text(f"跳到运行记录中的{name}")
+            links.append(link)
+            self.log_links[kind] = link
         self.details = Gtk.CheckButton(label="技术细节", valign=Gtk.Align.CENTER)
         self.details.set_tooltip_text("显示会话编号、原始状态和每条成功命令的回执。错误始终显示。")
-        logbar.append(self.details)
+        tools = row(9)
+        tools.append(self.details)
         self.clear_log = button("清空显示", lambda _: self.buffer.set_text(""), "edit-clear", "flat")
-        logbar.append(self.clear_log)
+        tools.append(self.clear_log)
+        logbar.append(tools)
         box.append(logbar)
         self.logview = Gtk.TextView(
             editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR, pixels_below_lines=2
@@ -562,17 +573,27 @@ class Window(Gtk.ApplicationWindow):
         self.buffer = self.logview.get_buffer()
         self.detail_tag = self.buffer.create_tag("detail", invisible=True, family="monospace")
         self.details.connect("toggled", self.toggle_details)
-        self.reply_tag = self.buffer.create_tag(
-            "reply", weight=Pango.Weight.BOLD, pixels_above_lines=5, pixels_below_lines=8
+        self.event_heading = self.buffer.create_tag(
+            "event-heading", weight=Pango.Weight.BOLD, scale=1.08, pixels_above_lines=12, pixels_below_lines=5
         )
-        self.error_tag = self.buffer.create_tag("error", weight=Pango.Weight.BOLD, pixels_above_lines=5)
+        self.event_body = self.buffer.create_tag("event-body", scale=1.1, pixels_below_lines=6, pixels_inside_wrap=3)
+        self.context_tag = self.buffer.create_tag("context", scale=0.94)
         log = scrolled(self.logview)
         bottom = 0
-        pending = False
+        pending = 0
+
+        def jump_to_event(kind):
+            nonlocal pending
+            if pending:
+                GLib.source_remove(pending)
+                pending = 0
+            # 即时定位，避免滚动动画与紧接着的清空、隐藏日志发生冲突。
+            start = self.buffer.get_iter_at_mark(self.buffer.get_mark(kind))
+            self.logview.get_vadjustment().set_value(self.logview.get_iter_location(start).y)
 
         def scroll_after_layout(adj):
             nonlocal pending
-            pending = False
+            pending = 0
             adj.set_value(bottom)
 
         def follow_log(adj):
@@ -581,9 +602,10 @@ class Window(Gtk.ApplicationWindow):
             if not adj.get_page_size():
                 return
             new_bottom = max(0, adj.get_upper() - adj.get_page_size())
+            for kind, link in self.log_links.items():
+                link.set_visible(new_bottom > 0 and self.buffer.get_mark(kind) is not None)
             if new_bottom > bottom and not pending and adj.get_value() >= bottom - 2:
-                pending = True
-                GLib.idle_add(scroll_after_layout, adj)
+                pending = GLib.idle_add(scroll_after_layout, adj)
             bottom = new_bottom
 
         self.logview.get_vadjustment().connect("changed", follow_log)
@@ -597,6 +619,10 @@ class Window(Gtk.ApplicationWindow):
             self.clear_log.set_sensitive(filled)
             if not filled:
                 self.details.set_visible(False)
+                for kind, link in self.log_links.items():
+                    link.set_visible(False)
+                    if mark := buffer.get_mark(kind):
+                        buffer.delete_mark(mark)
 
         self.buffer.connect("changed", display_log)
         display_log(self.buffer)
@@ -918,13 +944,22 @@ class Window(Gtk.ApplicationWindow):
     def toggle_details(self, button):
         self.detail_tag.props.invisible = not button.get_active()
 
-    def log(self, text, tag=None, *, display=None):
+    def log(self, text, tag=None, *, display=None, event=None):
         if self.test:
             print(text, flush=True)
         if tag is self.detail_tag:
             self.details.set_visible(True)
         end = self.buffer.get_end_iter()
-        line = (display or text) + "\n"
+        if event:
+            # 只按协议事件定位，回复正文里的换行和伪回执不产生标记。
+            if mark := self.buffer.get_mark(event):
+                self.buffer.move_mark(mark, end)
+            else:
+                self.buffer.create_mark(event, end, True)
+            heading = {"reply": "助手回复", "error": "错误详情"}[event]
+            self.buffer.insert_with_tags(end, heading + "\n", self.event_heading)
+            tag = self.event_body
+        line = (text if display is None else display) + "\n"
         if tag is None:
             self.buffer.insert(end, line)
         else:
@@ -937,7 +972,7 @@ class Window(Gtk.ApplicationWindow):
             job.replies.append(reply)
             self.saw_reply = True
             self.speak_reply(reply)
-            self.log(text, self.reply_tag, display="助手：" + reply)
+            self.log(text, display=reply, event="reply")
         elif text in PHASES:
             self.state.set_text(PHASES[text])
             self.log(text, self.detail_tag)
@@ -948,9 +983,11 @@ class Window(Gtk.ApplicationWindow):
             self.log(text, self.detail_tag)
         elif re.match(r"c_[0-9]+ ok=false(?: |$)", text):
             job.failed_count += 1
-            self.log(text, self.error_tag, display="操作失败：" + text)
+            self.log(text, display="操作失败：" + text, event="error")
+        elif text in SESSION_MESSAGES:
+            self.log(text, self.context_tag, display=SESSION_MESSAGES[text])
         else:
-            self.log(text, display=SESSION_MESSAGES.get(text))
+            self.log(text)
 
     def begin(self, _):
         mode = MODES[self.mode.get_selected()]
@@ -1117,7 +1154,7 @@ class Window(Gtk.ApplicationWindow):
             self.log(text)
         elif kind == "error" or text.startswith("error"):
             job.replies.append(text)
-            self.log("错误：" + text, self.error_tag)
+            self.log(text, event="error")
         elif kind == "log" and "task" in (job.meta or {}):
             if text.startswith("brain verified:"):
                 self.verified = True
