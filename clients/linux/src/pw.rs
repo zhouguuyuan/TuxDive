@@ -26,10 +26,10 @@ use crate::pixels::PixelFormat;
 use crate::portal::{
     FIRST_FRAME_TIMEOUT, Link, RemoteNode, Stream, link_target, publish_frame, stream_failed, wait_for_first_frame,
 };
-use crate::portal_dbus::{FrameSource, RawFrame};
+use crate::portal_dbus::{FrameSource, PublishedFrame, RawFrame};
 
 // 在锁内只复制引用；像素仍在归还 PipeWire 缓冲区之前独立持有。
-type Latest = Arc<Mutex<Option<Arc<RawFrame>>>>;
+type Latest = Arc<Mutex<Option<Arc<PublishedFrame>>>>;
 
 // Spelled out: the `pw::keys` constants for these sit behind newer
 // pipewire-rs version features than this crate enables.
@@ -51,7 +51,7 @@ pub struct PipeWireFrames {
 }
 
 impl FrameSource for PipeWireFrames {
-    fn latest(&self) -> Option<Arc<RawFrame>> {
+    fn latest(&self) -> Option<Arc<PublishedFrame>> {
         self.latest.lock().ok()?.clone()
     }
 }
@@ -342,7 +342,7 @@ impl PipeWireFrames {
                             format,
                             data,
                         };
-                        publish_frame(&shared, Arc::new(frame), &first_frame);
+                        publish_frame(&shared, Arc::new(PublishedFrame::new(frame)), &first_frame);
                     })
                     .register();
                 let _listener = match listener {

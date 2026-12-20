@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
@@ -381,11 +381,53 @@ fn half_size(data: &[u8], stride: usize) -> Vec<u8> {
     out
 }
 
+/// 编码结果与不可变的源帧同寿命，替换或关闭流后不另存旧画面。
+pub struct PublishedFrame {
+    raw: RawFrame,
+    encoded: OnceLock<EncodedFrame>,
+}
+
+struct EncodedFrame {
+    rect: [i64; 4],
+    max_w: u32,
+    frame: Frame,
+}
+
+impl PublishedFrame {
+    pub fn new(raw: RawFrame) -> Self {
+        Self {
+            raw,
+            encoded: OnceLock::new(),
+        }
+    }
+
+    pub fn raw(&self) -> &RawFrame {
+        &self.raw
+    }
+
+    fn encode(&self, rect: [i64; 4], max_w: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
+        if let Some(cached) = self.encoded.get() {
+            if cached.rect == rect && cached.max_w == max_w && cached.frame.owner == owner {
+                return Ok(cached.frame.clone());
+            }
+            return self.raw.encode(rect, max_w, owner);
+        }
+        let frame = self.raw.encode(rect, max_w, owner)?;
+        // 只记第一次成功的结果；并发读者即便先完成，也不影响本次返回值。
+        let _ = self.encoded.set(EncodedFrame {
+            rect,
+            max_w,
+            frame: frame.clone(),
+        });
+        Ok(frame)
+    }
+}
+
 pub trait FrameSource {
     /// 同一次发布共享同一个 Arc，新发布使用新的分配，即使画面内容相同。
-    fn latest(&self) -> Option<Arc<RawFrame>>;
+    fn latest(&self) -> Option<Arc<PublishedFrame>>;
 
-    fn advanced_since(&self, last: &Weak<RawFrame>) -> Option<bool> {
+    fn advanced_since(&self, last: &Weak<PublishedFrame>) -> Option<bool> {
         let current = self.latest()?;
         Some(!last.ptr_eq(&Arc::downgrade(&current)))
     }
@@ -396,7 +438,7 @@ pub struct PortalCapture {
     session: Rc<PortalSession>,
     frames: Box<dyn FrameSource>,
     /// 只保留上一帧的分配标识，不延长其像素数据的寿命。
-    last: Weak<RawFrame>,
+    last: Weak<PublishedFrame>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
 }
@@ -412,7 +454,7 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
+        self.frames.latest().map(|f| [f.raw.width, f.raw.height])
     }
 
     fn bounds(&self, size: Option<[u32; 2]>) -> Option<[f64; 4]> {
@@ -458,7 +500,8 @@ impl Capture for PortalCapture {
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
         // 合成器可能同时发布另一尺寸的帧，换算必须使用手里这帧的尺寸。
-        let bounds = self.bounds(Some([f.width, f.height])).ok_or("unknown stream size")?;
+        let size = [f.raw.width, f.raw.height];
+        let bounds = self.bounds(Some(size)).ok_or("unknown stream size")?;
         // The plan's region in buffer pixels (HiDPI buffers are larger than points).
         let region = [
             plan.region[0] - bounds[0],
@@ -466,7 +509,7 @@ impl Capture for PortalCapture {
             plan.region[2],
             plan.region[3],
         ];
-        let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
+        let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], size);
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
@@ -698,26 +741,21 @@ mod tests {
 
     #[test]
     fn distinguishes_repeated_reads_new_publications_and_closed_streams() {
-        struct StreamSlot(Option<Arc<RawFrame>>);
+        struct StreamSlot(Option<Arc<PublishedFrame>>);
         impl FrameSource for StreamSlot {
-            fn latest(&self) -> Option<Arc<RawFrame>> {
+            fn latest(&self) -> Option<Arc<PublishedFrame>> {
                 self.0.clone()
             }
         }
-        let frame = || {
-            Arc::new(RawFrame {
-                width: 1,
-                height: 1,
-                stride: 4,
-                format: PixelFormat::BGRX,
-                data: vec![0; 4],
-            })
-        };
+        let frame = || Arc::new(PublishedFrame::new(synthetic_frame(16, 16, PixelFormat::BGRX, 0)));
         let mut slot = StreamSlot(Some(frame()));
         let last = Arc::downgrade(&slot.latest().unwrap());
+        slot.latest().unwrap().encode([0, 0, 16, 16], 16, None).unwrap();
+        assert!(slot.latest().unwrap().encoded.get().is_some());
         assert_eq!(slot.advanced_since(&last), Some(false));
         slot.0 = Some(frame());
-        assert!(last.upgrade().is_none(), "不得保留旧像素");
+        assert!(last.upgrade().is_none(), "不得保留旧像素或 JPEG");
+        assert!(slot.latest().unwrap().encoded.get().is_none());
         assert_eq!(slot.advanced_since(&last), Some(true));
         slot.0 = None;
         assert_eq!(slot.advanced_since(&last), None);
@@ -752,6 +790,37 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_reuse_requires_the_same_region_width_and_owner() {
+        let f = PublishedFrame::new(synthetic_frame(64, 32, PixelFormat::BGRX, 0));
+        let rect = f.raw().full_rect();
+        let owner = Some(TargetBinding { pid: 42, start_time: 7 });
+        let other = Some(TargetBinding { pid: 42, start_time: 8 });
+        let mut first = f.encode(rect, 64, owner).unwrap();
+        first.jpeg.clear();
+        for (region, cap, binding) in [
+            (rect, 64, owner),
+            ([1, 0, 64, 32], 64, owner),
+            (rect, 32, owner),
+            (rect, 64, other),
+            (rect, 64, None),
+            (rect, 64, owner),
+        ] {
+            let expected = f.raw().encode(region, cap, binding).unwrap();
+            let got = f.encode(region, cap, binding).unwrap();
+            assert_eq!(
+                (got.width, got.height, got.owner),
+                (expected.width, expected.height, binding)
+            );
+            assert_eq!(got.jpeg, expected.jpeg);
+        }
+        let mut short = synthetic_frame(64, 32, PixelFormat::BGRX, 0);
+        short.data.pop();
+        let broken = PublishedFrame::new(short);
+        assert!(broken.encode(rect, 64, owner).is_err());
+        assert!(broken.encoded.get().is_none());
+    }
+
+    #[test]
     fn portal_jpeg_matches_canvas_for_packed_and_fallback_paths() {
         let owner = Some(TargetBinding { pid: 42, start_time: 7 });
         for format in [PixelFormat::BGRX, PixelFormat::RGBX] {
@@ -774,7 +843,7 @@ mod tests {
         }
     }
 
-    fn compare_cost<T: PartialEq>(label: &str, paths: [&str; 2], render: impl Fn(bool) -> T) {
+    fn compare_cost<T: PartialEq>(label: &str, paths: [&str; 2], mut render: impl FnMut(bool) -> T) {
         assert!(render(true) == render(false), "{label} 输出不一致");
         let mut samples = [Vec::new(), Vec::new()];
         for i in 0..21 {
@@ -787,6 +856,28 @@ mod tests {
         for (path, mut times) in paths.into_iter().zip(samples) {
             times.sort_unstable();
             println!("{label} {path} median={:?} p95={:?}", times[10], times[19]);
+        }
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：同一帧重读和新帧首次编码，不连接桌面"]
+    fn portal_repeat_cost() {
+        for cap in [1280, 1920] {
+            let mut f = PublishedFrame::new(synthetic_frame(1920, 1080, PixelFormat::BGRX, 0));
+            let rect = f.raw().full_rect();
+            let jpeg = f.encode(rect, cap, None).unwrap().jpeg;
+            println!("1920x1080 cap={cap} cached_bytes={}", jpeg.len());
+            for (path, cold) in [("repeat", false), ("first", true)] {
+                compare_cost(&format!("cap={cap}"), ["uncached", path], |cached| {
+                    if !cached {
+                        return f.raw().encode(rect, cap, None).unwrap().jpeg;
+                    }
+                    if cold {
+                        f.encoded.take();
+                    }
+                    f.encode(rect, cap, None).unwrap().jpeg
+                });
+            }
         }
     }
 

@@ -137,6 +137,14 @@ cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::po
 
 主要收益在两倍缩小。原尺寸主要节省内存，未观察到稳定的尾延迟改善。没有引入 [yuvutils-rs](https://github.com/awxkee/yuvutils-rs)（无需独立 YUV 转换）或 [fast_image_resize](https://github.com/Cykooz/fast_image_resize/)（需要严格复现原整数均值和边缘规则）。也未启用编码器可选的 `simd`：本机 AVX2 与原标量编码跨构建对照，质量 70、69 组尺寸 × 4 种布局，276 项中有 80 项 JPEG 字节不同；同批像素只改布局、保留标量编码时，276 项均与原 RGB 编码逐字节一致。
 
+### Wayland：重复读取同一次发布
+
+同一个不可变的 `PublishedFrame` 通过 [OnceLock](https://doc.rust-lang.org/std/sync/struct.OnceLock.html) 只保存第一份成功编码的 JPEG。再次请求时，像素区域、宽度上限及窗口归属（含进程启动时间）都相同才复制该结果。条件变化则重新编码，不积累多个版本。每次 PipeWire 发布都创建新对象，即使像素完全相同也不复用；流关闭或被替换且最后一个读者退出时，JPEG 和源像素一起释放。旧帧标识仍是 [Weak](https://doc.rust-lang.org/std/sync/struct.Weak.html)，不保活任何画面。每次采集仍需取得有效流、核实窗口归属并通过发送前检查，帧序号、时间戳和元素表仍走原流程。
+
+在 `clients/` 运行 `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_repeat_cost -- --ignored --exact --nocapture`。2026-12-19，1920×1080 合成 BGRx，每组先核对字节，再交替各测 21 次。宽度上限 1280 时，重新编码与同一发布重读的中位数 / P95 分别为 **9.486 / 10.002 ms** 和 **0.021 / 0.038 ms**；原尺寸为 **31.286 / 33.471 ms** 和 **0.140 / 0.187 ms**。额外保留的 JPEG 分别为 192690 和 1118271 字节，实际大小取决于内容。
+
+另测每次先释放缓存再首次编码。上限 1280 时，无缓存对照 9.755 / 10.950 ms，首次编码 9.592 / 12.526 ms；原尺寸为 30.214 / 31.100 ms 和 30.415 / 30.914 ms。首次编码没有稳定收益，且需要复制一次 JPEG。只测编码与复制，不代表实际命中率或端到端提速；若合成器持续发布新帧，即便窗口看似静止也不会命中。
+
 ### 浏览器对照
 
 The CDP benchmark launches an isolated synthetic Chromium profile and uses only `127.0.0.1`. On 2026-12-17, with 30 repetitions, three warm-up rounds and 138 AX nodes / 13 form rows, the measured steady-state results were:

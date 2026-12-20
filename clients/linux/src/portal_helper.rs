@@ -16,7 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = io::stdout().lock();
     let mut request = [0];
     while input.read(&mut request)? == 1 && request == [1] {
-        let f = frames.latest().ok_or("screen sharing stopped")?;
+        let published = frames.latest().ok_or("screen sharing stopped")?;
+        let f = published.raw();
         let rgb = to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         output.write_all(&f.width.to_be_bytes())?;
         output.write_all(&f.height.to_be_bytes())?;
