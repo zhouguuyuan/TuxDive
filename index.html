@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TuxDive · 专为 Linux 优化的桌面任务助手</title>
+  <meta name="description" content="在 GTK 4 工作台预演桌面任务。了解 TuxDive 如何借助 AT-SPI 和 PipeWire 更早发现窗口变化，查看真实界面、性能实测和安装方法。">
+  <link rel="canonical" href="https://zhouguuyuan.github.io/TuxDive/">
+  <meta property="og:title" content="TuxDive · Linux 桌面任务助手">
+  <meta property="og:description" content="看一次完整的离线演示，了解 Linux 上的窗口感知和画面编码优化。">
+  <meta property="og:image" content="https://zhouguuyuan.github.io/TuxDive/result.png">
+  <link rel="icon" href="tuxdive.png">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <header class="wrap">
+    <a class="brand" href="./"><img src="tuxdive.png" width="42" height="42" alt="">TuxDive</a>
+    <nav aria-label="项目导航">
+      <a href="#speed">性能实测</a>
+      <a href="#install">安装</a>
+      <a href="https://github.com/zhouguuyuan/TuxDive">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero wrap">
+      <div class="intro">
+        <h1>专为 Linux 优化的<br>桌面任务助手</h1>
+        <p>借助 Linux 原生窗口事件，更快感知界面变化。在 GTK 4 工作台写下任务，默认只预演，不会替你点击或输入。</p>
+        <div class="links">
+          <a class="primary" href="#install">从源码启动</a>
+          <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/docs/tuxdive-linux.md">使用指南</a>
+        </div>
+        <small>开发预览，适用于 Linux x86_64</small>
+      </div>
+      <fieldset class="tour">
+        <legend class="sr">查看 GTK 工作台的真实截图，点击图片可查看原图</legend>
+        <input class="sr" type="radio" name="view" id="task" checked><label for="task">写任务</label>
+        <input class="sr" type="radio" name="view" id="result"><label for="result">看回执</label>
+        <input class="sr" type="radio" name="view" id="history"><label for="history">查历史</label>
+        <figure>
+          <a href="task.png"><img src="task.png" alt="打开工作台原图：多行任务框、模式选择、共享目标和离线示例" width="1000" height="740"></a>
+          <figcaption>选择「填入离线示例」，无需共享屏幕就能试用。</figcaption>
+        </figure>
+        <figure>
+          <a href="result.png"><img src="result.png" alt="打开运行记录原图：离线演示的回复和五条成功回执" width="1000" height="740"></a>
+          <figcaption>演示中的五条模拟命令均已返回，没有对桌面执行操作。</figcaption>
+        </figure>
+        <figure>
+          <a href="history.png"><img src="history.png" alt="打开历史记录原图：搜索、失败筛选和展开的任务回复" width="1000" height="740"></a>
+          <figcaption>从本机最近 100 条记录中找回任务，载入后不会自动运行。</figcaption>
+        </figure>
+      </fieldset>
+    </section>
+    <section class="band" id="speed">
+      <div class="wrap split">
+        <div>
+          <h2>让助手更早看见<br>窗口的变化</h2>
+          <p>TuxDive 沿用 Freefall 的规划、决策和安全检查，把提速的重点放在 Linux 桌面上：从窗口变化到下一张画面送出，哪里可以少等、少做一次转换？</p>
+        </div>
+        <div>
+          <h3>窗口变了，不必等下一轮定时采集</h3>
+          <p>指定应用后，AT-SPI 可以通知客户端某个控件已更新。如果通知比画面先到，客户端会短暂等待 PipeWire 的新帧；画面迟到时还可以补发。停止请求始终优先。</p>
+          <h3>缩小画面时，跳过全尺寸中间图</h3>
+          <p>把 1920 × 1080 的合成帧缩到 960 × 540 再编码为 JPEG，原路径中位耗时为 19.88 毫秒，直接缩放编码为 <strong>10.48 毫秒</strong>。原尺寸编码没有稳定的尾延迟改善。</p>
+          <p>这是 2026 年 12 月 19 日的 Linux 内存帧测试，不含取帧、网络、模型或操作时间。我们的目标是比其他平台版本更快，尚未做同条件的跨平台端到端对照。</p>
+          <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/docs/tuxdive-linux.md#wayland从共享帧到-jpeg">查看测试条件、P95 和复测命令</a>
+        </div>
+      </div>
+    </section>
+    <section class="wrap split" id="install">
+      <div>
+        <h2>先跑一次离线演示</h2>
+        <p>在 Linux 图形桌面上构建。需要 Python 3.11+、支持 Rust 2024 的稳定版 Rust 和 Cargo、GTK 4、PyGObject 及 PipeWire 开发库。首次构建需联网。</p>
+        <a href="https://github.com/zhouguuyuan/TuxDive#从源码启动">查看 Ubuntu 依赖安装命令</a>
+      </div>
+      <div>
+        <div class="terminal">
+          <button type="button" hidden>复制命令</button>
+          <pre><code>git clone https://github.com/zhouguuyuan/TuxDive.git
+cd TuxDive
+make linux-app
+.venv/bin/tuxdive</code></pre>
+        </div>
+        <p>启动后点「填入离线示例」，看到「模拟画面」后按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd>。演示只运行内置脚本，不需要模型或真实屏幕。</p>
+        <details>
+          <summary>仅预演也会发送画面吗？</summary>
+          <p>会。「仅预演」限制的是操作，不是数据传输。除离线演示外，工作台需要本机 Orchestra 网关。任务和共享画面可能经网关发往远程模型并产生费用。请先确认接收服务和共享范围。</p>
+        </details>
+        <details>
+          <summary>如何限制和停止实际操作？</summary>
+          <p>「后台操作」仅限指定应用，要求系统急停可用。运行时可在工作台按 <kbd>Esc</kbd> 或点击「停止」。全桌面接管未开放，真实模型、共享授权和急停流程仍待实机验收。</p>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>TuxDive 基于 <a href="https://github.com/walidboulanouar/freefall">Freefall</a> 开发</span>
+    <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/LICENSE">MIT 许可证</a>
+  </footer>
+  <script>
+    const copy = document.querySelector('.terminal button');
+    const code = document.querySelector('code');
+    if (navigator.clipboard) {
+      copy.hidden = false;
+      copy.setAttribute('aria-live', 'polite');
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(code.textContent);
+          copy.textContent = '已复制';
+        } catch {
+          window.getSelection().selectAllChildren(code);
+          copy.textContent = '请手动复制';
+        }
+      };
+      copy.onblur = () => { copy.textContent = '复制命令'; };
+    }
+  </script>
+</body>
+</html>
