@@ -35,7 +35,9 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 
 ![TuxDive 深色工作台：任务输入、运行模式、共享目标与离线示例](assets/tuxdive-workbench.png)
 
-首次使用，点 **填入离线示例**，再点 **开始任务**。离线模式只显示“模拟画面”，不会共享屏幕或调用模型。切回真实模式时会重新显示原先填写的目标，请核对目标和费用提示；点击“新任务”右侧的像素数可调整截图宽度。工作台中按 `Ctrl+Enter` 开始。运行期间，按 `Esc` 或点击顶栏出现的 **停止** 取消。窄窗或矮窗中，侧栏会折叠成图标，悬停可查看名称。任务为空或后台操作缺少目标时，焦点移到对应输入框；提示只出现在输入区，不启动会话，也不写入运行记录。
+首次使用，点 **填入离线示例**，再点 **开始任务**。离线模式只显示“模拟画面”，不会共享屏幕或调用模型。切回真实模式时会重新显示原先填写的目标，请核对目标和费用提示；点击“新任务”右侧的像素数可调整截图宽度。
+
+在任务框中按 `Enter` 换行，`Tab` 移到下一个控件，`Ctrl+Enter` 开始任务。长行自动折行，任务框随内容增高，到达上限后可在框内上下滚动。提交时去除首尾空白，保留段落之间的空行和缩进。运行期间，按 `Esc` 或点击顶栏出现的 **停止** 取消。窄窗或矮窗中，侧栏会折叠成图标，悬停可查看名称。任务为空或后台操作缺少目标时，焦点移到对应输入框；提示只出现在输入区，不启动会话，也不写入运行记录。
 
 运行记录默认显示回复、服务披露、错误和命令回执汇总。勾选 **技术细节** 可查看会话编号、状态和成功命令的逐条回执；上翻阅读时暂停跟随，滚回底部后恢复。回执只说明命令返回结果，预演成功并不意味着已经对桌面执行了操作。记录超过一屏时，可点击 **最近回复** 或 **最近错误** 跳到对应段落；没有相应事件时不显示按钮。定位范围是上次清空显示以来的记录。使用 GTK 原生 [TextMark](https://docs.gtk.org/gtk4/class.TextMark.html) 标记协议事件的起点，与 [TextTag](https://docs.gtk.org/gtk4/class.TextTag.html) 共用一个文本缓冲区。展开技术细节不改变定位目标，也无需从助手正文中搜索错误关键字。
 
@@ -47,7 +49,7 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 
 `make linux-app` 将样式和图标装入 `.venv/share/tuxdive/`。`make linux-desktop` 在 `${XDG_DATA_HOME:-~/.local/share}` 下安装 `applications/io.github.tuxdive.Desktop.desktop` 和 `icons/hicolor/{scalable,symbolic}/apps/` 中同名的彩色及 `-symbolic` 图标。移除这三个文件即可撤销桌面入口，不影响设置和历史。旧版 `tuxdive.desktop` 不会被自动删除。
 
-布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。启动器使用原创的 T、D 组合标志，另绘 16 像素单色版。侧栏使用五枚原创线性图标，由 GTK 按主题和选中状态着色。参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)和[界面图标规范](https://developer.gnome.org/hig/guidelines/ui-icons.html)。
+布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。任务框复用 GTK 的 [TextView](https://docs.gtk.org/gtk4/class.TextView.html) 和 [ScrolledWindow](https://docs.gtk.org/gtk4/class.ScrolledWindow.html)，取代只能显示一行的 Entry，无需另装编辑器。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。启动器使用原创的 T、D 组合标志，另绘 16 像素单色版。侧栏使用五枚原创线性图标，由 GTK 按主题和选中状态着色。参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)和[界面图标规范](https://developer.gnome.org/hig/guidelines/ui-icons.html)。
 
 ### 侧栏页面
 

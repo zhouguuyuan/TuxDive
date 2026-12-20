@@ -60,6 +60,8 @@ def preview(ui, window, directory):
     window.demo.emit("clicked")
     if window.current_settings()["mode"] != "demo" or window.job:
         raise RuntimeError("未进入离线演示，已取消预览")
+    task = window.task_buffer.props.text + "\n只预演，不提交任何内容。"
+    window.task_buffer.set_text(task)
     window.start.emit("clicked")
     assert window.stop.get_visible()
     capture("result", window.logview, lambda: window.job is None, seconds=30)
@@ -73,7 +75,11 @@ def preview(ui, window, directory):
     saved = ui["load_history"]()[0]
     assert result.get_text() == "\n\n".join(saved["reply"])
     assert ui["history_counts"](saved) == (5, 0) and not ui["had_failures"](saved)
+    assert saved["task"] == task and saved["mode"] == "demo" and not saved["target"]
     capture("history", result)
+    window.task_buffer.set_text("")
+    expander.get_next_sibling().emit("clicked")
+    assert window.task_buffer.props.text == task and window.job is None
     for name, content in (("voice", window.speech), ("settings", window.reset), ("diag", window.check)):
         window.nav[name].emit("clicked")
         capture(name, content)
@@ -91,12 +97,13 @@ def history_safety(ui, window):
         await_paint(GLib, current, "历史确认", current)
         return current
 
-    window.task_entry.set_text("未提交的草稿")
+    draft = "未提交的草稿\n\n  保留缩进和 <b>原文</b>"
+    window.task_buffer.set_text(draft)
     settings = window.current_settings()
     load = window.history_box.get_row_at_index(0).get_child().get_first_child().get_next_sibling()
     load.emit("clicked")
     dialog().get_default_widget().emit("clicked")
-    assert window.task_entry.get_text() == "未提交的草稿" and window.current_settings() == settings
+    assert window.task_buffer.props.text == draft and window.current_settings() == settings
     assert window.nav["history"].get_active()
     # 隔离目录中用真实写入错误验证删除不会先从列表消失。
     history = window.history.copy()
@@ -155,7 +162,7 @@ def history_safety(ui, window):
     window.target.set_text("原来的真实应用")
     window.history_box.get_row_at_index(0).get_child().get_first_child().get_next_sibling().emit("clicked")
     dialog().emit("response", Gtk.ResponseType.YES)
-    assert window.task_entry.get_text() == "待保存任务" and window.demo_scope.get_visible()
+    assert window.task_buffer.props.text == "待保存任务" and window.demo_scope.get_visible()
     assert window.target.get_text() == "原来的真实应用" and not window.target.get_visible()
     window.launch.assert_not_called()
 
@@ -205,10 +212,27 @@ def check(directory=None):
         window.width.set_value(960)
         window.resolution.popdown()
         assert window.resolution.get_label() == "960 px" and ui["load_settings"]()["width"] == 960
-        window.task_entry.set_text("  ")
+        editor = window.task_entry
+        editor.grab_focus()
+        assert not editor.get_accepts_tab() and not window.on_key(None, Gdk.KEY_Return, 0, 0)
+        initial = editor.get_height()
+        editor.emit("insert-at-cursor", "第一行\n第二行\n第三行")
+        await_paint(GLib, window, "多行输入", editor, lambda: editor.get_height() > initial)
+        assert window.task_buffer.get_line_count() == 3 and not window.demo.get_mapped()
+        window.task_buffer.set_text("长句" * 240)
+        vertical = editor.get_vadjustment()
+        await_paint(GLib, window, "长句自动折行", editor, lambda: vertical.get_upper() > vertical.get_page_size())
+        assert window.task_scroll.get_height() <= window.task_scroll.get_max_content_height()
+        for widget in (editor, view):
+            horizontal = widget.get_hadjustment()
+            assert horizontal.get_upper() <= horizontal.get_page_size()
+        assert window.start.get_mapped() and window.hint.get_mapped()
+        window.task_buffer.set_text("  \n ")
         assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
         await_paint(GLib, window, "任务输入错误", window.input_error)
-        assert window.invalid_entry is window.task_entry and window.get_focus().is_ancestor(window.task_entry)
+        assert window.invalid_entry is editor and window.get_focus() is editor and window.task_warning.get_visible()
+        editor.emit("insert-at-cursor", "  ")
+        assert window.input_error.get_visible() and window.demo.get_mapped()
         assert not window.buffer.get_char_count()
         window.target.grab_focus()
         window.target.set_text("上次的应用")
@@ -220,9 +244,12 @@ def check(directory=None):
         assert not window.input_error.get_visible() and window.invalid_entry is None
         assert window.demo_scope.get_visible() and not window.target.get_visible() and not window.resolution.get_visible()
         assert not window.target.get_sensitive() and "不调用模型" in window.hint.get_text()
+        text = window.task_buffer.props.text + "\n\n  <b>原文</b>\nyes\nc_123 ok=false"
+        window.task_buffer.set_text(text)
         assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
         window.launch.assert_called_once()
         request = window.launch.call_args.args[0]
+        assert request["text"] == window.launch.call_args.kwargs["meta"]["task"] == text
         assert request["demo"] and request["private"] is None and request["mode"] == "dry-run"
         window.launch.reset_mock()
         window.select_mode("background")
@@ -287,15 +314,15 @@ def check(directory=None):
         assert window.clear_all.get_sensitive() and expander.get_expanded()
         expander.set_expanded(False)
         assert expander.get_child() is None
-        assert window.stack.get_visible_child_name() == "history" and window.task_entry.get_text() == request["text"]
+        assert window.stack.get_visible_child_name() == "history" and window.task_buffer.props.text == request["text"]
         window.history_search.set_text("旧任务 1")
         await_paint(GLib, window, "历史筛选", second, lambda: not first.get_child_visible())
         second.get_child().get_first_child().get_next_sibling().emit("clicked")
-        assert window.task_entry.get_text() == "旧任务 1"
+        assert window.task_buffer.props.text == "旧任务 1"
         window.nav["history"].emit("clicked")
         window.history_search.set_text("")
         expander.get_next_sibling().emit("clicked")
-        assert window.nav["task"].get_active() and window.task_entry.get_text() == "示例任务"
+        assert window.nav["task"].get_active() and window.task_buffer.props.text == "示例任务"
         assert window.target.get_text() == "示例应用" and window.current_settings()["mode"] == "guide"
         window.launch.assert_not_called()
         window.reset.emit("clicked")

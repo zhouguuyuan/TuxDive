@@ -473,7 +473,7 @@ class Window(Gtk.ApplicationWindow):
         self.add_controller(self.key)
         if test:
             self.select_mode("demo")
-            self.task_entry.set_text("demo")
+            self.task_buffer.set_text("demo")
             self.start.emit("clicked")
             GLib.timeout_add_seconds(25, self.expire)
 
@@ -492,6 +492,7 @@ class Window(Gtk.ApplicationWindow):
             else:
                 self.root.remove_css_class("short")
             self.task_page.set_spacing(9 if short else 16)
+            self.task_scroll.set_max_content_height(92 if short else 144)
             self.shortcuts.set_visible(not short)
         narrow = width < 600
         if narrow != self.narrow:
@@ -523,9 +524,26 @@ class Window(Gtk.ApplicationWindow):
         composer = style(column(12), "input")
         prompt = row(12)
         self.prepared_task = ""
-        self.task_entry = style(Gtk.Entry(hexpand=True, placeholder_text="描述任务，例如：解释当前窗口的选项"), "command")
-        self.task_entry.update_property([Gtk.AccessibleProperty.LABEL], ["任务内容"])
-        prompt.append(self.task_entry)
+        self.task_entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, right_margin=8)
+        self.task_buffer = self.task_entry.get_buffer()
+        example_text = "描述任务，例如：解释当前窗口的选项"
+        self.task_entry.update_property(
+            [Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.PLACEHOLDER], ["任务内容", example_text]
+        )
+        self.task_scroll = Gtk.ScrolledWindow(
+            child=self.task_entry, hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True, max_content_height=144,
+        )
+        editor = style(Gtk.Overlay(child=self.task_scroll, hexpand=True), "command")
+        placeholder = Gtk.Label(
+            label=example_text, xalign=0, valign=Gtk.Align.START, ellipsize=Pango.EllipsizeMode.END, can_target=False,
+        )
+        editor.add_overlay(placeholder)
+        editor.set_measure_overlay(placeholder, True)
+        prompt.append(editor)
+        self.task_warning = style(icon("dialog-warning", 16), "input-error")
+        self.task_warning.set_visible(False)
+        prompt.append(self.task_warning)
         self.mic = button("", self.dictate, "audio-input-microphone", "flat", "mic")
         self.mic.set_tooltip_text("本地听写 8 秒，识别后只填入任务框")
         self.mic.update_property([Gtk.AccessibleProperty.LABEL], ["本地听写 8 秒"])
@@ -556,8 +574,7 @@ class Window(Gtk.ApplicationWindow):
         self.input_error = label("", "input-error")
         self.input_error.set_visible(False)
         composer.append(self.input_error)
-        for entry in (self.task_entry, self.target):
-            entry.connect("changed", self.input_changed)
+        self.target.connect("changed", lambda entry: self.input_changed(entry, entry.get_text()))
         box.append(composer)
         info = row(9)
         info.append(style(icon("security-high", 16), "shield"))
@@ -582,8 +599,17 @@ class Window(Gtk.ApplicationWindow):
         blank = Gtk.Stack(vexpand=True, valign=Gtk.Align.START)
         blank.add_named(example, "demo")
         blank.add_named(Gtk.Box(), "typing")
+
+        def task_changed(buffer):
+            text = buffer.props.text
+            placeholder.set_visible(not text)
+            blank.set_visible_child_name("typing" if text.strip() else "demo")
+            self.input_changed(self.task_entry, text)
+
+        self.task_buffer.connect("changed", task_changed)
+        # 输入法候选还未写入缓冲区时，也不要让占位文字盖住正在拼写的内容。
         self.task_entry.connect(
-            "changed", lambda entry: blank.set_visible_child_name("typing" if entry.get_text().strip() else "demo")
+            "preedit-changed", lambda _, text: placeholder.set_visible(not text and not self.task_buffer.get_char_count())
         )
         self.demo = button("填入离线示例", self.prepare_demo, None, "secondary")
         self.demo.set_tooltip_text("只填入示例，点击开始后才会运行。")
@@ -674,7 +700,7 @@ class Window(Gtk.ApplicationWindow):
         box.append(log)
         self.shortcuts = row(7)
         self.shortcuts.set_halign(Gtk.Align.CENTER)
-        for key, action in (("Ctrl + Enter", "开始任务"), ("Esc", "停止")):
+        for key, action in (("Enter", "换行"), ("Ctrl + Enter", "开始任务"), ("Esc", "停止")):
             self.shortcuts.append(label(key, "keycap"))
             self.shortcuts.append(label(action, "caption"))
         box.append(self.shortcuts)
@@ -685,7 +711,7 @@ class Window(Gtk.ApplicationWindow):
             return
         self.select_mode("demo")
         self.prepared_task = "演示一次桌面操作"
-        self.task_entry.set_text(self.prepared_task)
+        self.task_buffer.set_text(self.prepared_task)
         self.task_entry.grab_focus()
 
     def history_tab(self):
@@ -794,7 +820,7 @@ class Window(Gtk.ApplicationWindow):
         privacy.append(section("急停与快捷键", "preferences-desktop-keyboard"))
         self.shortcut_label = label(STOP_INFO)
         privacy.append(self.shortcut_label)
-        privacy.append(label("任务工作台：Ctrl + Enter 开始。窗口内：Esc 停止当前会话。"))
+        privacy.append(label("任务框内按 Enter 换行，Ctrl + Enter 开始任务。窗口内按 Esc 停止当前会话。"))
         box.append(privacy)
         self.reset = button("恢复默认设置", self.reset_settings, "edit-undo")
         self.reset.set_halign(Gtk.Align.START)
@@ -1001,7 +1027,7 @@ class Window(Gtk.ApplicationWindow):
 
         def load():
             self.prepared_task = item["task"]
-            self.task_entry.set_text(self.prepared_task)
+            self.task_buffer.set_text(self.prepared_task)
             mode = item.get("mode", "dry-run")
             if mode != "demo":
                 self.target.set_text(item.get("target", ""))
@@ -1010,7 +1036,7 @@ class Window(Gtk.ApplicationWindow):
             self.stack.set_visible_child_name("task")
             self.task_entry.grab_focus()
 
-        draft = self.task_entry.get_text()
+        draft = self.task_buffer.props.text
         if draft.strip() and draft not in (self.prepared_task, item["task"]):
             self.confirm("替换未提交的任务？", "载入将替换工作台里的任务内容，不会自动运行。", load, "替换并载入")
         else:
@@ -1123,34 +1149,38 @@ class Window(Gtk.ApplicationWindow):
         else:
             self.log(text)
 
-    def input_changed(self, entry):
-        if entry is self.invalid_entry and entry.get_text().strip():
+    def input_changed(self, entry, text):
+        if entry is self.invalid_entry and text.strip():
             self.set_input_error(None)
 
     def set_input_error(self, field):
         if previous := self.invalid_entry:
-            previous.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, None)
+            if previous is self.target:
+                self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, None)
             previous.reset_state(Gtk.AccessibleState.INVALID)
             previous.reset_property(Gtk.AccessibleProperty.DESCRIPTION)
         self.invalid_entry = field
         self.input_error.set_visible(field is not None)
+        self.task_warning.set_visible(field is self.task_entry)
         if field is None:
             return
         message = "请先填写任务。" if field is self.task_entry else "后台操作需要指定应用名或 pid:N。"
         self.input_error.set_text(message)
-        field.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "dialog-warning-symbolic")
+        if field is self.target:
+            self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "dialog-warning-symbolic")
         field.update_state([Gtk.AccessibleState.INVALID], [Gtk.AccessibleInvalidState.TRUE])
         field.update_property([Gtk.AccessibleProperty.DESCRIPTION], [message])
         field.grab_focus()
 
     def begin(self, _):
         mode = MODES[self.mode.get_selected()]
-        task = self.task_entry.get_text().strip()
+        draft = self.task_buffer.props.text
+        task = draft.strip()
         target = None if mode == "demo" else self.target.get_text().strip() or None
         if not task or (mode == "background" and not target):
             self.set_input_error(self.target if task else self.task_entry)
             return
-        self.prepared_task = self.task_entry.get_text()
+        self.prepared_task = draft
         scope = target or ("模拟画面" if mode == "demo" else "屏幕")
         self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {scope}　{task}")
         self.launch(
@@ -1287,7 +1317,7 @@ class Window(Gtk.ApplicationWindow):
         elif kind in ("share", "confirm"):
             self.ask(job, kind, text)
         elif kind == "voice":
-            self.task_entry.set_text(text)
+            self.task_buffer.set_text(text)
             self.stack.set_visible_child_name("task")
         elif kind == "speech":
             lines = []

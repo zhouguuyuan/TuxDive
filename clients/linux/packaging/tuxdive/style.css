@@ -77,9 +77,11 @@
   box-shadow: 0 4px 14px rgba(0,0,0,.06);
 }
 .tuxdive .page .input:focus-within { border-color: alpha(@accent,.8); box-shadow: 0 0 0 3px alpha(@accent,.09); }
-.tuxdive .page entry.command { font-size: 18px; min-height: 65px; padding: 0 6px; background: none; border: none; outline: none; }
-.tuxdive .input entry:not(.command) { background: transparent; border-color: transparent; font-size: 13px; }
-.tuxdive .input entry:not(.command):focus-within { border-color: @accent; }
+.tuxdive .command { font-size: 18px; }
+.tuxdive .command textview, .tuxdive .command label { padding: 18px 6px; }
+.tuxdive .command label { color: @muted; }
+.tuxdive .page .input entry { background: transparent; border-color: transparent; font-size: 13px; }
+.tuxdive .page .input entry:focus-within { border-color: @accent; }
 .tuxdive .page .resolution > button:not(.flat) { font-size: 13px; color: @muted; background: none; border: none; }
 .tuxdive .page .primary:not(.flat) {
   color: @on_action;
@@ -137,5 +139,5 @@
 .tuxdive .short .sidebar button { padding-top: 5px; padding-bottom: 5px; }
 .tuxdive .short .page { margin-top: 12px; margin-bottom: 12px; }
 .tuxdive .short .input { padding-top: 6px; padding-bottom: 8px; }
-.tuxdive .short .page entry.command { min-height: 40px; }
+.tuxdive .short .command textview, .tuxdive .short .command label { padding-top: 6px; padding-bottom: 6px; }
 .tuxdive button:focus-visible, .tuxdive entry:focus-visible { outline: 2px solid @accent; outline-offset: 2px; }
