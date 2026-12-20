@@ -56,11 +56,14 @@ def preview(ui, window, directory):
         print(path)
 
     capture("task", window.task_entry)
+    assert window.demo.get_mapped() and not window.stop.get_visible()
     window.demo.emit("clicked")
     if window.current_settings()["mode"] != "demo" or window.job:
         raise RuntimeError("未进入离线演示，已取消预览")
     window.start.emit("clicked")
+    assert window.stop.get_visible()
     capture("result", window.logview, lambda: window.job is None, seconds=30)
+    assert not window.stop.get_visible()
     if not window.verified or not window.saw_reply or window.state.get_text() != "已结束":
         raise RuntimeError("离线会话未通过验证，请检查 result.png 中的运行记录")
     window.nav["history"].emit("clicked")
@@ -69,6 +72,12 @@ def preview(ui, window, directory):
     result = expander.get_child().get_last_child()
     assert result.get_text() == "\n\n".join(ui["load_history"]()[0]["reply"])
     capture("history", result)
+    for name, content in (("voice", window.speech), ("settings", window.reset), ("diag", window.check)):
+        window.nav[name].emit("clicked")
+        capture(name, content)
+    window.nav["task"].emit("clicked")
+    window.set_default_size(650, 610)
+    capture("compact", window.logview, lambda: window.compact and window.sidebar.get_width() < 100)
 
 
 def check(directory=None):

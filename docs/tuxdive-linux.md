@@ -33,9 +33,9 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 
 ## GTK 任务工作台
 
-![TuxDive 深色主题：任务输入、共享目标与运行记录](assets/tuxdive-workbench.png)
+![TuxDive 深色工作台：任务输入、运行模式、共享目标与离线示例](assets/tuxdive-workbench.png)
 
-首次使用，点 **填入离线示例**，再点 **开始任务**。示例不会共享屏幕或调用模型。真实模式下请先检查共享目标和费用提示；点击右侧的像素数可调整截图宽度。工作台中按 `Ctrl+Enter` 开始，窗口内按 `Esc` 或点击顶栏的 **停止** 取消。窄窗或矮窗中，侧栏会折叠成图标，悬停可查看名称。
+首次使用，点 **填入离线示例**，再点 **开始任务**。示例不会共享屏幕或调用模型。真实模式下请先检查共享目标和费用提示；点击“新任务”右侧的像素数可调整截图宽度。工作台中按 `Ctrl+Enter` 开始。运行期间，按 `Esc` 或点击顶栏出现的 **停止** 取消。窄窗或矮窗中，侧栏会折叠成图标，悬停可查看名称。
 
 运行记录默认显示回复、服务披露、错误和命令回执汇总。勾选 **技术细节** 可查看会话编号、状态和成功命令的逐条回执；上翻阅读时暂停跟随，滚回底部后恢复。回执只说明命令返回结果，预演成功并不意味着已经对桌面执行了操作。界面仍用 GTK 自带的 [TextTag](https://docs.gtk.org/gtk4/class.TextTag.html) 切换可见性，不需要第二份日志或新的查看器依赖。
 
@@ -43,11 +43,11 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 
 历史页按 `Ctrl+F` 搜索本机任务、应用名或已保存的回复，英文不区分大小写。筛选保留展开状态，**清空历史** 在筛选期间不可用。没有任务运行时，搜索框中的 `Esc` 清除搜索；运行时优先停止任务。
 
-要查看安装版的真实窗口，执行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview /tmp/tuxdive-preview`，指定一个尚不存在的目录。命令使用临时配置和历史运行一次离线演示，输出 `task.png`、`result.png` 和展开回复的 `history.png`。只渲染本次创建的 GTK 窗口，不截取桌面。保持窗口可见；Wayland 可能暂停被遮挡窗口的绘制。脚本根据 [GDK 帧时钟](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) 和控件尺寸判断绘制是否完成，超时会报告阶段和帧号。
+要查看安装版的真实窗口，执行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview /tmp/tuxdive-preview`，指定一个尚不存在的目录。命令使用临时配置和历史运行一次离线演示，输出 `task.png`、`result.png`、展开回复的 `history.png`，以及 `voice.png`、`settings.png`、`diag.png` 和窄窗 `compact.png`。打开语音和诊断页不会启动录音或诊断。只渲染本次创建的 GTK 窗口，不截取桌面。保持窗口可见；Wayland 可能暂停被遮挡窗口的绘制。脚本根据 [GDK 帧时钟](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) 和控件尺寸判断绘制是否完成，超时会报告阶段和帧号。
 
-`make linux-app` 将主题和插画装入 `.venv/share/tuxdive/`。`make linux-desktop` 在 `${XDG_DATA_HOME:-~/.local/share}` 下安装 `applications/io.github.tuxdive.Desktop.desktop` 和 `icons/hicolor/{scalable,symbolic}/apps/` 中同名的彩色及 `-symbolic` 图标。移除这三个文件即可撤销桌面入口，不影响设置和历史。旧版 `tuxdive.desktop` 不会被自动删除。
+`make linux-app` 将样式和图标装入 `.venv/share/tuxdive/`。`make linux-desktop` 在 `${XDG_DATA_HOME:-~/.local/share}` 下安装 `applications/io.github.tuxdive.Desktop.desktop` 和 `icons/hicolor/{scalable,symbolic}/apps/` 中同名的彩色及 `-symbolic` 图标。移除这三个文件即可撤销桌面入口，不影响设置和历史。旧版 `tuxdive.desktop` 不会被自动删除。
 
-布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。企鹅应用图标和水下插画为项目原创 SVG，参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)。
+布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。启动器使用原创的 T、D 组合标志，另绘 16 像素单色版。侧栏使用五枚原创线性图标，由 GTK 按主题和选中状态着色。参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)和[界面图标规范](https://developer.gnome.org/hig/guidelines/ui-icons.html)。
 
 ### 侧栏页面
 
