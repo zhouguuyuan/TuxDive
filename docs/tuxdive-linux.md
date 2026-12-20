@@ -41,7 +41,7 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 
 在图形桌面中运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py`，用临时配置检查导航、设置、历史载入、快捷键、日志跟随和授权默认拒绝。用 `.venv/bin/tuxdive --self-test` 检查安装后的离线会话，不写入日常设置或历史。可在命令前加 `GTK_THEME=Adwaita`、`GTK_THEME=Adwaita:dark` 或 `GTK_THEME=HighContrast` 复测主题。
 
-历史页按 `Ctrl+F` 搜索本机任务、应用名或已保存的回复，英文不区分大小写。筛选保留展开状态，**清空历史** 在筛选期间不可用。没有任务运行时，搜索框中的 `Esc` 清除搜索；运行时优先停止任务。
+历史页按 `Ctrl+F` 搜索本机任务、应用名或已保存的回复，英文不区分大小写。**仅看失败** 显示会话失败或有失败回执的任务，可与关键词组合。展开可查看本次收到的成功和失败回执数；没有计数的旧记录只根据已保存状态筛选，不推断为零失败。切换筛选保留展开状态，**清空历史** 在搜索或筛选期间不可用。复用 GTK 的 [ListBox 筛选](https://docs.gtk.org/gtk4/method.ListBox.set_filter_func.html)，不复制或重排记录。没有任务运行时，搜索框中的 `Esc` 清除搜索；运行时优先停止任务。
 
 要查看安装版的真实窗口，执行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview /tmp/tuxdive-preview`，指定一个尚不存在的目录。命令使用临时配置和历史运行一次离线演示，输出 `task.png`、`result.png`、展开回复的 `history.png`，以及 `voice.png`、`settings.png`、`diag.png` 和窄窗 `compact.png`。打开语音和诊断页不会启动录音或诊断。只渲染本次创建的 GTK 窗口，不截取桌面。保持窗口可见；Wayland 可能暂停被遮挡窗口的绘制。脚本根据 [GDK 帧时钟](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) 和控件尺寸判断绘制是否完成，超时会报告阶段和帧号。
 

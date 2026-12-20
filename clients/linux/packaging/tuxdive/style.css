@@ -106,6 +106,12 @@
 .tuxdive .log { font-family: "Ubuntu Mono", "Noto Sans Mono CJK SC", monospace; font-size: 14px; }
 .tuxdive .blank > image { color: @muted; margin-bottom: 6px; }
 .tuxdive .blank .section { font-size: 15px; }
+.tuxdive .page button.failure-filter:not(.flat):checked {
+  background: alpha(@warning,.09);
+  border-color: alpha(@warning,.45);
+  color: @warning;
+}
+.tuxdive list.entries .failure { color: @warning; font-weight: 600; }
 .tuxdive list.entries { padding: 0; }
 .tuxdive list.entries .blank { margin: 36px 16px; }
 .tuxdive list.entries > row { padding: 14px 16px; border-bottom: 1px solid @edge; }

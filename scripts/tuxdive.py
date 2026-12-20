@@ -98,6 +98,24 @@ def save_settings(data):
 
 
 HISTORY_LIMIT = 100
+FAILURE_STATES = ("失败", "有操作失败")
+
+
+def receipt_summary(ok, failed):
+    return f"{ok} 项成功，{failed} 项失败。"
+
+
+def history_counts(item):
+    # 旧记录没有回执计数，不能当作零失败。只接受完整的一对非负整数。
+    ok, failed = item.get("ok_count"), item.get("failed_count")
+    if type(ok) is int and type(failed) is int and ok >= 0 and failed >= 0 and ok + failed:
+        return ok, failed
+    return None
+
+
+def had_failures(item):
+    counts = history_counts(item)
+    return item.get("status") in FAILURE_STATES or (counts is not None and counts[1] > 0)
 
 
 def load_history():
@@ -661,13 +679,20 @@ class Window(Gtk.ApplicationWindow):
         self.history_search.connect("search-changed", self.filter_history)
         self.history_search.connect("stop-search", lambda entry: entry.set_text(""))
         bar.append(self.history_search)
-        bar.append(button("刷新", lambda _: self.refresh_history(), "view-refresh", "flat"))
+        self.wrap_rows.append(bar)
+        actions = row(6)
+        self.failures_only = style(Gtk.ToggleButton(label="仅看失败"), "failure-filter")
+        self.failures_only.set_tooltip_text("显示任务失败或收到失败回执的记录")
+        self.failures_only.connect("toggled", self.filter_history)
+        actions.append(self.failures_only)
+        actions.append(button("刷新", lambda _: self.refresh_history(), "view-refresh", "flat"))
         self.clear_all = button("清空历史", self.clear_history, "user-trash", "flat", "remove")
-        bar.append(self.clear_all)
+        actions.append(self.clear_all)
+        bar.append(actions)
         box.append(bar)
         self.history_box = style(Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE), "entries")
         self.history_box.set_valign(Gtk.Align.START)
-        self.history_box.set_placeholder(empty_state("system-search", "没有匹配的记录", "换个关键词或清除搜索条件。"))
+        self.history_box.set_placeholder(empty_state("system-search", "没有匹配的记录", "换个关键词或取消筛选。"))
         self.history_empty = empty_state("document-open-recent", "还没有历史记录", "运行过的任务会保存在这里。")
         box.append(self.history_empty)
         box.append(self.history_box)
@@ -823,10 +848,12 @@ class Window(Gtk.ApplicationWindow):
             self.history_box.remove(child)
         if not self.history:
             self.history_search.set_text("")
+            self.failures_only.set_active(False)
         self.history_empty.set_visible(not self.history)
         self.history_box.set_visible(bool(self.history))
         self.history_search.set_sensitive(bool(self.history))
-        self.filter_history(self.history_search)
+        self.failures_only.set_sensitive(bool(self.history))
+        self.filter_history()
         for index, item in enumerate(self.history):
             line = row(12)
             details = column(5)
@@ -836,7 +863,17 @@ class Window(Gtk.ApplicationWindow):
             when = str(item.get("time", ""))[:16].replace("T", " ")
             mode = item.get("mode", "")
             name = MODE_LABELS[MODES.index(mode)] if mode in MODES else mode
-            details.append(label(f"{when}    {name}    {item.get('status', '')}", "caption"))
+            info = row(12)
+            info.append(label(f"{when}    {name}".strip(), "caption"))
+            status = str(item.get("status", ""))
+            if (counts := history_counts(item)) and counts[1]:
+                failed = f"{counts[1]} 项操作失败"
+                status = failed if status in ("", "有操作失败") else f"{status}，{failed}"
+            state = label(status, "caption")
+            if had_failures(item):
+                state.add_css_class("failure")
+            info.append(state)
+            details.append(info)
             expander = Gtk.Expander(label_widget=details, hexpand=True)
             expander.connect("notify::expanded", self.history_details, item)
             line.append(expander)
@@ -847,20 +884,28 @@ class Window(Gtk.ApplicationWindow):
                 line.append(action)
             self.history_box.append(line)
 
-    def filter_history(self, entry):
+    def history_filters(self):
+        return self.history_search.get_text().strip().casefold(), self.failures_only.get_active()
+
+    def filter_history(self, *_):
         if self.history_dirty:
             return
-        query = entry.get_text().strip().casefold()
-        self.clear_all.set_sensitive(bool(self.history) and not query)
-        self.clear_all.set_tooltip_text("先清除搜索条件，再清空全部历史" if query else "清空全部本机历史")
+        query, failures = self.history_filters()
+        filtered = bool(query) or failures
+        self.clear_all.set_sensitive(bool(self.history) and not filtered)
+        self.clear_all.set_tooltip_text("先清除搜索和筛选，再清空全部历史" if filtered else "清空全部本机历史")
 
         def matches(record):
             # GTK 只改变行的可见性，索引始终对应原始历史，不重建控件或丢失展开状态。
             item = self.history[record.get_index()]
+            if failures and not had_failures(item):
+                return False
+            if not query:
+                return True
             fields = (item["task"], item.get("target", ""), *self.history_replies(item))
             return any(query in text.casefold() for text in fields if isinstance(text, str))
 
-        self.history_box.set_filter_func(matches if query else None)
+        self.history_box.set_filter_func(matches if filtered else None)
 
     @staticmethod
     def history_replies(item):
@@ -873,10 +918,12 @@ class Window(Gtk.ApplicationWindow):
             expander.set_child(None)
             return
         lines = self.history_replies(item)
+        counts = history_counts(item)
         result = style(column(7), "history-result")
         for heading, text in (
             ("任务", item["task"]),
             ("目标应用", item.get("target")),
+            ("命令回执", receipt_summary(*counts) if counts else None),
             ("最近的回复与错误", "\n\n".join(lines) or "这次任务没有保存回复或错误信息。"),
         ):
             if isinstance(text, str) and text:
@@ -921,7 +968,7 @@ class Window(Gtk.ApplicationWindow):
         dialog.present()
 
     def clear_history(self, _):
-        if not self.history or self.history_search.get_text().strip():
+        if not self.history or any(self.history_filters()):
             return
         self.confirm("清空全部历史记录？", "只删除本机保存的运行记录，不可恢复。", self.do_clear_history)
 
@@ -1126,8 +1173,9 @@ class Window(Gtk.ApplicationWindow):
             if self.dialog:
                 self.dialog.destroy()
                 self.dialog = None
-            if job.ok_count or job.failed_count:
-                self.log(f"命令回执：{job.ok_count} 项成功，{job.failed_count} 项失败。")
+            has_receipts = job.ok_count or job.failed_count
+            if has_receipts:
+                self.log("命令回执：" + receipt_summary(job.ok_count, job.failed_count))
             if text == "已结束" and job.failed_count:
                 text = "有操作失败"
             if meta := job.meta:
@@ -1140,6 +1188,8 @@ class Window(Gtk.ApplicationWindow):
                         status=text,
                         reply=job.replies[-5:],
                     )
+                    if has_receipts:
+                        entry.update(ok_count=job.ok_count, failed_count=job.failed_count)
                     self.history.insert(0, entry)
                     del self.history[HISTORY_LIMIT:]
                     save_history(self.history)
@@ -1152,7 +1202,7 @@ class Window(Gtk.ApplicationWindow):
             self.stop.set_visible(False)
             self.state.set_text(text)
             self.state.remove_css_class("busy")
-            if text in ("失败", "有操作失败"):
+            if text in FAILURE_STATES:
                 self.state.add_css_class("failed")
                 self.stack.set_visible_child_name("task")
             self.stop_hint.set_text("")

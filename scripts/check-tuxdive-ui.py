@@ -70,7 +70,9 @@ def preview(ui, window, directory):
     expander = window.history_box.get_row_at_index(0).get_child().get_first_child()
     expander.set_expanded(True)
     result = expander.get_child().get_last_child()
-    assert result.get_text() == "\n\n".join(ui["load_history"]()[0]["reply"])
+    saved = ui["load_history"]()[0]
+    assert result.get_text() == "\n\n".join(saved["reply"])
+    assert ui["history_counts"](saved) == (5, 0) and not ui["had_failures"](saved)
     capture("history", result)
     for name, content in (("voice", window.speech), ("settings", window.reset), ("diag", window.check)):
         window.nav[name].emit("clicked")
@@ -162,6 +164,11 @@ def check(directory=None):
         assert not window.buffer.get_char_count()
         sample = {"task": "示例任务", "target": "示例应用", "mode": "guide", "reply": ["<b>原文</b>", "第二条"]}
         window.history = [sample] + [{"task": f"旧任务 {i}"} for i in range(1, ui["HISTORY_LIMIT"])]
+        window.history[1].update(status="失败")
+        window.history[2].update(status="已停止", ok_count=2, failed_count=1)
+        window.history[3].update(status="已停止", ok_count=0, failed_count=True)
+        assert ui["history_counts"](window.history[1]) is None
+        assert ui["history_counts"](window.history[3]) is None
         window.render_history()
         assert window.history_box.get_row_at_index(0) is None
         window.nav["history"].emit("clicked")
@@ -184,6 +191,20 @@ def check(directory=None):
         window.history_search.emit("stop-search")
         assert not window.history_search.get_text() and window.clear_all.get_sensitive()
         assert first.get_child_visible() and second.get_child_visible() and expander.get_expanded()
+        third = window.history_box.get_row_at_index(2)
+        window.failures_only.emit("clicked")
+        assert not first.get_child_visible() and second.get_child_visible() and third.get_child_visible()
+        assert not window.history_box.get_row_at_index(3).get_child_visible()
+        assert not window.clear_all.get_sensitive()
+        window.clear_history(None)
+        assert window.dialog is None
+        window.history_search.set_text("旧任务 2")
+        window.history_search.emit("search-changed")
+        assert not second.get_child_visible() and third.get_child_visible()
+        window.history_search.emit("stop-search")
+        assert window.failures_only.get_active() and not window.clear_all.get_sensitive()
+        window.failures_only.emit("clicked")
+        assert window.clear_all.get_sensitive() and expander.get_expanded()
         expander.set_expanded(False)
         assert expander.get_child() is None
         assert window.stack.get_visible_child_name() == "history" and window.task_entry.get_text() == request["text"]
@@ -278,6 +299,12 @@ def check(directory=None):
         latest = window.history_box.get_row_at_index(0).get_child().get_first_child()
         latest.set_expanded(True)
         assert "<b>yes</b>" in latest.get_child().get_last_child().get_text()
+        assert ui["history_counts"](saved[0]) == (1, 1) and "target_unavailable" not in str(saved[0])
+        assert any(child.get_text() == "1 项成功，1 项失败。" for child in latest.get_child())
+        window.failures_only.emit("clicked")
+        await_paint(GLib, window, "窄窗失败筛选", latest)
+        view = window.stack.get_visible_child()
+        assert view.get_hadjustment().get_upper() <= view.get_hadjustment().get_page_size()
     finally:
         window.destroy()
 
