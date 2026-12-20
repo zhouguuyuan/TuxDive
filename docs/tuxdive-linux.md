@@ -52,7 +52,7 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 ### 侧栏页面
 
 - **Task**: pick dry-run, guide, background or the offline demo; width and optional target app/pid; live log; share and per-action confirmation prompts; stop by button, Esc or the session stop shortcut.
-- **历史记录**：最近 100 条任务保存在 `${XDG_DATA_HOME:-~/.local/share}/tuxdive/history.json`。展开一条记录可查看完整任务、目标应用和最近保存的最多 5 条回复或错误，文字可选中复制。查看不会启动任务，**载入** 只回填表单；删除和清空仅影响本机历史。使用 GTK 原生 [Expander](https://docs.gtk.org/gtk4/class.Expander.html)，只在展开时创建结果控件。
+- **历史记录**：最近 100 条任务保存在 `${XDG_DATA_HOME:-~/.local/share}/tuxdive/history.json`。展开一条记录可查看完整任务、目标应用和最近保存的最多 5 条回复或错误，文字可选中复制。查看不会启动任务，**载入** 只回填表单。若会覆盖已编辑但未提交的任务文字，会先询问；替换、删除单条和清空全部均默认取消。删除和清空只在成功写入本机历史后更新列表。若新记录保存失败，会保留在当前窗口并停用刷新；检查磁盘空间与目录权限后，在关闭窗口前点击 **重试保存**。使用 GTK 原生 [Expander](https://docs.gtk.org/gtk4/class.Expander.html)，只在展开时创建结果控件。
 - **Voice and notes**: download/remove a local Whisper model, run an 8-second local dictation that only fills the task box, optional `spd-say` speech of replies, and per-app notes (`freefall notes`).
 - **Settings**: roles, cost/privacy disclosure, stop shortcut and shortcuts, reset defaults. Settings live in `${XDG_CONFIG_HOME:-~/.config}/tuxdive/settings.json`.
 - **Diagnostics**: checks local binaries and runs `freefall.desktop status` (loopback `/v1/models` only).

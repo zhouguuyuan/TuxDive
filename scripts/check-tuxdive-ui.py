@@ -83,6 +83,67 @@ def preview(ui, window, directory):
     capture("compact", window.logview, lambda: window.compact and window.sidebar.get_width() < 100)
 
 
+def history_safety(ui, window):
+    Gtk, GLib = ui["Gtk"], ui["GLib"]
+
+    def dialog():
+        current, = [w for w in Gtk.Window.get_toplevels() if w.get_transient_for() == window and w.get_visible()]
+        await_paint(GLib, current, "历史确认", current)
+        return current
+
+    window.task_entry.set_text("未提交的草稿")
+    settings = window.current_settings()
+    load = window.history_box.get_row_at_index(0).get_child().get_first_child().get_next_sibling()
+    load.emit("clicked")
+    dialog().get_default_widget().emit("clicked")
+    assert window.task_entry.get_text() == "未提交的草稿" and window.current_settings() == settings
+    assert window.nav["history"].get_active()
+    # 隔离目录中用真实写入错误验证删除不会先从列表消失。
+    history = window.history.copy()
+    path = ui["data_dir"]() / "history.json.tmp"
+    path.mkdir()
+    first = window.history_box.get_row_at_index(0)
+    delete = first.get_child().get_last_child()
+    delete.emit("clicked")
+    dialog().get_default_widget().emit("clicked")
+    assert window.history == history == ui["load_history"]()
+    delete.emit("clicked")
+    dialog().emit("response", Gtk.ResponseType.YES)
+    failure = dialog()
+    assert failure.props.text == "未能删除历史记录"
+    failure.close()
+    assert first == window.history_box.get_row_at_index(0)
+    assert window.history == history == ui["load_history"]()
+    job = ui["Job"](window)
+    job.meta = {"task": "待保存任务", "mode": "demo", "target": ""}
+    window.job = job
+    window.receive(job, "end", "已结束")
+    assert window.unsaved.get_visible() and not window.refresh.get_sensitive()
+    assert ui["load_history"]() == history and window.history[0]["task"] == "待保存任务"
+    path.rmdir()
+    window.retry_history.emit("clicked")
+    assert not window.unsaved.get_visible() and window.refresh.get_sensitive()
+    assert ui["load_history"]() == window.history
+    # 新任务不匹配失败筛选，点击首个可见结果只能删除其自身。
+    assert not window.history_box.get_row_at_index(0).get_child_visible()
+    second = window.history_box.get_row_at_index(1)
+    assert second.get_child_visible()
+    second.get_child().get_last_child().emit("clicked")
+    dialog().emit("response", Gtk.ResponseType.YES)
+    assert window.history == ui["load_history"]() and window.history[0]["task"] == "待保存任务"
+    assert history[0] not in window.history and window.history[1:] == history[1:-1]
+    window.failures_only.set_active(False)
+    window.clear_all.emit("clicked")
+    dialog().get_default_widget().emit("clicked")
+    assert window.history and window.history == ui["load_history"]()
+    window.target.set_text("原来的真实应用")
+    window.history_box.get_row_at_index(0).get_child().get_first_child().get_next_sibling().emit("clicked")
+    dialog().emit("response", Gtk.ResponseType.YES)
+    assert window.task_entry.get_text() == "待保存任务" and window.demo_scope.get_visible()
+    assert window.target.get_text() == "原来的真实应用" and not window.target.get_visible()
+    window.launch.assert_not_called()
+
+
 def check(directory=None):
     script = Path(__file__).resolve()
     entry = script.parents[1] / ".venv/bin/tuxdive" if directory else script.with_name("tuxdive.py")
@@ -305,6 +366,7 @@ def check(directory=None):
         await_paint(GLib, window, "窄窗失败筛选", latest)
         view = window.stack.get_visible_child()
         assert view.get_hadjustment().get_upper() <= view.get_hadjustment().get_page_size()
+        history_safety(ui, window)
     finally:
         window.destroy()
 

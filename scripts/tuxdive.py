@@ -75,7 +75,8 @@ def save_json(path, data):
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
-        pass
+        return False
+    return True
 
 
 def load_settings():
@@ -124,7 +125,7 @@ def load_history():
 
 
 def save_history(items):
-    save_json(data_dir() / "history.json", items)
+    return save_json(data_dir() / "history.json", items)
 
 
 def spawn(args, env=None, drain=False, job=None):
@@ -509,6 +510,7 @@ class Window(Gtk.ApplicationWindow):
         box.append(header)
         composer = style(column(12), "input")
         prompt = row(12)
+        self.prepared_task = ""
         self.task_entry = style(Gtk.Entry(hexpand=True, placeholder_text="描述任务，例如：解释当前窗口的选项"), "command")
         self.task_entry.update_property([Gtk.AccessibleProperty.LABEL], ["任务内容"])
         prompt.append(self.task_entry)
@@ -667,7 +669,8 @@ class Window(Gtk.ApplicationWindow):
         if self.job:
             return
         self.select_mode("demo")
-        self.task_entry.set_text("演示一次桌面操作")
+        self.prepared_task = "演示一次桌面操作"
+        self.task_entry.set_text(self.prepared_task)
         self.task_entry.grab_focus()
 
     def history_tab(self):
@@ -680,16 +683,23 @@ class Window(Gtk.ApplicationWindow):
         self.history_search.connect("stop-search", lambda entry: entry.set_text(""))
         bar.append(self.history_search)
         self.wrap_rows.append(bar)
-        actions = row(6)
+        actions = self.history_actions = row(6)
         self.failures_only = style(Gtk.ToggleButton(label="仅看失败"), "failure-filter")
         self.failures_only.set_tooltip_text("显示任务失败或收到失败回执的记录")
         self.failures_only.connect("toggled", self.filter_history)
         actions.append(self.failures_only)
-        actions.append(button("刷新", lambda _: self.refresh_history(), "view-refresh", "flat"))
+        self.refresh = button("刷新", lambda _: self.refresh_history(), "view-refresh", "flat")
+        actions.append(self.refresh)
         self.clear_all = button("清空历史", self.clear_history, "user-trash", "flat", "remove")
         actions.append(self.clear_all)
         bar.append(actions)
         box.append(bar)
+        self.unsaved = row()
+        self.unsaved.set_visible(False)
+        self.unsaved.append(label("新记录尚未写入磁盘，关闭窗口后会丢失。请检查权限和空间。", "input-error"))
+        self.retry_history = button("重试保存", lambda _: self.persist_history(self.history), None, "secondary")
+        self.unsaved.append(self.retry_history)
+        box.append(self.unsaved)
         self.history_box = style(Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE), "entries")
         self.history_box.set_valign(Gtk.Align.START)
         self.history_box.set_placeholder(empty_state("system-search", "没有匹配的记录", "换个关键词或取消筛选。"))
@@ -937,26 +947,60 @@ class Window(Gtk.ApplicationWindow):
         self.history = load_history()
         self.render_history()
 
-    def load_history_item(self, index):
-        item = self.history[index]
-        self.task_entry.set_text(item.get("task", ""))
-        mode = item.get("mode", "dry-run")
-        self.select_mode(mode)
-        self.target.set_text(item.get("target", ""))
-        self.changed()
-        self.stack.set_visible_child_name("task")
-        self.log(f"已载入历史任务（{MODE_LABELS[self.mode.get_selected()]}）。")
-
-    def delete_history_item(self, index):
-        if 0 <= index < len(self.history):
-            self.history.pop(index)
-            save_history(self.history)
+    def persist_history(self, items, *, removing=False):
+        # 删除先落盘再更新列表；新任务保存失败时保留内存中的结果，允许重试。
+        saved = save_history(items)
+        if removing and not saved:
+            dialog = Gtk.MessageDialog(
+                transient_for=self, modal=True, buttons=Gtk.ButtonsType.CLOSE, text="未能删除历史记录",
+                secondary_text="记录已保留。请检查历史目录的写入权限和可用空间后重试。",
+            )
+            dialog.connect("response", lambda d, _: d.destroy())
+            dialog.present()
+            return
+        self.unsaved.set_visible(not saved)
+        self.refresh.set_sensitive(saved)
+        if not saved and self.stack.get_visible_child_name() != "history":
+            self.log("历史记录保存失败，请在关闭窗口前到历史页重试保存。", event="error")
+        if items is not self.history:
+            self.history = items
             self.render_history()
 
-    def confirm(self, title, text, action):
+    def load_history_item(self, index):
+        item = self.history[index]
+
+        def load():
+            self.prepared_task = item["task"]
+            self.task_entry.set_text(self.prepared_task)
+            mode = item.get("mode", "dry-run")
+            if mode != "demo":
+                self.target.set_text(item.get("target", ""))
+            self.select_mode(mode)
+            self.changed()
+            self.stack.set_visible_child_name("task")
+            self.task_entry.grab_focus()
+
+        draft = self.task_entry.get_text()
+        if draft.strip() and draft not in (self.prepared_task, item["task"]):
+            self.confirm("替换未提交的任务？", "载入将替换工作台里的任务内容，不会自动运行。", load, "替换并载入")
+        else:
+            load()
+
+    def delete_history_item(self, index):
+        item = self.history[index]
+
+        def delete():
+            if index < len(self.history) and self.history[index] is item:
+                self.persist_history(self.history[:index] + self.history[index + 1:], removing=True)
+
+        task = " ".join(item["task"].split())
+        preview = task if len(task) <= 70 else task[:70] + "…"
+        self.confirm("删除这条历史记录？", f"{preview}\n\n任务和保存的回复将一并删除，不可恢复。", delete, "删除")
+
+    def confirm(self, title, text, action, accept="确定"):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, text=title, secondary_text=text)
         dialog.add_button("取消", Gtk.ResponseType.NO)
-        dialog.add_button("确定", Gtk.ResponseType.YES)
+        dialog.add_button(accept, Gtk.ResponseType.YES)
         dialog.set_default_response(Gtk.ResponseType.NO)
 
         def answer(d, response):
@@ -970,12 +1014,10 @@ class Window(Gtk.ApplicationWindow):
     def clear_history(self, _):
         if not self.history or any(self.history_filters()):
             return
-        self.confirm("清空全部历史记录？", "只删除本机保存的运行记录，不可恢复。", self.do_clear_history)
-
-    def do_clear_history(self):
-        self.history = []
-        save_history(self.history)
-        self.render_history()
+        self.confirm(
+            "清空全部历史记录？", "只删除本机保存的运行记录，不可恢复。",
+            lambda: self.persist_history([], removing=True), "清空全部",
+        )
 
     # ------------------------------------------------------------------ actions
 
@@ -1078,6 +1120,7 @@ class Window(Gtk.ApplicationWindow):
         if not task or (mode == "background" and not target):
             self.set_input_error(self.target if task else self.task_entry)
             return
+        self.prepared_task = self.task_entry.get_text()
         scope = target or ("模拟画面" if mode == "demo" else "屏幕")
         self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {scope}　{task}")
         self.launch(
@@ -1160,7 +1203,7 @@ class Window(Gtk.ApplicationWindow):
         if not on and self.stack.get_visible_child_name() == "task":
             self.logview.grab_focus()
         for control in (self.start, self.mode, self.mic, self.demo, self.resolution, self.task_entry,
-                        self.history_box, self.voice_controls, self.reset, self.check):
+                        self.history_box, self.history_actions, self.voice_controls, self.reset, self.check):
             control.set_sensitive(on)
         self.target.set_sensitive(on and MODES[self.mode.get_selected()] != "demo")
 
@@ -1190,10 +1233,7 @@ class Window(Gtk.ApplicationWindow):
                     )
                     if has_receipts:
                         entry.update(ok_count=job.ok_count, failed_count=job.failed_count)
-                    self.history.insert(0, entry)
-                    del self.history[HISTORY_LIMIT:]
-                    save_history(self.history)
-                    self.render_history()
+                    self.persist_history([entry, *self.history[:HISTORY_LIMIT - 1]])
             refresh = (job.meta or {}).get("refresh")
             self.job = None
             if refresh == "speech":
