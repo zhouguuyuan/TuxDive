@@ -76,6 +76,7 @@ def preview(ui, window, directory):
         window.nav[name].emit("clicked")
         capture(name, content)
     window.nav["task"].emit("clicked")
+    await_paint(GLib, window, "返回工作台", window.logview)
     window.set_default_size(650, 610)
     capture("compact", window.logview, lambda: window.compact and window.sidebar.get_width() < 100)
 
@@ -125,8 +126,17 @@ def check(directory=None):
         window.width.set_value(960)
         window.resolution.popdown()
         assert window.resolution.get_label() == "960 px" and ui["load_settings"]()["width"] == 960
+        window.task_entry.set_text("  ")
+        assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
+        await_paint(GLib, window, "任务输入错误", window.input_error)
+        assert window.invalid_entry is window.task_entry and window.get_focus().is_ancestor(window.task_entry)
+        assert not window.buffer.get_char_count()
+        window.target.set_text("上次的应用")
+        assert window.input_error.get_visible()
         window.demo.emit("clicked")
         window.launch.assert_not_called()
+        assert not window.input_error.get_visible() and window.invalid_entry is None
+        assert window.demo_scope.get_visible() and not window.target.get_visible() and not window.resolution.get_visible()
         assert not window.target.get_sensitive() and "不调用模型" in window.hint.get_text()
         assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
         window.launch.assert_called_once()
@@ -134,7 +144,18 @@ def check(directory=None):
         assert request["demo"] and request["private"] is None and request["mode"] == "dry-run"
         window.launch.reset_mock()
         window.select_mode("background")
+        assert not window.demo_scope.get_visible() and window.target.get_visible() and window.resolution.get_visible()
+        assert window.target.get_text() == "上次的应用"
+        window.target.set_text("")
+        previous_log = window.buffer.get_char_count()
         window.start.emit("clicked")
+        await_paint(GLib, window, "后台目标错误", window.input_error)
+        assert window.invalid_entry is window.target and window.get_focus().is_ancestor(window.target)
+        assert window.buffer.get_char_count() == previous_log > 0
+        window.target.set_text(" ")
+        assert window.input_error.get_visible()
+        window.select_mode("guide")
+        assert not window.input_error.get_visible() and window.invalid_entry is None
         window.launch.assert_not_called()
         assert window.clear_log.get_sensitive()
         window.clear_log.emit("clicked")

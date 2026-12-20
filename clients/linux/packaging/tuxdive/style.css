@@ -90,6 +90,9 @@
 .tuxdive .page button.remove:hover { color: @warning; background: alpha(@warning,.09); }
 .tuxdive .page button:disabled, .tuxdive .page entry:disabled { opacity: .54; }
 .tuxdive .page button.mic { min-width: 30px; }
+.tuxdive .demo-scope { color: @muted; padding: 0 10px; }
+.tuxdive .input-error { color: @warning; font-size: 13px; margin: 0 6px; }
+.tuxdive .input entry image.right { color: @warning; }
 .tuxdive .example { margin-top: 18px; }
 .tuxdive .example button { font-size: 13px; padding: 2px 12px; }
 .tuxdive .keycap { color: @muted; font-size: 12px; padding: 2px 6px; border: 1px solid @edge; border-radius: 5px; }

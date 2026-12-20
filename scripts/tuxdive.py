@@ -508,11 +508,21 @@ class Window(Gtk.ApplicationWindow):
         self.target = Gtk.Entry(hexpand=True)
         self.target.update_property([Gtk.AccessibleProperty.LABEL], ["共享目标"])
         self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "computer-symbolic")
+        self.demo_scope = style(row(7), "demo-scope")
+        self.demo_scope.set_hexpand(True)
+        self.demo_scope.append(icon("video-display", 16))
+        self.demo_scope.append(style(Gtk.Label(label="模拟画面"), "caption"))
         self.start = button("开始任务", self.begin, "media-playback-start", "primary")
         self.start.set_tooltip_text("开始任务 (Ctrl+Enter)")
-        for item in (self.mode, self.target, self.start):
+        for item in (self.mode, self.target, self.demo_scope, self.start):
             controls.append(item)
         composer.append(controls)
+        self.invalid_entry = None
+        self.input_error = label("", "input-error")
+        self.input_error.set_visible(False)
+        composer.append(self.input_error)
+        for entry in (self.task_entry, self.target):
+            entry.connect("changed", self.input_changed)
         box.append(composer)
         info = row(9)
         info.append(style(icon("security-high", 16), "shield"))
@@ -924,11 +934,16 @@ class Window(Gtk.ApplicationWindow):
 
     def describe(self, *_):
         mode = MODES[self.mode.get_selected()]
+        # 离线模式不展示上次的真实应用名，也不覆盖切回时要用的目标。
+        self.demo_scope.set_visible(mode == "demo")
+        self.target.set_visible(mode != "demo")
+        self.resolution.set_visible(mode != "demo")
         self.target.set_sensitive(not self.job and mode != "demo")
-        self.target.set_placeholder_text({
-            "demo": "使用模拟画面",
-            "background": "必填：应用名或 pid:N",
-        }.get(mode, "应用名或 pid:N，留空共享屏幕"))
+        self.target.set_placeholder_text(
+            "必填：应用名或 pid:N" if mode == "background" else "应用名或 pid:N，留空共享屏幕"
+        )
+        if mode != "background" and self.invalid_entry is self.target:
+            self.set_input_error(None)
         self.changed()
         note = {
             "dry-run": "仅预演，不操作桌面。",
@@ -989,12 +1004,32 @@ class Window(Gtk.ApplicationWindow):
         else:
             self.log(text)
 
+    def input_changed(self, entry):
+        if entry is self.invalid_entry and entry.get_text().strip():
+            self.set_input_error(None)
+
+    def set_input_error(self, field):
+        if previous := self.invalid_entry:
+            previous.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, None)
+            previous.reset_state(Gtk.AccessibleState.INVALID)
+            previous.reset_property(Gtk.AccessibleProperty.DESCRIPTION)
+        self.invalid_entry = field
+        self.input_error.set_visible(field is not None)
+        if field is None:
+            return
+        message = "请先填写任务。" if field is self.task_entry else "后台操作需要指定应用名或 pid:N。"
+        self.input_error.set_text(message)
+        field.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "dialog-warning-symbolic")
+        field.update_state([Gtk.AccessibleState.INVALID], [Gtk.AccessibleInvalidState.TRUE])
+        field.update_property([Gtk.AccessibleProperty.DESCRIPTION], [message])
+        field.grab_focus()
+
     def begin(self, _):
         mode = MODES[self.mode.get_selected()]
         task = self.task_entry.get_text().strip()
         target = None if mode == "demo" else self.target.get_text().strip() or None
         if not task or (mode == "background" and not target):
-            self.log("请先填写任务。" if not task else "请指定后台操作的应用名或 pid:N。")
+            self.set_input_error(self.target if task else self.task_entry)
             return
         scope = target or ("模拟画面" if mode == "demo" else "屏幕")
         self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {scope}　{task}")
