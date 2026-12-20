@@ -58,19 +58,21 @@ pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelForma
     if stride < w * bytes || data.len() < stride * h.saturating_sub(1) + w * bytes {
         return Err("short image".into());
     }
+    if matches!(f, PixelFormat::BGRX | PixelFormat::RGBX) {
+        #[cfg(target_arch = "x86_64")]
+        if w >= 4 && std::is_x86_feature_detected!("ssse3") {
+            // SAFETY: 已在当前 CPU 上检查目标指令集。
+            return Ok(unsafe { packed_ssse3(data, w, h, stride, f) });
+        }
+        let mut out = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            append_rgb(&mut out, &data[y * stride..y * stride + w * 4], f);
+        }
+        return Ok(out);
+    }
     let mut out = Vec::with_capacity(w * h * 3);
     for y in 0..h {
         let row = &data[y * stride..y * stride + w * bytes];
-        // The common X11 and PipeWire layouts already have byte-sized channels.
-        // Drop the fourth byte without assembling a word and decoding three masks per pixel.
-        if f == PixelFormat::BGRX {
-            out.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
-            continue;
-        }
-        if f == PixelFormat::RGBX {
-            out.extend(row.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
-            continue;
-        }
         for px in row.chunks_exact(bytes) {
             let mut v = 0u32;
             for (i, b) in px.iter().enumerate() {
@@ -85,6 +87,40 @@ pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelForma
         }
     }
     Ok(out)
+}
+
+fn append_rgb(out: &mut Vec<u8>, row: &[u8], format: PixelFormat) {
+    if format == PixelFormat::BGRX {
+        out.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+    } else {
+        out.extend(row.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn packed_ssse3(data: &[u8], w: usize, h: usize, stride: usize, format: PixelFormat) -> Vec<u8> {
+    use std::arch::x86_64::{_mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8};
+
+    let order = if format == PixelFormat::BGRX {
+        _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1)
+    } else {
+        _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1)
+    };
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let mut blocks = data[y * stride..y * stride + w * 4].chunks_exact(16);
+        for block in blocks.by_ref() {
+            // SAFETY: 每块恰有 16 字节，允许非对齐读取；重排结果和字节数组等宽，所有位型有效。
+            let rgb: [u8; 16] = unsafe {
+                let packed = _mm_loadu_si128(block.as_ptr().cast());
+                std::mem::transmute(_mm_shuffle_epi8(packed, order))
+            };
+            out.extend_from_slice(&rgb[..12]);
+        }
+        append_rgb(&mut out, blocks.remainder(), format);
+    }
+    out
 }
 
 /// X11 scanline length in bytes for a ZPixmap row.
@@ -244,8 +280,29 @@ mod tests {
             (PixelFormat::RGBX, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
         ] {
             assert_eq!(to_rgb(&data, 2, 2, 11, format).unwrap(), expected);
+            assert_eq!(to_rgb(&data, 2, 1, 11, format).unwrap(), expected[..6]);
+            assert!(to_rgb(&[], 0, 2, 0, format).unwrap().is_empty());
             assert!(to_rgb(&data[..18], 2, 2, 11, format).is_err());
             assert!(to_rgb(&data, 2, 2, 7, format).is_err());
+        }
+    }
+
+    #[test]
+    fn packed_rows_match_scalar_for_every_tail_and_unaligned_start() {
+        for format in [PixelFormat::BGRX, PixelFormat::RGBX] {
+            for w in 1..=35 {
+                for pad in [0, 1, 7] {
+                    let stride = 4 * w + pad;
+                    let data: Vec<_> = (0..3 * stride - pad + 1).map(|i| (i * 73 + i / 7) as u8).collect();
+                    let src = &data[1..];
+                    let mut expected = Vec::new();
+                    for row in src.chunks(stride) {
+                        append_rgb(&mut expected, &row[..w * 4], format);
+                    }
+                    assert_eq!(to_rgb(src, w as u32, 3, stride, format).unwrap(), expected);
+                    assert!(to_rgb(&src[..src.len() - 1], w as u32, 3, stride, format).is_err());
+                }
+            }
         }
     }
 

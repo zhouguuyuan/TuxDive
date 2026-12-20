@@ -145,6 +145,25 @@ cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::po
 
 另测每次先释放缓存再首次编码。上限 1280 时，无缓存对照 9.755 / 10.950 ms，首次编码 9.592 / 12.526 ms；原尺寸为 30.214 / 31.100 ms 和 30.415 / 30.914 ms。首次编码没有稳定收益，且需要复制一次 JPEG。只测编码与复制，不代表实际命中率或端到端提速；若合成器持续发布新帧，即便窗口看似静止也不会命中。
 
+### X11 与 Python Wayland 辅助程序：RGB 转换
+
+X11、`freefall-portal` 以及需要画布的 Wayland 路径仍会把 BGRx/RGBx 转成紧密排列的 RGB。在 x86_64 上用 [Rust 标准库运行时检测](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html) SSSE3。支持时每次从当前行的有效范围内读取 4 个像素，通过 `_mm_shuffle_epi8` 选出 12 个颜色字节，不读取行末填充。剩余 0–3 个像素、其他架构及不支持 SSSE3 的设备仍走标量转换。这里仅重排字节，不启用 JPEG 编码器的 SIMD 算术。没有引入 [rgb](https://github.com/kornelski/rust-rgb)：类型转换本身不能去掉第四通道。其他掩码、字节序及 24 位像素仍使用原转换。辅助程序输出依然是两个大端 32 位尺寸和 RGB 字节。
+
+在 `clients/` 运行 `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::packed_rgb_cost -- --ignored --exact --nocapture`。基准先比对完整 RGB，再交替各测 21 次；1919 像素行之间有 4 字节填充，最后一行没有填充。仅测内存转换，不含桌面读取、进程通信、缩放和编码。
+
+2026-12-19，本机 Ryzen 7 7435H，原标量 `extend` → 运行时分派 `rows`，中位数 / P95（ms）：
+
+| 像素格式与尺寸 | 标量 | 新路径 |
+|---|---:|---:|
+| BGRx 1920×1080 | 1.356 / 1.544 | 1.142 / 1.238 |
+| BGRx 1919×1080 | 1.436 / 1.613 | 1.204 / 1.352 |
+| RGBx 1920×1080 | 1.327 / 1.558 | 1.177 / 1.478 |
+| RGBx 1919×1080 | 1.258 / 1.844 | 1.147 / 1.616 |
+
+另一候选按行预先清零、逐像素写入，在此前的 1080p BGRx 对照中从 1.530 ms 增至 2.218 ms，未采用。改用加速后的画布复测 `portal_jpeg_cost`，上限 1280 时，1080p 画布 → 直接缩放编码的中位数为 16.514 → 8.887 ms，1440p 为 27.923 → 14.720 ms。原尺寸 720p 为 14.876 → 15.433 ms，1080p 为 33.878 → 32.762 ms，原尺寸仍无一致的延迟优势。
+
+可在 `clients/` 用 `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests -- --ignored --test-threads=1 --nocapture` 串行复测上述四项手工基准。首次编码、重读、RGB 转换是有重叠或互斥的路径，不能累加收益。
+
 ### 浏览器对照
 
 The CDP benchmark launches an isolated synthetic Chromium profile and uses only `127.0.0.1`. On 2026-12-17, with 30 repetitions, three warm-up rounds and 138 AX nodes / 13 form rows, the measured steady-state results were:

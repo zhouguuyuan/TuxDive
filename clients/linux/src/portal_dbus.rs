@@ -860,6 +860,31 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "手动 release 基准：Portal 辅助程序与 X11 共用的 RGB 转换"]
+    fn packed_rgb_cost() {
+        for (name, format) in [("BGRx", PixelFormat::BGRX), ("RGBx", PixelFormat::RGBX)] {
+            for (w, padding) in [(1920, 0), (1919, 4)] {
+                let f = synthetic_frame(w, 1080, format, padding);
+                compare_cost(&format!("{name} {w}x1080"), ["extend", "rows"], |rows| {
+                    if rows {
+                        return pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format).unwrap();
+                    }
+                    let mut out = Vec::with_capacity(w as usize * 1080 * 3);
+                    for row in f.data.chunks(f.stride) {
+                        let pixels = row[..w as usize * 4].chunks_exact(4);
+                        if format == PixelFormat::BGRX {
+                            out.extend(pixels.flat_map(|p| [p[2], p[1], p[0]]));
+                        } else {
+                            out.extend(pixels.flat_map(|p| [p[0], p[1], p[2]]));
+                        }
+                    }
+                    out
+                });
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "手动 release 基准：同一帧重读和新帧首次编码，不连接桌面"]
     fn portal_repeat_cost() {
         for cap in [1280, 1920] {
