@@ -24,6 +24,7 @@ def check():
 
     try:
         settle()
+        window.nav["history"].emit("clicked")
         assert window.history_empty.get_visible() and not window.clear_log.get_sensitive()
         assert window.current_settings() == ui["DEFAULT_SETTINGS"]
         assert "费用" in window.hint.get_text()
@@ -56,10 +57,21 @@ def check():
         assert window.clear_log.get_sensitive()
         window.clear_log.emit("clicked")
         assert not window.buffer.get_char_count()
-        window.history = [{"task": "示例任务", "target": "示例应用", "mode": "guide"}]
+        sample = {"task": "示例任务", "target": "示例应用", "mode": "guide", "reply": ["<b>原文</b>", "第二条"]}
+        window.history = [sample] + [{"task": f"旧任务 {i}"} for i in range(1, ui["HISTORY_LIMIT"])]
         window.render_history()
+        assert window.history_box.get_first_child() is None
         window.nav["history"].emit("clicked")
-        window.load_history_item(0)
+        line = window.history_box.get_row_at_index(0).get_child()
+        expander = line.get_first_child()
+        assert expander.get_child() is None
+        expander.set_expanded(True)
+        result = expander.get_child().get_last_child()
+        assert result.get_text() == "<b>原文</b>\n\n第二条" and result.get_selectable()
+        expander.set_expanded(False)
+        assert expander.get_child() is None
+        assert window.stack.get_visible_child_name() == "history" and window.task_entry.get_text() == request["text"]
+        expander.get_next_sibling().emit("clicked")
         assert window.nav["task"].get_active() and window.task_entry.get_text() == "示例任务"
         assert window.target.get_text() == "示例应用" and window.current_settings()["mode"] == "guide"
         window.launch.assert_not_called()
@@ -101,6 +113,9 @@ def check():
         window.receive(job, "end", "已结束")
         assert "1 项成功，1 项失败" in visible_log()
         assert window.state.get_text() == window.history[0]["status"] == "有操作失败"
+        saved = ui["load_history"]()
+        assert saved == window.history and len(saved) == ui["HISTORY_LIMIT"]
+        assert saved[1] == sample and saved[-1]["task"] == f"旧任务 {ui['HISTORY_LIMIT'] - 2}"
         settle()
         adj = window.logview.get_vadjustment()
         for index in range(50):
@@ -116,6 +131,11 @@ def check():
         assert not window.details.get_visible() and not visible_log()
         assert not window.stop_hint.get_text() and window.start.get_sensitive()
         assert window.job is None and window.dialog is None
+        assert window.history_box.get_row_at_index(0).get_child() == line
+        window.nav["history"].emit("clicked")
+        latest = window.history_box.get_row_at_index(0).get_child().get_first_child()
+        latest.set_expanded(True)
+        assert "<b>yes</b>" in latest.get_child().get_last_child().get_text()
     finally:
         window.destroy()
 

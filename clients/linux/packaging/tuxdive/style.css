@@ -105,6 +105,10 @@
 .tuxdive list.entries { padding: 0; }
 .tuxdive list.entries > row { padding: 14px 16px; border-bottom: 1px solid @edge; }
 .tuxdive list.entries > row:last-child { border-bottom: none; }
+.tuxdive list.entries expander > title > expander { color: @accent; margin-right: 8px; }
+.tuxdive .history-result { margin: 12px 0 0 22px; padding: 12px 15px; background: @field; border-radius: 10px; }
+.tuxdive .history-result .caption { color: @accent; font-weight: 600; }
+.tuxdive .history-text { color: @ink; margin-bottom: 5px; }
 .tuxdive .compact .page { margin: 18px; }
 .tuxdive .compact .sidebar { padding: 18px 8px 0; }
 .tuxdive .compact .sidebar button { padding: 10px; }

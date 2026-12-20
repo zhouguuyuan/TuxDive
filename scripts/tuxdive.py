@@ -97,13 +97,16 @@ def save_settings(data):
     save_json(config_dir() / "settings.json", data)
 
 
+HISTORY_LIMIT = 100
+
+
 def load_history():
     items = load_json(data_dir() / "history.json", [])
-    return [item for item in items if isinstance(item, dict) and isinstance(item.get("task"), str)]
+    return [item for item in items[:HISTORY_LIMIT] if isinstance(item, dict) and isinstance(item.get("task"), str)]
 
 
 def save_history(items):
-    save_json(data_dir() / "history.json", items[:100])
+    save_json(data_dir() / "history.json", items)
 
 
 def spawn(args, env=None, drain=False, job=None):
@@ -442,7 +445,10 @@ class Window(Gtk.ApplicationWindow):
             GLib.timeout_add_seconds(25, self.expire)
 
     def sync_nav(self, *_):
-        self.nav[self.stack.get_visible_child_name()].set_active(True)
+        name = self.stack.get_visible_child_name()
+        self.nav[name].set_active(True)
+        if name == "history" and self.history_dirty:
+            self.render_history()
 
     def resize_nav(self, _surface, width, height):
         short = height < 700
@@ -592,7 +598,7 @@ class Window(Gtk.ApplicationWindow):
         self.task_entry.grab_focus()
 
     def history_tab(self):
-        box = page("历史记录", "历史只保存在本机。载入后可以修改任务，不会自动运行。")
+        box = page("历史记录", f"仅在本机保留最近 {HISTORY_LIMIT} 条任务。展开查看结果，载入后不会自动运行。")
         bar = section("最近的任务", "document-open-recent")
         bar.append(button("刷新", lambda _: self.refresh_history(), "view-refresh", "flat"))
         bar.append(button("清空历史", self.clear_history, "user-trash", "flat", "remove"))
@@ -746,6 +752,10 @@ class Window(Gtk.ApplicationWindow):
         self.log("已恢复默认设置。")
 
     def render_history(self):
+        # 首次启动和后台任务结束时不为隐藏的页面创建整页控件。
+        self.history_dirty = self.stack.get_visible_child_name() != "history"
+        if self.history_dirty:
+            return
         while child := self.history_box.get_first_child():
             self.history_box.remove(child)
         self.history_empty.set_visible(not self.history)
@@ -760,11 +770,36 @@ class Window(Gtk.ApplicationWindow):
             mode = item.get("mode", "")
             name = MODE_LABELS[MODES.index(mode)] if mode in MODES else mode
             details.append(label(f"{when}    {name}    {item.get('status', '')}", "caption"))
-            line.append(details)
-            line.append(button("载入", lambda _b, i=index: self.load_history_item(i), "go-jump", "secondary"))
+            expander = Gtk.Expander(label_widget=details, hexpand=True)
+            expander.connect("notify::expanded", self.history_details, item)
+            line.append(expander)
+            load = button("载入", lambda _b, i=index: self.load_history_item(i), "go-jump", "secondary")
             delete = button("删除", lambda _b, i=index: self.delete_history_item(i), "user-trash", "flat", "remove")
-            line.append(delete)
+            for action in (load, delete):
+                action.set_valign(Gtk.Align.START)
+                line.append(action)
             self.history_box.append(line)
+
+    @staticmethod
+    def history_details(expander, _prop, item):
+        # 只为展开的记录排版长回复，所有内容均以可复制的纯文本呈现。
+        if not expander.get_expanded():
+            expander.set_child(None)
+            return
+        replies = item.get("reply")
+        lines = [s for s in replies if isinstance(s, str) and s.strip()] if isinstance(replies, list) else []
+        result = style(column(7), "history-result")
+        for heading, text in (
+            ("任务", item["task"]),
+            ("目标应用", item.get("target")),
+            ("最近的回复与错误", "\n\n".join(lines) or "这次任务没有保存回复或错误信息。"),
+        ):
+            if isinstance(text, str) and text:
+                result.append(label(heading, "caption"))
+                body = label(text, "history-text")
+                body.set_selectable(True)
+                result.append(body)
+        expander.set_child(result)
 
     def refresh_history(self):
         self.history = load_history()
@@ -945,6 +980,9 @@ class Window(Gtk.ApplicationWindow):
             return
         self.job = Job(self)
         self.job.meta = meta
+        # 从输入框用快捷键启动时，先移交焦点再禁用编辑，避免 GtkText 丢失焦点退出事件。
+        if self.stack.get_visible_child_name() == "task":
+            self.logview.grab_focus()
         self.controls_sensitive(False)
         self.stop.set_sensitive(True)
         self.state.set_text("运行中")
@@ -982,6 +1020,7 @@ class Window(Gtk.ApplicationWindow):
                         reply=job.replies[-5:],
                     )
                     self.history.insert(0, entry)
+                    del self.history[HISTORY_LIMIT:]
                     save_history(self.history)
                     self.render_history()
             refresh = (job.meta or {}).get("refresh")
