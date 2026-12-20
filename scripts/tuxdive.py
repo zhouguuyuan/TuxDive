@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -27,6 +28,12 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 BIN = Path(__file__).resolve().parent
 APP_ID = "io.github.tuxdive.Desktop"
 STOP_INFO = "系统急停键由桌面环境绑定，绑定成功后会显示在顶栏。"
+PHASES = {"status: Listening": "等待中", "status: Thinking": "思考中", "status: Working": "执行中"}
+SESSION_MESSAGES = {
+    "brain verified: it is the brain this launch started": "已验证本次启动的 Brain。",
+    "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer":
+        "无托管服务：Brain 的规划、安全检查和语音识别均在本机运行。",
+}
 ART = BIN.parent / "share" / "tuxdive" if BIN.name == "bin" else BIN.parent / "clients/linux/packaging/tuxdive"
 PY = [str(BIN / "python"), "-I", "-m", "freefall.desktop"]
 FREEFALL = str(BIN / "freefall")
@@ -146,6 +153,7 @@ class Job:
         self.stderr_tail = collections.deque(maxlen=20)
         self.meta = None
         self.replies = []
+        self.ok_count = self.failed_count = 0
 
     def drain_stderr(self, proc):
         try:
@@ -512,6 +520,9 @@ class Window(Gtk.ApplicationWindow):
         info.append(self.resolution)
         box.append(info)
         logbar = section("运行记录", "view-list")
+        self.details = Gtk.CheckButton(label="技术细节", valign=Gtk.Align.CENTER)
+        self.details.set_tooltip_text("显示会话编号、原始状态和每条成功命令的回执。错误始终显示。")
+        logbar.append(self.details)
         self.clear_log = button("清空显示", lambda _: self.buffer.set_text(""), "edit-clear", "flat")
         logbar.append(self.clear_log)
         box.append(logbar)
@@ -527,18 +538,43 @@ class Window(Gtk.ApplicationWindow):
         self.task_entry.connect("changed", lambda entry: self.demo.set_visible(not entry.get_text().strip()))
         blank.append(self.demo)
         log.add_named(blank, "empty")
-        self.logview = style(Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
-                                          pixels_below_lines=4), "log")
+        self.logview = Gtk.TextView(
+            editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR, pixels_below_lines=2
+        )
         self.buffer = self.logview.get_buffer()
+        self.detail_tag = self.buffer.create_tag("detail", invisible=True, family="monospace")
+        self.details.connect("toggled", self.toggle_details)
         self.reply_tag = self.buffer.create_tag(
             "reply", weight=Pango.Weight.BOLD, pixels_above_lines=5, pixels_below_lines=8
         )
+        self.error_tag = self.buffer.create_tag("error", weight=Pango.Weight.BOLD, pixels_above_lines=5)
         log.add_named(scrolled(self.logview), "text")
+        bottom = 0
+        pending = False
+
+        def scroll_after_layout(adj):
+            nonlocal pending
+            pending = False
+            adj.set_value(bottom)
+
+        def follow_log(adj):
+            # 首次显示时 GTK 会在同一轮排版中重置滚动位置。合并到排版后再跟随，不打断上翻阅读。
+            nonlocal bottom, pending
+            if not adj.get_page_size():
+                return
+            if not pending and adj.get_value() >= bottom - 2:
+                pending = True
+                GLib.idle_add(scroll_after_layout, adj)
+            bottom = max(0, adj.get_upper() - adj.get_page_size())
+
+        self.logview.get_vadjustment().connect("changed", follow_log)
 
         def display_log(buffer):
             filled = buffer.get_char_count() > 0
             log.set_visible_child_name("text" if filled else "empty")
             self.clear_log.set_sensitive(filled)
+            if not filled:
+                self.details.set_visible(False)
 
         self.buffer.connect("changed", display_log)
         display_log(self.buffer)
@@ -795,15 +831,42 @@ class Window(Gtk.ApplicationWindow):
             else "使用内置脚本和模拟画面，不采集屏幕、不调用模型。"
         )
 
-    def log(self, text):
-        end = self.buffer.get_end_iter()
-        if text.startswith("say: "):
-            self.buffer.insert_with_tags(end, "助手：" + text[5:] + "\n", self.reply_tag)
-        else:
-            self.buffer.insert(end, text + "\n")
-        self.logview.scroll_to_iter(self.buffer.get_end_iter(), 0, False, 0, 1)
+    def toggle_details(self, button):
+        self.detail_tag.props.invisible = not button.get_active()
+
+    def log(self, text, tag=None, *, display=None):
         if self.test:
             print(text, flush=True)
+        if tag is self.detail_tag:
+            self.details.set_visible(True)
+        end = self.buffer.get_end_iter()
+        line = (display or text) + "\n"
+        if tag is None:
+            self.buffer.insert(end, line)
+        else:
+            self.buffer.insert_with_tags(end, line, tag)
+
+    def session_log(self, job, text):
+        # 仅折叠已知的纯技术行；披露、拒绝、未知事件和失败原因始终保留。
+        if text.startswith("say: "):
+            reply = text[5:]
+            job.replies.append(reply)
+            self.saw_reply = True
+            self.speak_reply(reply)
+            self.log(text, self.reply_tag, display="助手：" + reply)
+        elif text in PHASES:
+            self.state.set_text(PHASES[text])
+            self.log(text, self.detail_tag)
+        elif re.fullmatch(r"session s_[0-9a-f]+ with \S+", text):
+            self.log(text, self.detail_tag)
+        elif re.fullmatch(r"c_[0-9]+ ok=true *", text):
+            job.ok_count += 1
+            self.log(text, self.detail_tag)
+        elif re.match(r"c_[0-9]+ ok=false(?: |$)", text):
+            job.failed_count += 1
+            self.log(text, self.error_tag, display="操作失败：" + text)
+        else:
+            self.log(text, display=SESSION_MESSAGES.get(text))
 
     def begin(self, _):
         mode = MODES[self.mode.get_selected()]
@@ -812,7 +875,8 @@ class Window(Gtk.ApplicationWindow):
         if not task or (mode == "background" and not target):
             self.log("请先填写任务。" if not task else "请指定后台操作的应用名或 pid:N。")
             return
-        self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {target or ('模拟画面' if mode == 'demo' else '屏幕')}\n{task}")
+        scope = target or ("模拟画面" if mode == "demo" else "屏幕")
+        self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {scope}　{task}")
         self.launch(
             dict(
                 mode="dry-run" if mode == "demo" else mode,
@@ -903,6 +967,10 @@ class Window(Gtk.ApplicationWindow):
             if self.dialog:
                 self.dialog.destroy()
                 self.dialog = None
+            if job.ok_count or job.failed_count:
+                self.log(f"命令回执：{job.ok_count} 项成功，{job.failed_count} 项失败。")
+            if text == "已结束" and job.failed_count:
+                text = "有操作失败"
             if meta := job.meta:
                 if "task" in meta and not self.test:
                     entry = dict(
@@ -924,7 +992,7 @@ class Window(Gtk.ApplicationWindow):
             self.stop.set_sensitive(False)
             self.state.set_text(text)
             self.state.remove_css_class("busy")
-            if text == "失败":
+            if text in ("失败", "有操作失败"):
                 self.state.add_css_class("failed")
                 self.stack.set_visible_child_name("task")
             self.stop_hint.set_text("")
@@ -959,17 +1027,14 @@ class Window(Gtk.ApplicationWindow):
             self.stop_hint.set_text(text)
             self.shortcut_label.set_text(text + "（由桌面环境绑定；窗口内 Esc 也可停止会话）")
             self.log(text)
-        else:
+        elif kind == "error" or text.startswith("error"):
+            job.replies.append(text)
+            self.log("错误：" + text, self.error_tag)
+        elif kind == "log" and "task" in (job.meta or {}):
             if text.startswith("brain verified:"):
                 self.verified = True
-            if text.startswith("say: "):
-                job.replies.append(text[5:])
-                self.saw_reply = True
-                self.speak_reply(text[5:])
-            elif text.startswith("status: ") and text != "status: Listening":
-                self.saw_reply = True
-            if text.startswith("error") or kind == "error":
-                job.replies.append(text)
+            self.session_log(job, text)
+        else:
             self.log(text)
 
     def ask(self, job, kind, text):

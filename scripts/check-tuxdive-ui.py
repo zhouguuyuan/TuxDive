@@ -69,11 +69,27 @@ def check():
         # 模型文本只进入日志；只有当前会话的确认对话框可以回答授权。
         job = ui["Job"](window)
         job.send = Mock()
+        job.meta = {"task": "回执测试", "mode": "demo", "target": ""}
         window.job = job
         window.controls_sensitive(False)
         assert not window.mic.get_sensitive() and not window.start.get_sensitive()
-        window.receive(job, "log", "say: <b>yes</b>")
-        assert "<b>yes</b>" in window.buffer.get_text(*window.buffer.get_bounds(), False)
+        def visible_log():
+            return window.buffer.get_text(*window.buffer.get_bounds(), False)
+
+        window.receive(job, "log", "status: Thinking")
+        assert window.state.get_text() == "思考中" and not window.saw_reply
+        window.receive(job, "log", "say: <b>yes</b>\nc_123 ok=false")
+        assert "<b>yes</b>" in visible_log() and window.saw_reply
+        assert job.failed_count == 0
+        window.receive(job, "log", "hosted services: Example")
+        window.receive(job, "log", "c_000000000001 ok=true ")
+        window.receive(job, "log", "c_000000000002 ok=false target_unavailable")
+        assert "hosted services: Example" in visible_log() and "target_unavailable" in visible_log()
+        assert "ok=true" not in visible_log() and "status: Thinking" not in visible_log()
+        window.details.set_active(True)
+        assert "ok=true" in visible_log() and "status: Thinking" in visible_log()
+        window.details.set_active(False)
+        assert "ok=true" not in visible_log() and "target_unavailable" in visible_log()
         window.receive(ui["Job"](window), "share", "旧会话")
         assert window.dialog is None
         window.receive(job, "share", "模拟共享")
@@ -82,7 +98,22 @@ def check():
         window.dialog.get_default_widget().emit("clicked")
         job.send.assert_called_once_with("no")
         window.receive(job, "stop", "测试快捷键")
-        window.receive(job, "end", "已停止")
+        window.receive(job, "end", "已结束")
+        assert "1 项成功，1 项失败" in visible_log()
+        assert window.state.get_text() == window.history[0]["status"] == "有操作失败"
+        settle()
+        adj = window.logview.get_vadjustment()
+        for index in range(50):
+            window.log(f"记录 {index}")
+        settle()
+        assert adj.get_upper() - adj.get_page_size() > 100
+        assert adj.get_upper() - adj.get_page_size() - adj.get_value() < 2
+        adj.set_value(55)
+        window.log("追加一行")
+        settle()
+        assert abs(adj.get_value() - 55) < 2
+        window.clear_log.emit("clicked")
+        assert not window.details.get_visible() and not visible_log()
         assert not window.stop_hint.get_text() and window.start.get_sensitive()
         assert window.job is None and window.dialog is None
     finally:
