@@ -34,12 +34,7 @@ impl RawFrame {
         };
         if let Some((packed, averaged)) = colors {
             // 即使只读取局部，也必须验证完整帧；最后一行允许缺少行尾填充。
-            pixels::check_rows(
-                self.data.len(),
-                self.width as usize * 4,
-                self.height as usize,
-                self.stride,
-            )?;
+            self.check_packed()?;
             let data = &self.data[y as usize * self.stride + x as usize * 4..];
             let (width, height) = (w as u32 / scale as u32, h as u32 / scale as u32);
             let jpeg = if scale == 1 {
@@ -70,19 +65,43 @@ impl RawFrame {
         })
     }
 
+    pub(crate) fn paste(&self, canvas: &mut Canvas, offset: [i64; 2], clip: [i64; 4]) -> Result<usize, String> {
+        if !matches!(self.format, PixelFormat::BGRX | PixelFormat::RGBX) {
+            let rgb = pixels::to_rgb(&self.data, self.width, self.height, self.stride, self.format)?;
+            return Ok(canvas.paste(&rgb, self.width, self.height, offset[0], offset[1], clip));
+        }
+        self.check_packed()?;
+        Ok(canvas.paste_rows([self.width, self.height], offset, clip, |x, y, dst| {
+            let start = y * self.stride + x * 4;
+            let row = &self.data[start..start + dst.len() / 3 * 4];
+            let mut i = 0;
+            pixels::packed_row(row, self.format, |rgb| {
+                dst[i..i + rgb.len()].copy_from_slice(rgb);
+                i += rgb.len();
+            });
+        }))
+    }
+
+    fn check_packed(&self) -> Result<(), String> {
+        pixels::check_rows(
+            self.data.len(),
+            self.width as usize * 4,
+            self.height as usize,
+            self.stride,
+        )
+    }
+
     pub(crate) fn canvas(&self, rect: [i64; 4]) -> Result<Canvas, String> {
-        let rgb = pixels::to_rgb(&self.data, self.width, self.height, self.stride, self.format)?;
-        let [x, y, w, h] = rect;
-        // 整屏和单窗口流通常正好覆盖采集区，直接移交 RGB 缓冲区。
         if rect == self.full_rect() {
             return Ok(Canvas {
                 width: self.width,
                 height: self.height,
-                rgb,
+                rgb: pixels::to_rgb(&self.data, self.width, self.height, self.stride, self.format)?,
             });
         }
+        let [x, y, w, h] = rect;
         let mut canvas = Canvas::black(w.max(1) as u32, h.max(1) as u32);
-        canvas.paste(&rgb, self.width, self.height, -x, -y, [0, 0, w, h]);
+        self.paste(&mut canvas, [-x, -y], [0, 0, w, h])?;
         Ok(canvas)
     }
 }

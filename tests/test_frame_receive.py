@@ -63,6 +63,23 @@ def test_only_consecutive_exact_matches_reuse_validation(session):
     assert session.ring.seq == 4
 
 
+def test_heartbeat_compares_the_entire_packet_body_without_slicing(session):
+    class NoSlice(bytes):
+        def __getitem__(self, key):
+            raise AssertionError("重复帧不应复制 JPEG")
+
+    jpeg = encode_jpeg(Image.new("RGB", (32, 32)))
+    session.media(packet(1, jpeg))
+    session.media(NoSlice(packet(2, jpeg)))
+    assert not session.ring.newest().changed
+    # Pillow 接受 EOI 后的尾随字节，但它不是相同的 JPEG 负载。
+    longer = jpeg + b"x"
+    session.media(packet(3, longer))
+    assert session.ring.newest().jpeg == longer and session.ring.newest().changed
+    session.media(packet(4, jpeg))
+    assert session.ring.newest().jpeg == jpeg and session.ring.newest().changed
+
+
 def test_heartbeat_still_checks_header_and_current_privacy_mask(session):
     jpeg = encode_jpeg(Image.new("RGB", (80, 60), "white"))
     session.media(packet(1, jpeg))

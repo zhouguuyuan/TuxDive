@@ -314,8 +314,12 @@ fn half_size(data: &[u8], stride: usize) -> Vec<u8> {
     out
 }
 
-/// 编码结果与不可变的源帧同寿命，替换或关闭流后不另存旧画面。
+/// 每次发布有独立的外层 Arc。只有相邻帧的布局和全部有效字节相同时才共享内容。
 pub struct PublishedFrame {
+    pixels: Arc<FramePixels>,
+}
+
+struct FramePixels {
     raw: RawFrame,
     encoded: OnceLock<EncodedFrame>,
 }
@@ -329,25 +333,59 @@ struct EncodedFrame {
 impl PublishedFrame {
     pub fn new(raw: RawFrame) -> Self {
         Self {
-            raw,
-            encoded: OnceLock::new(),
+            pixels: Arc::new(FramePixels {
+                raw,
+                encoded: OnceLock::new(),
+            }),
         }
+    }
+
+    /// 在归还 PipeWire 缓冲区前完成比较或复制。DMA-BUF 已经同步复制，直接移交所有权。
+    #[cfg(any(feature = "pipewire", test))]
+    pub(crate) fn from_buffer(
+        previous: Option<&Self>,
+        [width, height]: [u32; 2],
+        stride: usize,
+        format: pixels::PixelFormat,
+        data: std::borrow::Cow<'_, [u8]>,
+    ) -> Self {
+        // 视频流中大量中间帧从未编码。没有可复用的 JPEG 时，避免额外扫描。
+        if let Some(last) = previous.filter(|p| p.pixels.encoded.get().is_some()) {
+            let raw = last.raw();
+            if (raw.width, raw.height, raw.stride, raw.format) == (width, height, stride, format)
+                && raw.data.len() == data.len()
+                // 从下往上每 16 行预检一行，快速排除底部或局部重绘；命中仍须全量相等。
+                && raw.data.rchunks(stride).step_by(16).eq(data.rchunks(stride).step_by(16))
+                && raw.data.as_slice() == data.as_ref()
+            {
+                return Self {
+                    pixels: Arc::clone(&last.pixels),
+                };
+            }
+        }
+        Self::new(RawFrame {
+            width,
+            height,
+            stride,
+            format,
+            data: data.into_owned(),
+        })
     }
 
     pub fn raw(&self) -> &RawFrame {
-        &self.raw
+        &self.pixels.raw
     }
 
     fn encode(&self, rect: [i64; 4], max_w: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        if let Some(cached) = self.encoded.get() {
+        if let Some(cached) = self.pixels.encoded.get() {
             if cached.rect == rect && cached.max_w == max_w && cached.frame.owner == owner {
                 return Ok(cached.frame.clone());
             }
-            return self.raw.encode(rect, max_w, owner);
+            return self.raw().encode(rect, max_w, owner);
         }
-        let frame = self.raw.encode(rect, max_w, owner)?;
+        let frame = self.raw().encode(rect, max_w, owner)?;
         // 只记第一次成功的结果；并发读者即便先完成，也不影响本次返回值。
-        let _ = self.encoded.set(EncodedFrame {
+        let _ = self.pixels.encoded.set(EncodedFrame {
             rect,
             max_w,
             frame: frame.clone(),
@@ -387,7 +425,7 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.raw.width, f.raw.height])
+        self.frames.latest().map(|f| [f.raw().width, f.raw().height])
     }
 
     fn bounds(&self, size: Option<[u32; 2]>) -> Option<[f64; 4]> {
@@ -433,7 +471,7 @@ impl Capture for PortalCapture {
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
         // 合成器可能同时发布另一尺寸的帧，换算必须使用手里这帧的尺寸。
-        let size = [f.raw.width, f.raw.height];
+        let size = [f.raw().width, f.raw().height];
         let bounds = self.bounds(Some(size)).ok_or("unknown stream size")?;
         // The plan's region in buffer pixels (HiDPI buffers are larger than points).
         let region = [
@@ -685,11 +723,23 @@ mod tests {
         let mut slot = StreamSlot(Some(frame()));
         let last = Arc::downgrade(&slot.latest().unwrap());
         slot.latest().unwrap().encode([0, 0, 16, 16], 16, None).unwrap();
-        assert!(slot.latest().unwrap().encoded.get().is_some());
+        assert!(slot.latest().unwrap().pixels.encoded.get().is_some());
         assert_eq!(slot.advanced_since(&last), Some(false));
+        let data = slot.0.as_ref().unwrap().raw().data.clone();
+        let next = PublishedFrame::from_buffer(slot.0.as_deref(), [16, 16], 64, PixelFormat::BGRX, data.into());
+        assert!(Arc::ptr_eq(&slot.0.as_ref().unwrap().pixels, &next.pixels));
+        slot.0 = Some(Arc::new(next));
+        assert!(last.upgrade().is_none());
+        assert_eq!(slot.advanced_since(&last), Some(true));
+        let last = Arc::downgrade(slot.0.as_ref().unwrap());
+        let content = Arc::downgrade(&slot.0.as_ref().unwrap().pixels);
+        assert!(slot.0.as_ref().unwrap().pixels.encoded.get().is_some());
+        slot.0 = None;
+        assert!(content.upgrade().is_none());
+        assert_eq!(slot.advanced_since(&last), None);
         slot.0 = Some(frame());
         assert!(last.upgrade().is_none(), "不得保留旧像素或 JPEG");
-        assert!(slot.latest().unwrap().encoded.get().is_none());
+        assert!(slot.latest().unwrap().pixels.encoded.get().is_none());
         assert_eq!(slot.advanced_since(&last), Some(true));
         slot.0 = None;
         assert_eq!(slot.advanced_since(&last), None);
@@ -724,6 +774,150 @@ mod tests {
     }
 
     #[test]
+    fn strided_paste_only_writes_visible_authorized_pixels() {
+        for format in [
+            PixelFormat::BGRX,
+            PixelFormat::RGBX,
+            PixelFormat {
+                bits_per_pixel: 24,
+                ..PixelFormat::BGRX
+            },
+        ] {
+            let mut f = synthetic_frame(19, 9, format, 7);
+            let bpp = usize::from(format.bits_per_pixel / 8);
+            f.data.truncate(8 * f.stride + 19 * bpp);
+            for [dx, dy] in [[-5, -3], [1, 1], [15, 4], [23, 0]] {
+                for width in 0..=22 {
+                    let mut got = Canvas::black(22, 11);
+                    got.rgb.fill(33);
+                    let mut expected = got.clone();
+                    let mut count = 0;
+                    for y in 0..9 {
+                        for x in 0..19 {
+                            let (tx, ty) = (dx + x, dy + y);
+                            if (2..(2 + width).min(22)).contains(&tx) && (1..11).contains(&ty) {
+                                let i = y as usize * f.stride + x as usize * bpp;
+                                let d = (ty * 22 + tx) as usize * 3;
+                                let p = &f.data[i..i + 3];
+                                expected.rgb[d..d + 3].copy_from_slice(p);
+                                if format != PixelFormat::RGBX {
+                                    expected.rgb[d..d + 3].reverse();
+                                }
+                                count += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(f.paste(&mut got, [dx, dy], [2, 1, width, 10]).unwrap(), count);
+                    assert_eq!(got, expected);
+                }
+            }
+            f.data.pop();
+            let mut canvas = Canvas::black(2, 2);
+            assert!(f.paste(&mut canvas, [0, 0], [0, 0, 2, 2]).is_err());
+            assert_eq!(canvas, Canvas::black(2, 2));
+        }
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：窗口合成，不包含 X11 读取和编码"]
+    fn private_paste_cost() {
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            let f = synthetic_frame(w, h, PixelFormat::BGRX, 4);
+            for visible in [w, w / 4] {
+                let clip = [8, 8, i64::from(visible), i64::from(h)];
+                pixels::compare_cost(&format!("{w}x{h} visible={visible}"), ["rgb", "direct"], |direct| {
+                    let mut dst = Canvas::black(visible + 16, h + 16);
+                    if direct {
+                        f.paste(&mut dst, [8, 8], clip).unwrap();
+                    } else {
+                        let rgb = pixels::to_rgb(&f.data, w, h, f.stride, f.format).unwrap();
+                        dst.paste(&rgb, w, h, 8, 8, clip);
+                    }
+                    dst
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn publication_reuse_requires_identical_layout_and_every_byte() {
+        let mut raw = synthetic_frame(64, 32, PixelFormat::BGRX, 8);
+        let publish = |last: Option<&PublishedFrame>, r: &RawFrame| {
+            PublishedFrame::from_buffer(last, [r.width, r.height], r.stride, r.format, r.data.as_slice().into())
+        };
+        let first = publish(None, &raw);
+        let rect = raw.full_rect();
+        first.encode(rect, 64, None).unwrap();
+        let same = publish(Some(&first), &raw);
+        assert!(Arc::ptr_eq(&first.pixels, &same.pixels));
+        let mut changed = raw.clone();
+        // 非预检行的单字节差异也必须使缓存失效。
+        changed.data[raw.stride * 26 + 17] ^= 255;
+        for different in [
+            RawFrame {
+                width: 63,
+                ..raw.clone()
+            },
+            RawFrame {
+                height: 31,
+                ..raw.clone()
+            },
+            RawFrame {
+                stride: 256,
+                ..raw.clone()
+            },
+            RawFrame {
+                format: PixelFormat::RGBX,
+                ..raw.clone()
+            },
+            changed,
+        ] {
+            let next = publish(Some(&same), &different);
+            assert!(next.pixels.encoded.get().is_none());
+            assert_eq!(next.raw().data, different.data);
+            assert_eq!(
+                next.encode(different.full_rect(), 64, None).unwrap().jpeg,
+                different.encode(different.full_rect(), 64, None).unwrap().jpeg
+            );
+        }
+        raw.data.fill(0);
+        assert_ne!(raw.data, same.raw().data);
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：相邻 PipeWire 发布和编码，不接触桌面"]
+    fn publication_cost() {
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            let mut raw = synthetic_frame(w, h, PixelFormat::BGRX, 0);
+            let previous = PublishedFrame::new(raw.clone());
+            let rect = raw.full_rect();
+            previous.encode(rect, 1280, None).unwrap();
+            let end = raw.data.len() - 2;
+            for (change, pos) in [
+                ("same", None),
+                ("first", Some(0)),
+                ("last", Some(end)),
+                ("near-end", Some(end - raw.stride)),
+            ] {
+                raw.data.copy_from_slice(&previous.raw().data);
+                if let Some(i) = pos {
+                    raw.data[i] ^= 255;
+                }
+                pixels::compare_cost(&format!("{w}x{h} {change}"), ["copy", "compare"], |reuse| {
+                    let f = PublishedFrame::from_buffer(
+                        reuse.then_some(&previous),
+                        [w, h],
+                        raw.stride,
+                        raw.format,
+                        raw.data.as_slice().into(),
+                    );
+                    f.encode(rect, 1280, None).unwrap().jpeg
+                });
+            }
+        }
+    }
+
+    #[test]
     fn jpeg_reuse_requires_the_same_region_width_and_owner() {
         let f = PublishedFrame::new(synthetic_frame(64, 32, PixelFormat::BGRX, 0));
         let rect = f.raw().full_rect();
@@ -751,7 +945,7 @@ mod tests {
         short.data.pop();
         let broken = PublishedFrame::new(short);
         assert!(broken.encode(rect, 64, owner).is_err());
-        assert!(broken.encoded.get().is_none());
+        assert!(broken.pixels.encoded.get().is_none());
     }
 
     #[test]
@@ -831,7 +1025,7 @@ mod tests {
                         return f.raw().encode(rect, cap, None).unwrap().jpeg;
                     }
                     if cold {
-                        f.encoded.take();
+                        Arc::get_mut(&mut f.pixels).unwrap().encoded.take();
                     }
                     f.encode(rect, cap, None).unwrap().jpeg
                 });

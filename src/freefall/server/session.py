@@ -523,16 +523,15 @@ class Session:
         kind, ts, seq = HEADER.unpack_from(msg)
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
-        payload = msg[HEADER.size :]
-        if kind == 2 and self.live is not None:
-            if len(payload) % 2:
-                raise ValueError("invalid PCM16")
-            self.live.feed_audio(payload)
-            return
         if kind == 2:
+            payload = msg[HEADER.size :]
             if len(payload) % 2:
-                self.drop_audio()
+                if self.live is None:
+                    self.drop_audio()
                 raise ValueError("invalid PCM16")
+            if self.live is not None:
+                self.live.feed_audio(payload)
+                return
             if self.audio_overflow:
                 return  # past the cap: dropped until input.audio.end, which says so
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
@@ -548,11 +547,17 @@ class Session:
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
-        payload = bytes(payload)
         previous = self._validated_jpeg
-        if previous is not None and payload == previous[0]:
+        # 先核对长度，再从包头之后原位比较，命中时不切出整份 JPEG。
+        if (
+            previous is not None
+            and isinstance(msg, bytes)
+            and len(msg) == HEADER.size + len(previous[0])
+            and msg.startswith(previous[0], HEADER.size)
+        ):
             payload, w, h = previous
         else:
+            payload = bytes(msg[HEADER.size :])
             try:
                 image = Image.open(BytesIO(payload), formats=["JPEG"])
             except Image.DecompressionBombError as exc:

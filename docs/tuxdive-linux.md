@@ -135,6 +135,20 @@ Results on December 20, 2026 (Ryzen 7 7435H, synthetic GTK 3 forms, 20 paired up
 
 In a separate 13-row task-loop run on December 20, the in-memory receiver applied each message to the Rust Brain `ElementStore`, checked for the synthetic password value and waited for the expected title. The first new label arrived after **26.5 ms** and the fifth after **248.3 ms** under the existing rate limit. The six `ax.elements` envelopes were **3255, 234, 1121, 234, 234, 234 bytes** (`ax_elements_bytes`): one full table and five sparse updates (`ax_deltas`). A run without capability negotiation sent 3256 bytes followed by five 3257-byte tables. The five updates totaled 2,057 rather than 16,285 bytes (87.4% less), excluding the initial table, fixed JPEG and metadata. The client sends sparse updates only after the Brain echoes `ax.elements.delta` in `session.created`. Rebuilding a form can still require a full read. Neither test measures real screen capture, network, inference, action completion or Skydive.
 
+### Selecting controls for large windows
+
+The client still filters by owner, protected subtree and frame bounds before ranking controls. For more than 150 candidates, it selects the first 150 with [Rust slice selection](https://doc.rust-lang.org/std/primitive.slice.html#method.select_nth_unstable_by_key) and sorts that prefix. It skips partitioning already ordered input. The last tie-breaker is tree traversal order, so coincident controls keep the same numbers even at the cutoff. Candidates share dialog text until selection, then each transmitted row owns its context. This uses the existing vector rather than a new [itertools](https://github.com/rust-itertools/itertools) dependency.
+
+From `clients/`, run `cargo test --release --locked -j1 -p freefall-client-core --lib element_table_cost -- --ignored --nocapture`. Synthetic nodes already in memory, December 20, 2026, Ryzen 7 7435H. Separate before/after builds with the same fixture, 31 batches of 40 tables. Median / p95 per table in µs, excluding D-Bus and encoding:
+
+| Candidates | Previous full sort | Select then sort |
+|---|---:|---:|
+| 43 | 2.88 / 4.49 | 2.61 / 3.15 |
+| 600 | 28.09 / 31.56 | 15.41 / 18.57 |
+| 2,999 ordered | 37.46 / 43.54 | 32.86 / 35.40 |
+| 2,999 mixed priority | 138.55 / 149.40 | 47.06 / 53.58 |
+| 2,999 in a dialog | 211.64 / 235.67 | 50.77 / 57.17 |
+
 ### Structured table encoding
 
 The Rust client and Brain serialize typed payloads directly into the JSON envelope using the existing [serde_json](https://github.com/serde-rs/json) (MIT or Apache-2.0). This avoids building a `Value` tree and requires no change to the [WebSocket transport](https://github.com/snapview/tungstenite-rs). The client borrows the AT-SPI snapshot for observation and borrows rows for encoding, moving the owned table into its bounded history only after sending. Wire fields are unchanged.
@@ -173,7 +187,7 @@ From `clients/`, run `cargo test --locked -j1 -p freefall-client-core --lib runn
 
 ### Wayland frame memory cost
 
-PipeWire still copies pixels before returning the system buffer. The client then publishes a read-only [Arc shared frame](https://doc.rust-lang.org/std/sync/struct.Arc.html); querying dimensions no longer copies pixels, and the full frame no longer allocates a separate black canvas and pastes into it. Cropping, out-of-bounds black fill, portal authorization, and target checks remain. From `clients/`, run:
+The client retains its own immutable pixels before returning each PipeWire buffer. For a new image it copies the bytes; for an exact repeat it can share the previous allocation as described below. The client then publishes a read-only [Arc shared frame](https://doc.rust-lang.org/std/sync/struct.Arc.html); querying dimensions no longer copies pixels, and the full frame no longer allocates a separate black canvas and pastes into it. Cropping, out-of-bounds black fill, portal authorization, and target checks remain. From `clients/`, run:
 
 ```bash
 cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_frame_cost -- --ignored --exact --nocapture
@@ -251,11 +265,40 @@ These are separate in-memory measurements, not additive savings or end-to-end ta
 
 ### Reusing a published frame
 
-A single immutable `PublishedFrame` stores only the first successfully encoded JPEG through [OnceLock](https://doc.rust-lang.org/std/sync/struct.OnceLock.html). On a repeated request, the client copies that result only if the pixel region, maximum width, and window ownership (including process start time) are unchanged. Otherwise, it re-encodes without accumulating multiple versions. Each PipeWire publication creates a new object and is not reused even when every pixel is identical. When the stream closes or is replaced and the last reader exits, the JPEG and source pixels are released together. The old frame identity remains a [Weak](https://doc.rust-lang.org/std/sync/struct.Weak.html), so it does not keep any frame alive. Each capture still obtains a valid stream, verifies window ownership, and passes the pre-send check; frame sequence numbers, timestamps, and the element table follow the existing flow.
+Each [PipeWire](https://gitlab.freedesktop.org/pipewire/pipewire-rs) publication gets a fresh identity, even when the display is still. Only the immediately preceding publication in this stream can supply cached pixels. If it has an encoded JPEG, the producer checks dimensions, stride, format and length. It checks every 16th row from the bottom to reject some changes early, but **only full byte equality** permits sharing. This includes inter-row padding and excludes unused space after the last pixel. A mapped input is compared before returning the buffer. A linear DMA-BUF is still copied under synchronization first. No comparison runs under the publication lock. Pausing or closing the stream clears the slot.
+
+The immutable pixels hold one successful JPEG via [OnceLock](https://doc.rust-lang.org/std/sync/struct.OnceLock.html). Reuse also requires the same pixel region, maximum width and window owner including process start time. A mismatch re-encodes without adding a second cache entry. The old identity is a weak reference, not a frame history. Each capture still checks ownership, sends a complete JPEG and supplies a new sequence, timestamp, metadata and any applicable element table. This keeps the existing [WebSocket transport](https://github.com/snapview/tungstenite-rs) and [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs) (MIT); a separate [bytes](https://github.com/tokio-rs/bytes) buffer would not establish equality or ownership.
 
 From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_repeat_cost -- --ignored --exact --nocapture`. On 2026-12-19, synthetic 1920×1080 BGRx; each group checked bytes first, then alternated 21 measurements. With a maximum width of 1280, median / p95 for re-encoding versus rereading the same publication were **9.486 / 10.002 ms** and **0.021 / 0.038 ms**, respectively; at original size they were **31.286 / 33.471 ms** and **0.140 / 0.187 ms**. The extra retained JPEGs were 192690 and 1118271 bytes, respectively; actual size depends on content.
 
-A separate measurement released the cache before each first encoding. At maximum width 1280, the uncached control measured 9.755 / 10.950 ms and first encoding measured 9.592 / 12.526 ms; at original size, the results were 30.214 / 31.100 ms and 30.415 / 30.914 ms. First encoding showed no stable gain and requires one JPEG copy. This measures encoding and copying only, not actual hit rate or end-to-end speedup; if the compositor keeps publishing new frames, there will be no hit even when the window appears still.
+A separate measurement released the cache before each first encoding. At maximum width 1280, the uncached control measured 9.755 / 10.950 ms and first encoding measured 9.592 / 12.526 ms; at original size, the results were 30.214 / 31.100 ms and 30.415 / 30.914 ms. First encoding showed no stable gain and requires one JPEG copy. That test measured repeated reads of one publication, not reuse across publications.
+
+From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --features pipewire --lib -- publication_cost private_paste_cost --ignored --test-threads=1 --nocapture`. On December 20, 2026 (Ryzen 7 7435H), each synthetic BGRx case checked complete JPEG or canvas equality before 21 alternating runs per path. Median / p95 in milliseconds:
+
+| Adjacent buffers → JPEG, width cap 1280 | Always copy and encode | Compare first |
+|---|---:|---:|
+| 1080p identical | 8.97 / 9.50 | 0.96 / 1.41 |
+| 4K identical | 15.75 / 17.34 | 3.37 / 4.90 |
+| 4K first pixel changed | 15.27 / 16.31 | 15.70 / 17.71 |
+| 4K last pixel changed | 15.50 / 16.53 | 15.39 / 16.90 |
+| 4K penultimate row, one pixel changed | 15.48 / 17.22 | 18.53 / 20.97 |
+
+A late mismatch missed by the preliminary checks costs a scan **and** a copy. Unencoded intermediate frames skip comparison. These measurements include preparation from a borrowed buffer, scaling and encoding, not a live PipeWire callback, DMA-BUF synchronization, real hit rates or network traffic.
+
+The Python Brain also compares each immutable packet's length and JPEG bytes [in place](https://docs.python.org/3/library/stdtypes.html#bytes.startswith) before slicing. On an exact repeat it reuses the validated payload, not the observation or privacy decision. A separate local comparison with `950d04a` alternated 31 prebuilt packets per implementation using the same synthetic 1,149,626-byte JPEG. Median / p95 `Session.media` time fell from 96.2 / 147.0 to 58.1 / 93.1 µs. A separate `tracemalloc` sample during one repeat measured 1,149,803 versus 968 bytes of peak new Python allocations, excluding the incoming packet. Run `PYTHONPATH=src .venv/bin/python -m pytest tests/test_frame_receive.py` from the repository root to check exact matching, fresh metadata, guard behavior and the absence of a repeat payload slice.
+
+### Private window composition
+
+X11 checks Damage after reading the target pixmaps and converts only the authorized intersection of each surviving BGRx/RGBx source directly into the black canvas. The same row conversion handles cropped PipeWire canvases. Unusual layouts keep the original RGB fallback. This reuses the existing SSSE3 and scalar converters rather than adding another [image library](https://github.com/image-rs/image). `private_paste_cost` measures one in-memory window with eight pixels of border, excluding X server reads and JPEG. Median / p95 in ms:
+
+| Source / visible width | Full RGB then paste | Direct composition |
+|---|---:|---:|
+| 1080p / 1920 | 2.26 / 2.43 | 1.22 / 1.35 |
+| 1080p / 480 | 1.14 / 1.79 | 0.42 / 0.66 |
+| 4K / 3840 | 10.57 / 11.85 | 6.82 / 7.41 |
+| 4K / 960 | 6.92 / 8.20 | 2.36 / 3.24 |
+
+For the isolated integration test, set `FREEFALL_PYTHON="$PWD/.venv/bin/python"` alongside `GDK_BACKEND=x11` when running `clients/linux/scripts/e2e.sh` to include the loopback Python Brain with a scripted model.
 
 ### X11 and Python Wayland helper: RGB conversion
 

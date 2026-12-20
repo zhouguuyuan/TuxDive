@@ -500,7 +500,6 @@ impl X11Capture {
                 .image(pixmap, visual, w.offset[0] as i16, w.offset[1] as i16, cw, ch);
             let _ = self.x.conn.free_pixmap(pixmap);
             let raw = image?;
-            let rgb = pixels::to_rgb(&raw.data, raw.width, raw.height, raw.stride, raw.format)?;
             let clip = keep
                 .iter()
                 .map(|k| pixels::to_canvas(*k, plan.region, size))
@@ -511,14 +510,14 @@ impl X11Capture {
                 .ok_or("window outside the plan")?;
             let dx = (w.rect[0] as f64 - plan.region[0]).round() as i64;
             let dy = (w.rect[1] as f64 - plan.region[1]).round() as i64;
-            reads.push((w.frame, (rgb, cw, ch, dx, dy, clip)));
+            reads.push((w.frame, (raw, [dx, dy], clip)));
         }
         // A resize or remap between the pump above and a read makes that read
         // a seed copy. Apply what arrived meanwhile; drop those windows.
         self.pump()?;
         let mut written = 0;
-        for (rgb, cw, ch, dx, dy, clip) in self.paint.borrow().keep_painted(reads) {
-            written += canvas.paste(&rgb, cw as u32, ch as u32, dx, dy, clip);
+        for (raw, offset, clip) in self.paint.borrow().keep_painted(reads) {
+            written += raw.paste(&mut canvas, offset, clip)?;
         }
         if written == 0 {
             return Err("no target pixels".into());

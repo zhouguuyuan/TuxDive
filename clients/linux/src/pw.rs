@@ -26,7 +26,7 @@ use crate::pixels::PixelFormat;
 use crate::portal::{
     FIRST_FRAME_TIMEOUT, Link, RemoteNode, Stream, link_target, publish_frame, stream_failed, wait_for_first_frame,
 };
-use crate::portal_dbus::{FrameSource, PublishedFrame, RawFrame};
+use crate::portal_dbus::{FrameSource, PublishedFrame};
 
 // 在锁内只复制引用；像素仍在归还 PipeWire 缓冲区之前独立持有。
 type Latest = Arc<Mutex<Option<Arc<PublishedFrame>>>>;
@@ -318,31 +318,33 @@ impl PipeWireFrames {
                         if w == 0 || h == 0 {
                             return;
                         }
-                        let stride = if stride > 0 { stride as usize } else { w as usize * 4 };
-                        let needed = stride * (h as usize - 1) + w as usize * 4;
+                        let Some(row) = (w as usize).checked_mul(4) else { return };
+                        let stride = if stride > 0 { stride as usize } else { row };
+                        let Some(needed) = stride.checked_mul(h as usize - 1).and_then(|v| v.checked_add(row)) else {
+                            return;
+                        };
+                        if stride < row {
+                            return;
+                        }
                         let data = if let Some(bytes) = d.data() {
-                            let end = offset.saturating_add(size).min(bytes.len());
-                            if end <= offset || end - offset < needed {
+                            if size < needed || bytes.len().saturating_sub(offset) < needed {
                                 return;
                             }
-                            bytes[offset..end].to_vec()
+                            // 最后一行之后的缓冲区空间不属于图像。
+                            std::borrow::Cow::Borrowed(&bytes[offset..offset + needed])
                         } else if n.linear && d.type_() == spa::buffer::DataType::DmaBuf {
                             let max = d.as_raw().maxsize as usize;
                             let Some(bytes) = read_dmabuf(d.fd(), offset, needed, max) else {
                                 return;
                             };
-                            bytes
+                            std::borrow::Cow::Owned(bytes)
                         } else {
                             return;
                         };
-                        let frame = RawFrame {
-                            width: w,
-                            height: h,
-                            stride,
-                            format,
-                            data,
-                        };
-                        publish_frame(&shared, Arc::new(PublishedFrame::new(frame)), &first_frame);
+                        // 同一主循环串行发布；锁外比较，不阻塞读者。暂停清空 slot 后没有可复用的内容。
+                        let previous = shared.lock().ok().and_then(|slot| slot.clone());
+                        let frame = PublishedFrame::from_buffer(previous.as_deref(), n.size, stride, format, data);
+                        publish_frame(&shared, Arc::new(frame), &first_frame);
                     })
                     .register();
                 let _listener = match listener {

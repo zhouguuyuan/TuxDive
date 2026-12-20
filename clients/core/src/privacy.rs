@@ -269,11 +269,23 @@ const CONTENT: [&str; 2] = ["text", "image"];
 /// 150 (`truncated` when more). Nodes of other processes, secure fields and
 /// their subtrees, and nodes whose centre is outside the frame are dropped.
 pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) -> (Vec<AxElement>, bool) {
-    type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
-    let mut found: Found = Vec::new();
+    use std::rc::Rc;
+    struct Candidate<'a> {
+        group: u8,
+        order: usize,
+        node: &'a AxNode,
+        dialog: Option<Rc<String>>,
+    }
+    let mut found = Vec::new();
     /// `dialog`: the text of the innermost dialog `n` sits in. A dialog with
     /// no text keeps the one around it: the field is never dropped.
-    fn walk<'a>(n: &'a AxNode, binding: TargetBinding, frame: [u32; 2], dialog: Option<&str>, out: &mut Found<'a>) {
+    fn walk<'a>(
+        n: &'a AxNode,
+        binding: TargetBinding,
+        frame: [u32; 2],
+        dialog: Option<&Rc<String>>,
+        out: &mut Vec<Candidate<'a>>,
+    ) {
         if n.secure || n.owner != Some(binding) {
             return; // the whole subtree
         }
@@ -286,11 +298,20 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         } else {
             None
         };
-        if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string)));
+        if let (Some(group), true) = (group, inside) {
+            out.push(Candidate {
+                group,
+                order: out.len(),
+                node: n,
+                dialog: dialog.cloned(),
+            });
         }
-        let own = n.dialog.then(|| dialog_text(n, binding)).filter(|t| !t.is_empty());
-        let inner = own.as_deref().or(dialog);
+        let own = n
+            .dialog
+            .then(|| dialog_text(n, binding))
+            .filter(|t| !t.is_empty())
+            .map(Rc::new);
+        let inner = own.as_ref().or(dialog);
         for c in &n.children {
             walk(c, binding, frame, inner, out);
         }
@@ -298,13 +319,20 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     for r in roots {
         walk(r, binding, frame, None, &mut found);
     }
-    found.sort_by_key(|(g, n, _)| (*g, n.rect[1], n.rect[0]));
+    // 同坐标控件仍按原始遍历顺序编号，包括恰好跨越截断边界的控件。
+    let key = |c: &Candidate<'_>| (c.group, c.node.rect[1], c.node.rect[0], c.order);
     let truncated = found.len() > MAX_ELEMENTS;
+    if truncated {
+        if !found.is_sorted_by_key(key) {
+            found.select_nth_unstable_by_key(MAX_ELEMENTS, key);
+        }
+        found.truncate(MAX_ELEMENTS);
+    }
+    found.sort_unstable_by_key(key);
     let table = found
         .into_iter()
-        .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog))| AxElement {
+        .map(|(i, Candidate { node: n, dialog, .. })| AxElement {
             n: Some(i as u32 + 1),
             role: n.role.clone(),
             title: n.title.clone(),
@@ -313,7 +341,7 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
             id: n.id.clone(),
             value: n.value.clone(),
             enabled: (!n.enabled).then_some(false),
-            dialog,
+            dialog: dialog.map(Rc::unwrap_or_clone),
             x: n.rect[0],
             y: n.rect[1],
             w: n.rect[2],
@@ -487,6 +515,67 @@ mod tests {
         let many: Vec<AxNode> = (0..200).map(|i| node("button", "b", APP, [i, 0, 1, 1])).collect();
         let (table, truncated) = element_table(&many, APP, [400, 300]);
         assert_eq!((table.len(), truncated), (MAX_ELEMENTS, true));
+    }
+
+    fn form(count: usize, dialog: bool, sorted: bool) -> [AxNode; 1] {
+        let mut root = node("window", "Confirm changes", APP, [0, 0, 1920, 1080]);
+        root.dialog = dialog;
+        root.children = (0..count)
+            .map(|i| {
+                let y = if sorted { i / 4 } else { i * 83 % 53 };
+                let mut n = node("button", &format!("Item {i}"), APP, [10, y as i64, 40, 10]);
+                n.enabled = sorted || i % 5 != 0;
+                n
+            })
+            .collect();
+        [root]
+    }
+
+    #[test]
+    fn truncated_tables_keep_stable_ties_and_dialog_context() {
+        for count in [149, 150, 151, 600, 2999] {
+            for sorted in [false, true] {
+                let roots = form(count, true, sorted);
+                let mut expected: Vec<_> = roots[0].children.iter().collect();
+                expected.sort_by_key(|n| (!n.enabled, n.rect[1], n.rect[0]));
+                let (table, truncated) = element_table(&roots, APP, [1920, 1080]);
+                assert_eq!(truncated, count > MAX_ELEMENTS);
+                assert_eq!(table.len(), count.min(MAX_ELEMENTS));
+                for (i, (row, original)) in table.iter().zip(expected).enumerate() {
+                    assert_eq!(row.n, Some((i + 1) as u32));
+                    assert_eq!(row.title, original.title);
+                    assert_eq!(row.dialog.as_deref(), Some("Confirm changes"));
+                    assert_eq!(row.enabled, (!original.enabled).then_some(false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：从已读取节点生成有序元素表"]
+    fn element_table_cost() {
+        for (count, dialog, sorted) in [
+            (43, false, false),
+            (600, false, false),
+            (2999, false, true),
+            (2999, false, false),
+            (2999, true, false),
+        ] {
+            let roots = form(count, dialog, sorted);
+            let mut samples = Vec::new();
+            for _ in 0..31 {
+                let start = std::time::Instant::now();
+                for _ in 0..40 {
+                    std::hint::black_box(element_table(&roots, APP, [1920, 1080]));
+                }
+                samples.push(start.elapsed() / 40);
+            }
+            samples.sort_unstable();
+            println!(
+                "rows={count} dialog={dialog} sorted={sorted} median={:?} p95={:?}",
+                samples[15], samples[29]
+            );
+        }
     }
 
     #[test]

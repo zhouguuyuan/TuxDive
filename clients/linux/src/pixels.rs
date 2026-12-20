@@ -72,14 +72,11 @@ pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelForma
     let (w, h) = (width as usize, height as usize);
     check_rows(data.len(), w * bytes, h, stride)?;
     if matches!(f, PixelFormat::BGRX | PixelFormat::RGBX) {
-        #[cfg(target_arch = "x86_64")]
-        if w >= 4 && std::is_x86_feature_detected!("ssse3") {
-            // SAFETY: 已在当前 CPU 上检查目标指令集。
-            return Ok(unsafe { packed_ssse3(data, w, h, stride, f) });
-        }
         let mut out = Vec::with_capacity(w * h * 3);
         for y in 0..h {
-            append_rgb(&mut out, &data[y * stride..y * stride + w * 4], f);
+            packed_row(&data[y * stride..y * stride + w * 4], f, |rgb| {
+                out.extend_from_slice(rgb)
+            });
         }
         return Ok(out);
     }
@@ -102,17 +99,27 @@ pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelForma
     Ok(out)
 }
 
-fn append_rgb(out: &mut Vec<u8>, row: &[u8], format: PixelFormat) {
-    if format == PixelFormat::BGRX {
-        out.extend(row.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+// 同一个像素重排器既能追加到紧凑 RGB 缓冲区，也能写到黑底画布的授权区间。
+fn packed_row(row: &[u8], format: PixelFormat, mut write: impl FnMut(&[u8])) {
+    #[cfg(target_arch = "x86_64")]
+    let row = if row.len() >= 16 && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: 已在当前 CPU 上检查目标指令集。
+        unsafe { packed_ssse3(row, format, &mut write) }
     } else {
-        out.extend(row.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+        row
+    };
+    for p in row.chunks_exact(4) {
+        if format == PixelFormat::BGRX {
+            write(&[p[2], p[1], p[0]]);
+        } else {
+            write(&p[..3]);
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
-unsafe fn packed_ssse3(data: &[u8], w: usize, h: usize, stride: usize, format: PixelFormat) -> Vec<u8> {
+unsafe fn packed_ssse3<'a>(row: &'a [u8], format: PixelFormat, write: &mut impl FnMut(&[u8])) -> &'a [u8] {
     use std::arch::x86_64::{_mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8};
 
     let order = if format == PixelFormat::BGRX {
@@ -120,20 +127,16 @@ unsafe fn packed_ssse3(data: &[u8], w: usize, h: usize, stride: usize, format: P
     } else {
         _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1)
     };
-    let mut out = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
-        let mut blocks = data[y * stride..y * stride + w * 4].chunks_exact(16);
-        for block in blocks.by_ref() {
-            // SAFETY: 每块恰有 16 字节，允许非对齐读取；重排结果和字节数组等宽，所有位型有效。
-            let rgb: [u8; 16] = unsafe {
-                let packed = _mm_loadu_si128(block.as_ptr().cast());
-                std::mem::transmute(_mm_shuffle_epi8(packed, order))
-            };
-            out.extend_from_slice(&rgb[..12]);
-        }
-        append_rgb(&mut out, blocks.remainder(), format);
+    let mut blocks = row.chunks_exact(16);
+    for block in blocks.by_ref() {
+        // SAFETY: 每块恰有 16 字节，允许非对齐读取；重排结果和字节数组等宽，所有位型有效。
+        let rgb: [u8; 16] = unsafe {
+            let packed = _mm_loadu_si128(block.as_ptr().cast());
+            std::mem::transmute(_mm_shuffle_epi8(packed, order))
+        };
+        write(&rgb[..12]);
     }
-    out
+    blocks.remainder()
 }
 
 /// X11 scanline length in bytes for a ZPixmap row.
@@ -165,18 +168,33 @@ impl Canvas {
     /// canvas pixels, writing only inside `clip` (`[x, y, w, h]`, canvas
     /// pixels). Returns the number of pixels written.
     pub fn paste(&mut self, src: &[u8], sw: u32, sh: u32, dx: i64, dy: i64, clip: [i64; 4]) -> usize {
+        if src.len() < sw as usize * sh as usize * 3 {
+            return 0;
+        }
+        self.paste_rows([sw, sh], [dx, dy], clip, |x, y, dst| {
+            let s = (y * sw as usize + x) * 3;
+            dst.copy_from_slice(&src[s..s + dst.len()]);
+        })
+    }
+
+    fn paste_rows(
+        &mut self,
+        [sw, sh]: [u32; 2],
+        [dx, dy]: [i64; 2],
+        clip: [i64; 4],
+        mut write: impl FnMut(usize, usize, &mut [u8]),
+    ) -> usize {
         let x1 = dx.max(clip[0]).max(0);
         let y1 = dy.max(clip[1]).max(0);
         let x2 = (dx + sw as i64).min(clip[0] + clip[2]).min(self.width as i64);
         let y2 = (dy + sh as i64).min(clip[1] + clip[3]).min(self.height as i64);
-        if x2 <= x1 || y2 <= y1 || src.len() < sw as usize * sh as usize * 3 {
+        if x2 <= x1 || y2 <= y1 {
             return 0;
         }
         let n = (x2 - x1) as usize;
         for y in y1..y2 {
-            let s = (((y - dy) as usize) * sw as usize + (x1 - dx) as usize) * 3;
             let d = ((y as usize) * self.width as usize + x1 as usize) * 3;
-            self.rgb[d..d + n * 3].copy_from_slice(&src[s..s + n * 3]);
+            write((x1 - dx) as usize, (y - dy) as usize, &mut self.rgb[d..d + n * 3]);
         }
         n * (y2 - y1) as usize
     }
@@ -347,7 +365,10 @@ mod tests {
                     let src = &data[1..];
                     let mut expected = Vec::new();
                     for row in src.chunks(stride) {
-                        append_rgb(&mut expected, &row[..w * 4], format);
+                        expected.extend(row[..w * 4].chunks_exact(4).flat_map(|p| match format {
+                            PixelFormat::BGRX => [p[2], p[1], p[0]],
+                            _ => [p[0], p[1], p[2]],
+                        }));
                     }
                     assert_eq!(to_rgb(src, w as u32, 3, stride, format).unwrap(), expected);
                     assert!(to_rgb(&src[..src.len() - 1], w as u32, 3, stride, format).is_err());
