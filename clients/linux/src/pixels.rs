@@ -2,6 +2,8 @@
 //! that only the target's windows are pasted on (Private mode), downscaling
 //! and JPEG. Pure, so it is tested on any OS.
 
+pub(crate) mod scale;
+
 /// How one pixel is laid out in the source image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelFormat {
@@ -47,6 +49,15 @@ fn channel(pixel: u32, mask: u32) -> u8 {
     }
 }
 
+/// 最后一行只需包含有效像素，不要求尾部填充。
+pub(crate) fn check_rows(len: usize, row: usize, height: usize, stride: usize) -> Result<(), String> {
+    let last = stride.checked_mul(height.saturating_sub(1)).ok_or("short image")?;
+    if stride < row || len < row || last > len - row {
+        return Err("short image".into());
+    }
+    Ok(())
+}
+
 /// Rows of `stride` bytes to tightly packed RGB.
 pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelFormat) -> Result<Vec<u8>, String> {
     let bytes = match f.bits_per_pixel {
@@ -55,9 +66,7 @@ pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelForma
         other => return Err(format!("unsupported pixel size: {other} bits")),
     };
     let (w, h) = (width as usize, height as usize);
-    if stride < w * bytes || data.len() < stride * h.saturating_sub(1) + w * bytes {
-        return Err("short image".into());
-    }
+    check_rows(data.len(), w * bytes, h, stride)?;
     if matches!(f, PixelFormat::BGRX | PixelFormat::RGBX) {
         #[cfg(target_arch = "x86_64")]
         if w >= 4 && std::is_x86_feature_detected!("ssse3") {
@@ -174,6 +183,26 @@ impl Canvas {
         if k == 1 {
             return self;
         }
+        if (2..=4).contains(&k) {
+            let (w, h) = (self.width as usize / k, self.height as usize / k);
+            let rgb = scale::reduce::<3>(
+                &self.rgb,
+                self.width as usize,
+                self.height as usize,
+                self.width as usize * 3,
+                k,
+            );
+            return Canvas {
+                width: w as u32,
+                height: h as u32,
+                rgb,
+            };
+        }
+        self.fit_width_scalar(k)
+    }
+
+    /// 非常用倍率的原始算法，也是逐字节对照基线。
+    pub(crate) fn fit_width_scalar(&self, k: usize) -> Canvas {
         let (w, h) = (self.width as usize / k, self.height as usize / k);
         let mut rgb = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -264,6 +293,23 @@ pub fn set_frame_width(width: u32) {
     FRAME_WIDTH.store(width, std::sync::atomic::Ordering::Relaxed);
 }
 pub const JPEG_QUALITY: u8 = 70;
+
+#[cfg(test)]
+pub(crate) fn compare_cost<T: PartialEq>(label: &str, paths: [&str; 2], mut render: impl FnMut(bool) -> T) {
+    assert!(render(true) == render(false), "{label} 输出不一致");
+    let mut samples = [Vec::new(), Vec::new()];
+    for i in 0..21 {
+        for slot in [i % 2, 1 - i % 2] {
+            let start = std::time::Instant::now();
+            std::hint::black_box(render(slot == 1));
+            samples[slot].push(start.elapsed());
+        }
+    }
+    for (path, mut times) in paths.into_iter().zip(samples) {
+        times.sort_unstable();
+        println!("{label} {path} median={:?} p95={:?}", times[10], times[19]);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -373,6 +419,44 @@ mod tests {
         assert_eq!(lit, vec![5, 6, 9, 10]);
         assert_eq!(c.paste(&white, 3, 3, 10, 10, [0, 0, 4, 4]), 0, "outside the canvas");
         assert_eq!(c.paste(&white[..5], 3, 3, 0, 0, [0, 0, 4, 4]), 0, "short source");
+    }
+
+    #[test]
+    fn scaling_matches_scalar_on_odd_edges_and_empty_output() {
+        for k in 2..=5 {
+            for (width, height) in [(k * 3 - 1, k * 2 + 1), (k * 3 - 1, k - 1)] {
+                let rgb: Vec<_> = (0..width * height * 3).map(|i| (i * 37 + i / 11) as u8).collect();
+                let canvas = Canvas {
+                    width: width as u32,
+                    height: height as u32,
+                    rgb,
+                };
+                let expected = canvas.fit_width_scalar(k);
+                let actual = canvas.fit_width(3);
+                assert_eq!(actual, expected, "factor={k}, size={width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：只测 RGB 画布缩放，不计克隆和编码"]
+    fn canvas_scale_cost() {
+        for (width, height, max_w) in [(1920, 1080, 960), (3840, 2160, 1280), (3840, 2160, 960)] {
+            let rgb = (0..width * height * 3).map(|i| (i * 37 + i / 11) as u8).collect();
+            let canvas = Canvas {
+                width: width as u32,
+                height: height as u32,
+                rgb,
+            };
+            let k = scale_factor(canvas.width, max_w);
+            compare_cost(&format!("{width}x{height} k={k}"), ["scalar", "blocks"], |fast| {
+                if fast {
+                    scale::reduce::<3>(&canvas.rgb, width, height, width * 3, k)
+                } else {
+                    canvas.fit_width_scalar(k).rgb
+                }
+            });
+        }
     }
 
     #[test]

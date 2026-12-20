@@ -143,7 +143,7 @@ On 2026-12-19, release-build synthetic-frame time from read to RGB canvas (media
 
 ### Wayland JPEG encoding
 
-The desktop frontend defaults to a maximum width of 1280. For tightly packed full-frame BGRx/RGBx, pass the original dimensions directly to the locked [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html) (`(MIT OR Apache-2.0) AND IJG`). When scaling down by two, calculate 2×2 averages directly from the four-channel source frame, ignore the fourth channel, and preserve channel order, floor rounding, and the rule that odd edges are discarded. Both cases avoid a full-resolution temporary RGB buffer (5.93 MiB at 1080p) without changing JPEG quality. Cropping, black padding, row padding, and larger scaling factors continue to use the original canvas. Window-stream ownership is checked before encoding.
+The desktop frontend defaults to a maximum width of 1280. At original size, contiguous BGRx/RGBx rows go directly to the locked [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html) (`(MIT OR Apache-2.0) AND IJG`). At 2×, 3× and 4× downscaling, the client averages blocks directly from the source rows, including in-bounds crops and rows with padding. At 3840×2160 this avoids a 23.73 MiB full-resolution RGB buffer. The client still checks window ownership and validates the entire source frame before reading a crop. Regions requiring black borders, other pixel layouts and larger factors use the canvas path.
 
 From `clients/`, run the following commands. The first checks both formats, odd dimensions, misaligned cropping, black padding, row padding, short frames, and ownership. The second compares complete JPEG bytes first, then alternates 21 measurements per path.
 
@@ -162,6 +162,37 @@ On 2026-12-19, synthetic BGRx, from in-memory frame to JPEG, median / p95 (ms), 
 | 2560×1440 → 1280×720 | 33.66 / 39.54 | 17.79 / 21.02 |
 
 The main gain is at 2× downscaling. Original-size encoding mainly saves memory; no stable tail-latency improvement was observed. We did not add [yuvutils-rs](https://github.com/awxkee/yuvutils-rs) (no separate YUV conversion is needed) or [fast_image_resize](https://github.com/Cykooz/fast_image_resize/) (it would need to reproduce the original integer averages and edge rules exactly). We also did not enable the encoder's optional `simd`: in an AVX2 versus original scalar encoding comparison on this machine, at quality 70 across 69 dimension × 4 layout combinations, 80 of 276 items differed in JPEG bytes. For the same batch of pixels with only the layout changed and scalar encoding retained, all 276 items matched the original RGB encoding byte-for-byte.
+
+### Shared Linux scaling path
+
+The RGB canvas used by X11 and the four-channel Wayland path now share fixed 2×2, 3×3 and 4×4 block sizes. Each output channel is the integer sum divided once by the block area. Incomplete edges are discarded. On x86-64 with SSSE3, the four-channel 2× path sums pairs in 16-bit lanes, with a scalar tail for the last complete block. Other CPUs use portable Rust. The fourth channel and row padding never contribute. This reuses [Rust's x86-64 intrinsics](https://doc.rust-lang.org/std/arch/x86_64/) instead of adding [libyuv](https://github.com/lemenkov/libyuv) (BSD-3-Clause), whose scaling API does not guarantee the required integer rounding. The [JPEG encoder](https://github.com/vstroebel/jpeg-encoder) and quality 70 are unchanged.
+
+From `clients/`, compare with the previous paths using synthetic data, without a desktop session:
+
+```bash
+cargo test --release --locked -j1 -p freefall-linux --lib -- pixels:: portal_dbus:: --test-threads=1
+cargo test --release --locked -j1 -p freefall-linux --lib scale_cost -- --ignored --nocapture --test-threads=1
+```
+
+On 2026-12-20 (Ryzen 7 7435H, release build), each pair was checked for identical output before 21 alternating timed runs per path. The RGB canvas benchmark measures only scaling, excluding cloning and JPEG. Median / p95 in milliseconds:
+
+| RGB canvas | Previous | Fixed block size |
+|---|---:|---:|
+| 1920×1080 → 960×540 | 8.45 / 9.04 | 1.25 / 1.62 |
+| 3840×2160 → 1280×720 | 23.31 / 24.29 | 4.37 / 5.35 |
+| 3840×2160 → 960×540 | 17.18 / 18.51 | 3.63 / 4.12 |
+
+The Wayland benchmark includes scaling and JPEG, comparing against the previous direct 2× implementation for packed full frames and the previous RGB canvas elsewhere. The cropped case skips the first row and column of a frame with 16 bytes of padding per row. Median / p95 in milliseconds, with complete JPEG byte equality checked before timing:
+
+| BGRx frame → JPEG | Previous | Direct blocks |
+|---|---:|---:|
+| 1920×1080 → 960×540 | 8.92 / 9.91 | 7.77 / 8.77 |
+| 2560×1440 → 1280×720 | 17.35 / 21.93 | 14.32 / 18.74 |
+| 1919×1079 crop → 959×539 | 23.84 / 27.15 | 8.82 / 11.01 |
+| 3840×2160 → 1280×720 | 46.90 / 56.90 | 16.98 / 21.51 |
+| 3840×2160 → 960×540 | 28.66 / 32.51 | 9.25 / 10.33 |
+
+These are separate in-memory measurements, not additive savings or end-to-end task times. They exclude compositor delivery, network, inference and actions. To roll back, rebuild and reinstall the previous revision's Linux binaries; no settings or data migration is required.
 
 ### Reusing a published frame
 
@@ -188,7 +219,7 @@ On 2026-12-19, this machine's Ryzen 7 7435H, original scalar `extend` → runtim
 
 Another candidate pre-zeroed each row and wrote pixels one at a time. In the earlier 1080p BGRx comparison, it increased time from 1.530 ms to 2.218 ms and was not adopted. Retesting `portal_jpeg_cost` with the accelerated canvas, median canvas → direct-scale encode time at max width 1280 was 16.514 → 8.887 ms at 1080p and 27.923 → 14.720 ms at 1440p. At original size, 720p was 14.876 → 15.433 ms and 1080p was 33.878 → 32.762 ms; original-size encoding still showed no consistent latency advantage.
 
-From `clients/`, the four manual benchmarks above can be rerun serially with `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests -- --ignored --test-threads=1 --nocapture`. First encoding, repeated reads, and RGB conversion are overlapping or mutually exclusive paths; their gains cannot be added.
+From `clients/`, the manual Portal benchmarks above can be rerun serially with `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests -- --ignored --test-threads=1 --nocapture`. First encoding, repeated reads, and RGB conversion are overlapping or mutually exclusive paths; their gains cannot be added.
 
 ### Browser comparison
 

@@ -315,23 +315,38 @@ impl RawFrame {
     fn encode(&self, rect: [i64; 4], max_w: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
         use jpeg_encoder::ColorType;
 
-        // 只直读完整、无行填充的流。裁剪、补黑和其他布局仍由画布处理。
-        let scale = pixels::scale_factor(self.width, max_w);
-        let direct = rect == self.full_rect() && self.stride == self.width as usize * 4 && scale <= 2;
+        let [x, y, w, h] = rect;
+        let inside =
+            x >= 0 && y >= 0 && w > 0 && h > 0 && x <= i64::from(self.width) - w && y <= i64::from(self.height) - h;
+        let scale = pixels::scale_factor(w as u32, max_w);
+        // 原尺寸编码器要求连续行；缩小时直接从裁剪区域取样，越界补黑仍走画布。
+        let direct = inside && (scale == 1 && self.stride == w as usize * 4 || (2..=4).contains(&scale));
         let colors = match (direct, self.format) {
             (true, PixelFormat::BGRX) => Some((ColorType::Bgra, ColorType::Bgr)),
             (true, PixelFormat::RGBX) => Some((ColorType::Rgba, ColorType::Rgb)),
             _ => None,
         };
         if let Some((packed, averaged)) = colors {
-            let len = self.stride * self.height as usize;
-            let data = self.data.get(..len).ok_or("short image")?;
-            let (width, height) = (self.width / scale as u32, self.height / scale as u32);
+            // 即使只读取局部，也必须验证完整帧；最后一行允许缺少行尾填充。
+            pixels::check_rows(
+                self.data.len(),
+                self.width as usize * 4,
+                self.height as usize,
+                self.stride,
+            )?;
+            let data = &self.data[y as usize * self.stride + x as usize * 4..];
+            let (width, height) = (w as u32 / scale as u32, h as u32 / scale as u32);
             let jpeg = if scale == 1 {
-                pixels::encode_jpeg(data, width, height, packed, pixels::JPEG_QUALITY)?
+                pixels::encode_jpeg(
+                    &data[..self.stride * h as usize],
+                    width,
+                    height,
+                    packed,
+                    pixels::JPEG_QUALITY,
+                )?
             } else {
-                let half = half_size(data, self.stride);
-                pixels::encode_jpeg(&half, width, height, averaged, pixels::JPEG_QUALITY)?
+                let scaled = pixels::scale::reduce::<4>(data, w as usize, h as usize, self.stride, scale);
+                pixels::encode_jpeg(&scaled, width, height, averaged, pixels::JPEG_QUALITY)?
             };
             return Ok(Frame {
                 jpeg,
@@ -366,8 +381,8 @@ impl RawFrame {
     }
 }
 
-// 保留 BGR 或 RGB 的顺序，忽略第四通道。与 Canvas::fit_width 一样，
-// 不完整的末行、末列直接舍弃，四个像素先求和再向下取整。
+// 原有紧密排列两倍缩放路径，仅供同一二进制中的对照基准使用。
+#[cfg(test)]
 fn half_size(data: &[u8], stride: usize) -> Vec<u8> {
     let rows = data.chunks_exact(2 * stride);
     let mut out = Vec::with_capacity(rows.len() * (stride / 8) * 3);
@@ -826,9 +841,18 @@ mod tests {
         for format in [PixelFormat::BGRX, PixelFormat::RGBX] {
             for padding in [0, 7] {
                 let mut f = synthetic_frame(39, 23, format, padding);
-                for rect in [f.full_rect(), [1, 0, 38, 23], [-1, 1, 39, 23]] {
-                    for cap in [0, 39, 20, 13] {
-                        let expected = f.canvas(rect).unwrap().fit_width(cap);
+                for rect in [
+                    f.full_rect(),
+                    [1, 0, 38, 23],
+                    [3, 3, 36, 20],
+                    [0, 1, 39, 20],
+                    [1, 2, 33, 21],
+                    [-1, 1, 39, 23],
+                    [3, 2, 39, 22],
+                ] {
+                    for cap in [0, 39, 20, 13, 10, 8] {
+                        let canvas = f.canvas(rect).unwrap();
+                        let expected = canvas.fit_width_scalar(pixels::scale_factor(canvas.width, cap));
                         let got = f.encode(rect, cap, owner).unwrap();
                         assert_eq!(got.owner, owner);
                         assert_eq!((got.width, got.height), (expected.width, expected.height));
@@ -836,28 +860,18 @@ mod tests {
                     }
                 }
                 f.data.pop();
-                for cap in [39, 20] {
-                    assert_eq!(f.encode(f.full_rect(), cap, None).unwrap_err(), "short image");
+                for cap in [39, 20, 13, 10] {
+                    for rect in [f.full_rect(), [1, 1, 36, 16]] {
+                        assert_eq!(f.encode(rect, cap, None).unwrap_err(), "short image");
+                    }
                 }
+                f.stride = usize::MAX;
+                assert_eq!(f.encode(f.full_rect(), 13, None).unwrap_err(), "short image");
             }
         }
     }
 
-    fn compare_cost<T: PartialEq>(label: &str, paths: [&str; 2], mut render: impl FnMut(bool) -> T) {
-        assert!(render(true) == render(false), "{label} 输出不一致");
-        let mut samples = [Vec::new(), Vec::new()];
-        for i in 0..21 {
-            for slot in [i % 2, 1 - i % 2] {
-                let start = std::time::Instant::now();
-                std::hint::black_box(render(slot == 1));
-                samples[slot].push(start.elapsed());
-            }
-        }
-        for (path, mut times) in paths.into_iter().zip(samples) {
-            times.sort_unstable();
-            println!("{label} {path} median={:?} p95={:?}", times[10], times[19]);
-        }
-    }
+    use crate::pixels::compare_cost;
 
     #[test]
     #[ignore = "手动 release 基准：Portal 辅助程序与 X11 共用的 RGB 转换"]
@@ -903,6 +917,38 @@ mod tests {
                     f.encode(rect, cap, None).unwrap().jpeg
                 });
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：对比改动前的紧凑两倍路径或带画布的缩放路径"]
+    fn portal_scale_cost() {
+        for (w, h, cap, padding, inset) in [
+            (1920, 1080, 1280, 0, 0),
+            (2560, 1440, 1280, 0, 0),
+            (1920, 1080, 1280, 16, 1),
+            (3840, 2160, 1280, 0, 0),
+            (3840, 2160, 960, 0, 0),
+        ] {
+            let f = synthetic_frame(w, h, PixelFormat::BGRX, padding);
+            let rect = [inset, inset, i64::from(w) - inset, i64::from(h) - inset];
+            let k = pixels::scale_factor(rect[2] as u32, cap);
+            let label = format!("{w}x{h} cap={cap} padding={padding} inset={inset}");
+            compare_cost(&label, ["previous", "direct"], |direct| {
+                if direct {
+                    f.encode(rect, cap, None).unwrap().jpeg
+                } else if k == 2 && padding == 0 && rect == f.full_rect() {
+                    let half = half_size(&f.data, f.stride);
+                    pixels::encode_jpeg(&half, w / 2, h / 2, jpeg_encoder::ColorType::Bgr, pixels::JPEG_QUALITY)
+                        .unwrap()
+                } else {
+                    f.canvas(rect)
+                        .unwrap()
+                        .fit_width_scalar(k)
+                        .jpeg(pixels::JPEG_QUALITY)
+                        .unwrap()
+                }
+            });
         }
     }
 
