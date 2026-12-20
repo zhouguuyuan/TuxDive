@@ -52,6 +52,10 @@ impl Brain {
 }
 
 fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
+    session_with_delta(mode, private, false)
+}
+
+fn session_with_delta(mode: Mode, private: bool, delta: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
     let (backends, handles) = fakes::backends(private.then_some(APP));
     let mut cfg = ClientConfig::new("freefall-test/0.1");
@@ -64,11 +68,24 @@ fn session(mode: Mode, private: bool) -> (Client<MemTransport>, Brain, FakeHandl
         };
     }
     let mut brain = Brain(brain_end);
-    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut created = json!({"session": "s_1", "brain": "freefall/0.2"});
+    if delta {
+        created["capabilities"] = json!(["ax.elements.delta"]);
+    }
+    brain.say("session.created", created);
     let mut c = Client::new(cfg, client_end, backends);
     c.start(Duration::from_secs(1)).unwrap();
     let create = brain.expect("session.create");
     assert_eq!(create["mode"], json!(mode.as_str()));
+    if delta {
+        assert!(
+            create["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|cap| cap == "ax.elements.delta")
+        );
+    }
     (c, brain, handles)
 }
 
@@ -255,6 +272,53 @@ fn truncation_alone_replaces_the_table_in_both_directions() {
         assert_eq!(t["truncated"] == true, extra == 1);
         assert!(t["elements"].is_array());
     }
+}
+
+#[test]
+fn legacy_brain_gets_a_full_table_when_delta_is_not_negotiated() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().extend([
+        button("Before", [10, 10, 80, 30], true),
+        button("Second", [100, 10, 80, 30], true),
+        button("Third", [190, 10, 80, 30], true),
+    ]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+
+    h.tree.borrow_mut()[0].title = Some("After".into());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let update = brain.expect("ax.elements");
+    assert!(update["elements"].is_array());
+    assert!(update["base"].is_null());
+    assert!(update["changes"].is_null());
+}
+
+#[test]
+fn sparse_element_changes_replace_only_existing_rows_on_the_wire() {
+    let (mut c, mut brain, h) = session_with_delta(Mode::Background, true, true);
+    h.tree.borrow_mut().extend([
+        button("Before", [10, 10, 80, 30], true),
+        button("Second", [100, 10, 80, 30], true),
+        button("Third", [190, 10, 80, 30], true),
+    ]);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    assert!(brain.expect("ax.elements")["elements"].is_array());
+
+    h.tree.borrow_mut()[0].title = Some("After".into());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let update = brain.expect("ax.elements");
+    assert_eq!(update["base"], "t1");
+    assert!(update["elements"].is_null());
+    assert_eq!(update["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(update["changes"][0]["title"], "After");
 }
 
 #[test]

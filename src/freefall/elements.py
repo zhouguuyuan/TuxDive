@@ -204,8 +204,7 @@ class ElementStore:
         self._replaced.set()
 
     def receive(self, data: dict) -> None:
-        """An `ax.elements` payload: a full table, or `unchanged: true` saying
-        the table it names still holds for a newer frame."""
+        """Accept a full table, a safe replacement patch, or ``unchanged``."""
         if data.get("unchanged") is True:
             t, seq, frame = self.latest, data.get("frame_seq"), data.get("frame")
             if (
@@ -217,6 +216,38 @@ class ElementStore:
                 t.frame_seq = max(t.frame_seq, seq)
                 self.received += 1
                 self._changed.set()
+            return
+        if "changes" in data:
+            base, changes = self.latest, data.get("changes")
+            if (
+                base is None
+                or data.get("base") != base.table
+                or data.get("table") == base.table
+                or data.get("frame") != [base.width, base.height]
+                or not isinstance(changes, list)
+                or not changes
+            ):
+                raise ValueError("invalid element table base")
+            patch_data = dict(data)
+            patch_data["elements"] = changes
+            patch_data.pop("base", None)
+            patch_data.pop("changes", None)
+            patch = parse_table(patch_data)
+            if len(patch.elements) != len(changes) or patch.truncated != base.truncated:
+                raise ValueError("invalid element table changes")
+            updated = ElementTable(
+                data["table"],
+                patch.frame_seq,
+                base.width,
+                base.height,
+                dict(base.elements),
+                base.truncated or patch.truncated,
+            )
+            for n, element in patch.elements.items():
+                if n not in updated.elements:
+                    raise ValueError("invalid element table change number")
+                updated.elements[n] = element
+            self.put(updated)
             return
         self.put(parse_table(data))
 

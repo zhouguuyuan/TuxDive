@@ -133,7 +133,7 @@ Results on December 20, 2026 (Ryzen 7 7435H, synthetic GTK 3 forms, 20 paired up
 | Freefall `8fc22dd` | 13 / 43 | 56.45 / 84.91 | 2.00 / 14.26 | 28.2× |
 | Freefall `8fc22dd` | 6 / 22 | 33.38 / 46.96 | 1.91 / 7.78 | 17.5× |
 
-In the separate task-loop check, the first new label reached the in-memory receiver after 34.5 ms (13 rows) and 26.8 ms (6 rows). The fifth took 250.2 and 249.3 ms respectively under the existing rate limit. These use a fixed JPEG. Neither test measures real screen capture, network, inference, action completion or Skydive. A button rename is a favorable case; rebuilding a form can require a full read.
+In the separate task-loop check, the first new label reached the in-memory receiver after 34.5 ms (13 rows) and 26.8 ms (6 rows). The fifth took 250.2 and 249.3 ms respectively under the existing rate limit. With the 13-row form, the six successive `ax.elements` JSON envelopes were **3256, 1122, 234, 234, 234, 234 bytes**: the initial full table was followed by sparse replacements rather than six full tables. These use a fixed JPEG. The client enables sparse tables only after the Brain echoes `ax.elements.delta` in `session.created`; older Brains continue to receive full `elements` tables. Neither test measures real screen capture, network, inference, action completion or Skydive. A button rename is a favorable case; rebuilding a form can require a full read.
 
 ### Early refresh for Private windows
 

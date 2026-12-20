@@ -97,7 +97,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "ax.elements.delta"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -314,6 +314,12 @@ pub struct AxElements {
     pub truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unchanged: Option<bool>,
+    /// Previous table id when `changes` contains replacements by element number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Safe replacements for existing numbered elements; never adds or removes rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<AxElement>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -338,6 +344,9 @@ pub struct SessionCreated {
     /// The brain's speech-to-text spec. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stt: Option<String>,
+    /// Capabilities the brain accepted for this session. Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,

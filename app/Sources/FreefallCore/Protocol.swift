@@ -320,13 +320,17 @@ public struct AXElements: Codable, Equatable, Sendable {
     public var elements: [AXElementInfo]?
     public var truncated: Bool?
     public var unchanged: Bool?
-    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil) {
+    public var base: String?
+    public var changes: [AXElementInfo]?
+    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil, base: String? = nil, changes: [AXElementInfo]? = nil) {
         self.table = table
         frame_seq = frameSeq
         self.frame = frame
         self.elements = elements
         self.truncated = truncated
         self.unchanged = unchanged
+        self.base = base
+        self.changes = changes
     }
 }
 
@@ -485,6 +489,8 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var decider: String?
     /// The brain's speech-to-text spec. Absent from older brains.
     public var stt: String? = nil
+    /// Capabilities the brain accepted for this session. Absent from older brains.
+    public var capabilities: [String]? = nil
     /// The brain's speech-to-text runs on this Mac (whisper-local). Absent from older brains.
     public var voice_local: Bool?
     /// The brain's half of the owner proof (BrainLaunch.ownerProof), only

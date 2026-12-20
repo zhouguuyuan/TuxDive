@@ -49,6 +49,29 @@ def table(*els, **kw):
     return parse_table(payload(*els, **kw))
 
 
+def test_element_store_applies_a_sparse_delta_only_to_its_matching_base():
+    store = ElementStore()
+    store.put(table(FIELD, SEARCH))
+    store.receive(
+        dict(
+            table="t2",
+            base="t1",
+            frame_seq=2,
+            frame=[W, H],
+            changes=[{**SEARCH, "title": "Updated"}],
+        )
+    )
+    latest = store.latest
+    assert latest is not None
+    assert latest.table == "t2"
+    first, second = latest.get(1), latest.get(2)
+    assert first is not None and second is not None
+    assert first["placeholder"] == "Search"
+    assert second["title"] == "Updated"
+    with pytest.raises(ValueError, match="invalid element table base"):
+        store.receive(dict(table="t3", base="t1", frame_seq=3, frame=[W, H], changes=[SEARCH]))
+
+
 def test_live_and_planner_wait_on_the_same_store():
     async def run():
         store = ElementStore()

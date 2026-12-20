@@ -20,7 +20,11 @@ validates against the schema; binary frames carry media with a 13-byte header
   are marked TODO there and do not send the `draw` capability yet.
 
 Unknown fields are rejected (`additionalProperties: false`), so a field added
-on one side and not here fails the tests.
+on one side and not here fails the tests. The `base`/`changes` form therefore
+requires a Brain that implements this protocol update. A client requests
+`ax.elements.delta` in `session.create`; only a Brain that echoes that capability
+in `session.created` may receive delta-only tables. Older Brains receive the
+full `elements` fallback.
 
 ## Who checks it
 
@@ -49,6 +53,7 @@ on one side and not here fails the tests.
 - `session.create.platform` (`macos`, `windows`, `linux`; absent: the brain
   assumes its own OS) tells the brain which keyboard to plan for: ctrl
   shortcuts on Windows and Linux, where `cmd` is the Windows or Super key.
+- `ax.elements` may carry `base` plus `changes` instead of `elements` when a client replaces only existing numbered rows; the brain applies this only to the matching current table and rejects unknown numbers, size changes or stale bases. Structural changes continue to use a full `elements` array.
 - Full-screen capture is the default; Private mode binds to one app instance
   (pid plus start time) and fails closed (no window, no frame; a foreign frame
   or a reused pid stops capture for good).

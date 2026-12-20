@@ -219,6 +219,7 @@ mod tests {
             provider: Some(provider.into()),
             decider: Some(decider.into()),
             stt: Some(stt.into()),
+            capabilities: None,
             voice_local: Some(voice_local),
             owner_proof: None,
         }

@@ -119,6 +119,19 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+fn table_delta(previous: &[AxElement], next: &[AxElement]) -> Option<Vec<AxElement>> {
+    if previous.len() != next.len() || previous.iter().zip(next).any(|(old, new)| old.n != new.n) {
+        return None;
+    }
+    let changes: Vec<_> = previous
+        .iter()
+        .zip(next)
+        .filter_map(|(old, new)| (old != new).then_some(new.clone()))
+        .collect();
+    // A patch is useful only while it is materially smaller than the full table.
+    (changes.len() * 2 < next.len()).then_some(changes)
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -131,6 +144,7 @@ pub struct Client<T: Transport> {
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
     last_table: Option<([u32; 2], bool)>,
+    delta_supported: bool,
     table_serial: u32,
     arbiter: InputArbiter,
     /// Commands not finished yet, the running one first.
@@ -169,6 +183,7 @@ impl<T: Transport> Client<T> {
             guard,
             tables: VecDeque::new(),
             last_table: None,
+            delta_supported: false,
             table_serial: 0,
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
@@ -228,6 +243,7 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+            capabilities.push(CAPABILITIES[2].to_string()); // sparse tables are opt-in per brain
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -267,6 +283,7 @@ impl<T: Transport> Client<T> {
             while Instant::now() < deadline {
                 let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
                 if let Some(BrainEvent::SessionCreated(c)) = event {
+                    self.handle(&BrainEvent::SessionCreated(c.clone()))?;
                     return Ok(c);
                 }
             }
@@ -389,22 +406,34 @@ impl<T: Transport> Client<T> {
                     elements: None,
                     truncated: None,
                     unchanged: Some(true),
+                    base: None,
+                    changes: None,
                 },
             );
         }
         let (elements, truncated) = next.ok_or("missing initial accessibility table")?;
+        let delta = (self.delta_supported && self.last_table == Some((size, truncated)))
+            .then(|| {
+                self.tables.back().and_then(|(base, previous)| {
+                    table_delta(previous, &elements).map(|changes| (base.clone(), changes))
+                })
+            })
+            .flatten();
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
+        let stored = elements.clone();
         let update = AxElements {
             table,
             frame_seq: seq,
             frame: size,
-            elements: Some(elements),
+            elements: delta.is_none().then_some(elements),
             truncated: truncated.then_some(true),
             unchanged: None,
+            base: delta.as_ref().map(|(base, _)| base.clone()),
+            changes: delta.map(|(_, changes)| changes),
         };
         self.send(ev::AX_ELEMENTS, &update)?;
-        self.tables.push_back((update.table, update.elements.unwrap()));
+        self.tables.push_back((update.table, stored));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
@@ -431,7 +460,13 @@ impl<T: Transport> Client<T> {
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::SessionCreated(c) => {
+                self.session = Some(c.session.clone());
+                self.delta_supported = c
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == CAPABILITIES[2]));
+            }
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and

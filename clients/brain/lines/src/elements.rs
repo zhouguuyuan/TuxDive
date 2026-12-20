@@ -289,6 +289,41 @@ impl ElementStore {
             }
             return Ok(());
         }
+        if let Some(changes) = data.get("changes").and_then(Value::as_array) {
+            let mut updated = self.latest.clone().ok_or("invalid element table base")?;
+            if data.get("base").and_then(Value::as_str) != Some(updated.table.as_str())
+                || data.get("table").and_then(Value::as_str) == Some(updated.table.as_str())
+            {
+                return Err("invalid element table base");
+            }
+            let mut patch = data.clone();
+            patch.insert("elements".into(), Value::Array(changes.clone()));
+            patch.remove("base");
+            patch.remove("changes");
+            let patch = parse_table(&patch)?;
+            if changes.is_empty()
+                || patch.elements.len() != changes.len()
+                || !patch.fits(updated.width, updated.height)
+                || patch.truncated != updated.truncated
+            {
+                return Err("invalid element table changes");
+            }
+            updated.table = data
+                .get("table")
+                .and_then(Value::as_str)
+                .ok_or("invalid element table id")?
+                .into();
+            updated.frame_seq = patch.frame_seq;
+            updated.truncated |= patch.truncated;
+            for (n, element) in patch.elements {
+                let Some((_, current)) = updated.elements.iter_mut().find(|(id, _)| *id == n) else {
+                    return Err("invalid element table change number");
+                };
+                *current = element;
+            }
+            self.put(updated);
+            return Ok(());
+        }
         self.put(parse_table(data)?);
         Ok(())
     }
@@ -352,6 +387,37 @@ mod tests {
             "elements": [onscreen],
         }));
         assert!(parse_table(&single).is_ok());
+    }
+
+    #[test]
+    fn element_store_applies_a_sparse_delta_only_to_its_matching_base() {
+        let mut store = ElementStore::default();
+        store
+            .receive(&obj(json!({
+                "table": "t1", "frame_seq": 1, "frame": [400, 300],
+                "elements": [
+                    {"n": 1, "role": "AXButton", "title": "Save", "x": 10, "y": 10, "w": 40, "h": 20},
+                    {"n": 2, "role": "AXButton", "title": "Send", "x": 60, "y": 10, "w": 40, "h": 20}
+                ]
+            })))
+            .unwrap();
+        store
+            .receive(&obj(json!({
+                "table": "t2", "base": "t1", "frame_seq": 2, "frame": [400, 300],
+                "changes": [{"n": 2, "role": "AXButton", "title": "Updated", "x": 60, "y": 10, "w": 40, "h": 20}]
+            })))
+            .unwrap();
+        let latest = store.latest.as_ref().unwrap();
+        assert_eq!(latest.table, "t2");
+        assert_eq!(latest.get(1).unwrap()["title"], "Save");
+        assert_eq!(latest.get(2).unwrap()["title"], "Updated");
+        assert_eq!(
+            store.receive(&obj(json!({
+                "table": "t3", "base": "t1", "frame_seq": 3, "frame": [400, 300],
+                "changes": []
+            }))),
+            Err("invalid element table base")
+        );
     }
 
     #[test]

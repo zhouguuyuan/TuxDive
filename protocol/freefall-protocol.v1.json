@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines"],
+  "x-capabilities": ["ax.query", "ax.elements", "ax.elements.delta", "live", "voice.out", "draw", "draw.visible", "routines"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -366,8 +366,15 @@
         "frame": {"$ref": "#/$defs/Size"},
         "elements": {"type": "array", "maxItems": 150, "items": {"$ref": "#/$defs/AXElement"}},
         "truncated": {"type": "boolean"},
-        "unchanged": {"type": "boolean"}
+        "unchanged": {"type": "boolean"},
+        "base": {"type": "string", "minLength": 1, "maxLength": 64},
+        "changes": {"type": "array", "minItems": 1, "maxItems": 150, "items": {"$ref": "#/$defs/AXElement"}}
       },
+      "oneOf": [
+        {"required": ["elements"], "not": {"anyOf": [{"required": ["unchanged"]}, {"required": ["base"]}, {"required": ["changes"]}]}},
+        {"required": ["unchanged"], "properties": {"unchanged": {"const": true}}, "not": {"anyOf": [{"required": ["elements"]}, {"required": ["base"]}, {"required": ["changes"]}]}},
+        {"required": ["base", "changes"], "not": {"anyOf": [{"required": ["elements"]}, {"required": ["unchanged"]}]}}
+      ],
       "examples": [{"table": "t1", "frame_seq": 17, "frame": [1280, 800], "elements": [{"n": 1, "role": "button", "title": "Search", "x": 700, "y": 130, "w": 68, "h": 28}]}]
     },
 
@@ -380,6 +387,7 @@
         "provider": {"type": ["string", "null"]},
         "decider": {"type": ["string", "null"]},
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
+        "capabilities": {"type": "array", "items": {"type": "string"}, "description": "Capabilities the brain accepted for this session; absent from older brains."},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}

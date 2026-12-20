@@ -131,7 +131,7 @@ fn main() {
     }
     let change_seen_ms = started.elapsed().as_secs_f64() * 1000.0;
     let frame_count = repeats.min(5);
-    let frame_updates = frame_updates(ax, target, region, trigger.clone(), frame_count);
+    let (frame_updates, ax_elements_bytes) = frame_updates(ax, target, region, trigger.clone(), frame_count);
     let observer = AtspiAx::new(DbusSource::connect().expect("无障碍总线不可用"), Box::new(ProcProbe));
     let (changed_observe, changed_full) = changed_updates(
         observer,
@@ -150,6 +150,7 @@ fn main() {
             "full": timings(times), "hits": timings(hits),
             "change_seen_ms": change_seen_ms, "frame_updates_ms": frame_updates,
             "changed_observe": timings(changed_observe), "changed_full": timings(changed_full),
+            "ax_elements_bytes": ax_elements_bytes,
         })
     );
 }
@@ -237,7 +238,7 @@ fn frame_updates(
     region: [f64; 4],
     trigger: String,
     count: usize,
-) -> Vec<f64> {
+) -> (Vec<f64>, Vec<usize>) {
     use freefall_client_core::fakes::{self, FakeCapture};
     use freefall_client_core::privacy::{CaptureScope, WindowInfo};
     use freefall_client_core::protocol::{encode, ev};
@@ -276,6 +277,7 @@ fn frame_updates(
     client.send_text("bench").unwrap();
     let receiver = std::thread::spawn(move || {
         let mut times = Vec::new();
+        let mut bytes = Vec::new();
         let mut started = Instant::now();
         for revision in 0..=count {
             let title = if revision == 0 {
@@ -288,12 +290,14 @@ fn frame_updates(
                 let msg = peer.recv(timeout).unwrap().expect("未在兜底刷新前收到更新表");
                 let Incoming::Text(text) = msg else { continue };
                 let msg: Value = serde_json::from_str(&text).unwrap();
-                if msg["type"] == ev::AX_ELEMENTS
-                    && msg["data"]["elements"]
+                if msg["type"] == ev::AX_ELEMENTS {
+                    let rows = msg["data"]["elements"]
                         .as_array()
-                        .is_some_and(|rows| rows.iter().any(|row| row["title"] == title))
-                {
-                    break;
+                        .or_else(|| msg["data"]["changes"].as_array());
+                    if rows.is_some_and(|rows| rows.iter().any(|row| row["title"] == title)) {
+                        bytes.push(text.len());
+                        break;
+                    }
                 }
             }
             if revision > 0 {
@@ -307,12 +311,12 @@ fn frame_updates(
         let done = json!({"task_id":1, "state":"done", "title":"bench"});
         peer.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1., 2, &done))
             .unwrap();
-        times
+        (times, bytes)
     });
     let outcome = run_pending_task(&mut client, Duration::from_secs(7), |_| {});
-    let times = receiver.join().unwrap();
+    let result = receiver.join().unwrap();
     outcome.unwrap();
-    times
+    result
 }
 
 #[cfg(not(target_os = "linux"))]
