@@ -31,7 +31,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
-use crate::pixels::{self, Canvas, PixelFormat};
+use crate::pixels::{self, Canvas, PixelFormat, RawFrame};
 use crate::proc::ProcProbe;
 use crate::target::Candidate;
 use crate::windows::{self, Owned, PaintTracker, X11Window};
@@ -230,8 +230,8 @@ impl X11 {
             .unwrap_or(32)
     }
 
-    /// One rectangle of a drawable as RGB.
-    fn image(&self, drawable: u32, visual: u32, x: i16, y: i16, w: u16, h: u16) -> Result<Vec<u8>, String> {
+    /// 保留原始行布局，整屏无需先展开为 RGB。
+    fn image(&self, drawable: u32, visual: u32, x: i16, y: i16, w: u16, h: u16) -> Result<RawFrame, String> {
         let r = self
             .conn
             .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, w, h, !0)
@@ -241,7 +241,13 @@ impl X11 {
         let visual = if r.visual != x11rb::NONE { r.visual } else { visual };
         let f = self.format(r.depth, visual)?;
         let stride = pixels::x11_stride(w as u32, f.bits_per_pixel, self.scanline_pad(r.depth));
-        pixels::to_rgb(&r.data, w as u32, h as u32, stride, f)
+        Ok(RawFrame {
+            width: w.into(),
+            height: h.into(),
+            stride,
+            format: f,
+            data: r.data,
+        })
     }
 
     fn keyboard_map(&self) -> Result<(u8, u8, Vec<u32>), String> {
@@ -443,17 +449,12 @@ impl X11Capture {
         self.x.conn.flush().map_err(e)
     }
 
-    fn full(&self, plan: &CapturePlan) -> Result<Canvas, String> {
+    fn full(&self, plan: &CapturePlan) -> Result<RawFrame, String> {
         let [x, y, w, h] = plan.region.map(|v| v.round() as i64);
         let root_visual = self.x.conn.setup().roots[self.x.screen].root_visual;
-        let rgb = self
-            .x
-            .image(self.x.root, root_visual, x as i16, y as i16, w as u16, h as u16)?;
-        Ok(Canvas {
-            width: w as u32,
-            height: h as u32,
-            rgb,
-        })
+        let w = u16::try_from(w).map_err(|_| "invalid X11 width")?;
+        let h = u16::try_from(h).map_err(|_| "invalid X11 height")?;
+        self.x.image(self.x.root, root_visual, x as i16, y as i16, w, h)
     }
 
     /// Paste only the target's own window pixmaps onto a black canvas.
@@ -494,11 +495,12 @@ impl X11Capture {
                 w.rect[2].clamp(1, u16::MAX as i32) as u16,
                 w.rect[3].clamp(1, u16::MAX as i32) as u16,
             );
-            let rgb = self
+            let image = self
                 .x
                 .image(pixmap, visual, w.offset[0] as i16, w.offset[1] as i16, cw, ch);
             let _ = self.x.conn.free_pixmap(pixmap);
-            let rgb = rgb?;
+            let raw = image?;
+            let rgb = pixels::to_rgb(&raw.data, raw.width, raw.height, raw.stride, raw.format)?;
             let clip = keep
                 .iter()
                 .map(|k| pixels::to_canvas(*k, plan.region, size))
@@ -530,7 +532,10 @@ impl X11Capture {
     pub fn grab_canvas(&mut self, display: u32, plan: &CapturePlan) -> Result<(Canvas, Option<TargetBinding>), String> {
         let bounds = self.display_bounds(display).ok_or("unknown display")?;
         match (plan.keep.is_some(), self.target) {
-            (false, _) => Ok((self.full(plan)?, None)),
+            (false, _) => {
+                let raw = self.full(plan)?;
+                Ok((raw.canvas(raw.full_rect())?, None))
+            }
             // Private mode: built only from the target's windows. Any failure
             // means no frame, never a fallback to the full screen.
             (true, Some(t)) => Ok((self.private(t, plan, bounds)?, Some(t))),
@@ -585,6 +590,12 @@ impl Capture for X11Capture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        // 仅整屏可直接编码根窗口。Private 始终经 Damage 校验、裁剪和黑底合成。
+        if plan.keep.is_none() {
+            self.display_bounds(display).ok_or("unknown display")?;
+            let raw = self.full(plan)?;
+            return raw.encode(raw.full_rect(), pixels::frame_width(), None);
+        }
         let (canvas, owner) = self.grab_canvas(display, plan)?;
         let canvas = canvas.fit_width(pixels::frame_width());
         Ok(Frame {

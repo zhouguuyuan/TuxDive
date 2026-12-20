@@ -181,7 +181,7 @@ fn client_payloads_fit_the_spec() {
     keys_fit(
         &s,
         "AXElements",
-        &AxElements {
+        &AxElements::<Vec<AxElement>> {
             table: "t1".into(),
             frame_seq: 1,
             frame: [10, 10],

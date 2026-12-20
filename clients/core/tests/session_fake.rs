@@ -258,7 +258,7 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 
 #[test]
 fn truncation_alone_replaces_the_table_in_both_directions() {
-    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    let (mut c, mut brain, h) = session_with_delta(Mode::DryRun, true, true);
     let row = button("Same", [10, 10, 80, 30], true);
     for (i, extra) in [0, 1, 0].into_iter().enumerate() {
         h.tree
@@ -319,6 +319,13 @@ fn sparse_element_changes_replace_only_existing_rows_on_the_wire() {
     assert!(update["elements"].is_null());
     assert_eq!(update["changes"].as_array().unwrap().len(), 1);
     assert_eq!(update["changes"][0]["title"], "After");
+    h.tree.borrow_mut()[2].enabled = false;
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let updated = brain.expect("ax.elements");
+    assert_eq!(updated["elements"][2]["enabled"], false);
+    assert!(updated.get("changes").is_none());
 }
 
 #[test]

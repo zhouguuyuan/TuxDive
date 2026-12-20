@@ -28,7 +28,7 @@ struct ObservedObject {
 }
 
 impl Snapshot {
-    fn refresh(&mut self, src: &mut dyn Source, paths: Vec<String>) -> Option<Vec<AxNode>> {
+    fn refresh(&mut self, src: &mut dyn Source, paths: Vec<String>) -> Option<()> {
         // 只允许上一轮确实可见、且在同一连接上唯一出现的对象。未知路径不可直接查询。
         let mut batch = Vec::with_capacity(paths.len());
         let mut positions = Vec::with_capacity(paths.len());
@@ -82,7 +82,7 @@ impl Snapshot {
             *old = node;
         }
         // 局部刷新不延长完整快照的有效期，也不消费读取期间到达的后续事件。
-        Some(self.roots.clone())
+        Some(())
     }
 }
 
@@ -155,14 +155,16 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         target: TargetBinding,
         region: [f64; 4],
         frame: [u32; 2],
-    ) -> Result<Option<Vec<AxNode>>, String> {
+    ) -> Result<Option<std::borrow::Cow<'_, [AxNode]>>, String> {
         self.last_target = None;
         let previous = self.snapshot.take();
         let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
         let [app] = apps.as_slice() else {
             self.src.stop_watching();
             return Ok(Some(
-                atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps).0,
+                atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps)
+                    .0
+                    .into(),
             ));
         };
         // 先清事件标记，遍历过程中发生的变化留给下一帧。漏报最多复用两秒。
@@ -180,9 +182,8 @@ impl<S: Source> Accessibility for AtspiAx<S> {
                     return Ok(None);
                 }
                 Changes::Objects(paths) => {
-                    if let Some(roots) = snapshot.refresh(&mut self.src, paths) {
-                        self.snapshot = Some(snapshot);
-                        return Ok(Some(roots));
+                    if snapshot.refresh(&mut self.src, paths).is_some() {
+                        return Ok(Some(self.snapshot.insert(snapshot).roots.as_slice().into()));
                     }
                 }
                 Changes::Full => {}
@@ -190,13 +191,16 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         }
         let since = Instant::now();
         let (roots, listed) = atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
-        self.snapshot = (!roots.is_empty() && listed.iter().all(|l| l.obj.bus == app.bus)).then(|| Snapshot {
+        if roots.is_empty() || listed.iter().any(|l| l.obj.bus != app.bus) {
+            return Ok(Some(roots.into()));
+        }
+        let snapshot = self.snapshot.insert(Snapshot {
             target,
             app: app.clone(),
             region,
             frame,
             since,
-            roots: roots.clone(),
+            roots,
             objects: listed
                 .into_iter()
                 .map(|l| ObservedObject {
@@ -206,7 +210,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
                 })
                 .collect(),
         });
-        Ok(Some(roots))
+        Ok(Some(snapshot.roots.as_slice().into()))
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
@@ -305,6 +309,8 @@ mod tests {
         ax.src.nodes.get_mut(&window).unwrap().0.extents = Some([120, 130, 260, 150]);
         ax.src.pending = Changes::Objects(vec!["/go".into(), "/w".into()]);
         let updated = ax.observe(t, r, f).unwrap().unwrap();
+        assert!(matches!(updated, std::borrow::Cow::Borrowed(_)));
+        let updated = updated.into_owned();
         assert_eq!(ax.src.info_reads, [go.clone(), window.clone()]);
         assert!(ax.src.text_reads.is_empty());
         assert_eq!(ax.snapshot.as_ref().unwrap().since, since);
@@ -324,7 +330,7 @@ mod tests {
         ax.src.info_reads.clear();
         ax.src.nodes.get_mut(&go).unwrap().0.role = atspi::ROLE_PASSWORD_TEXT;
         ax.src.pending = Changes::Objects(vec!["/go".into()]);
-        let safe = ax.observe(t, r, f).unwrap().unwrap();
+        let safe = ax.observe(t, r, f).unwrap().unwrap().into_owned();
         assert!(ax.src.info_reads.contains(&window));
         assert!(
             !element_table(&safe, t, f)
@@ -341,7 +347,7 @@ mod tests {
             ax.src.text_reads.clear();
             ax.src.nodes.get_mut(&window).unwrap().0.role = atspi::ROLE_PASSWORD_TEXT;
             ax.src.pending = Changes::Objects(paths);
-            let protected = ax.observe(t, r, f).unwrap().unwrap();
+            let protected = ax.observe(t, r, f).unwrap().unwrap().into_owned();
             assert!(!ax.src.info_reads.contains(&obj(":1.5", "/name")));
             assert!(ax.src.text_reads.is_empty());
             assert!(element_table(&protected, t, f).0.is_empty());

@@ -155,7 +155,7 @@ pub fn platform_of(client_name: &str) -> Option<&'static str> {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct Envelope {
+pub struct Envelope<D = Value> {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,7 +164,7 @@ pub struct Envelope {
     pub session: Option<String>,
     #[serde(default)]
     pub ts: f64,
-    pub data: Value,
+    pub data: D,
 }
 
 // ------------------------------------------------------------------ client -> brain
@@ -304,12 +304,12 @@ pub struct AxElement {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct AxElements {
+pub struct AxElements<Rows = Vec<AxElement>, Changes = Rows> {
     pub table: String,
     pub frame_seq: u32,
     pub frame: [u32; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub elements: Option<Vec<AxElement>>,
+    pub elements: Option<Rows>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -319,7 +319,7 @@ pub struct AxElements {
     pub base: Option<String>,
     /// Safe replacements for existing numbered elements; never adds or removes rows.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub changes: Option<Vec<AxElement>>,
+    pub changes: Option<Changes>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -491,7 +491,7 @@ pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl S
         id: Some(format!("evt_{id:016x}")),
         session: session.map(str::to_string),
         ts,
-        data: serde_json::to_value(data).expect("payload serializes"),
+        data,
     };
     serde_json::to_string(&env).expect("envelope serializes")
 }
@@ -499,6 +499,58 @@ pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "手动 release 基准：直接序列化与构建 JSON 中间树"]
+    fn table_encoding_cost() {
+        for count in [1, 43, 150] {
+            let rows: Vec<_> = (1..=count)
+                .map(|n| AxElement {
+                    n: Some(n),
+                    role: "button".into(),
+                    title: Some(format!("Save \"item {n}\" ✓")),
+                    x: 10,
+                    y: n as i64,
+                    w: 40,
+                    h: 20,
+                    ..Default::default()
+                })
+                .collect();
+            let data = AxElements::<_, &[AxElement]> {
+                table: "t2".into(),
+                frame_seq: 2,
+                frame: [1280, 720],
+                truncated: None,
+                unchanged: None,
+                elements: (count != 1).then_some(rows.as_slice()),
+                base: (count == 1).then(|| "t1".into()),
+                changes: (count == 1).then_some(rows.as_slice()),
+            };
+            let render = |direct| {
+                if direct {
+                    encode(ev::AX_ELEMENTS, Some("s"), 1., 2, &data)
+                } else {
+                    encode(ev::AX_ELEMENTS, Some("s"), 1., 2, &serde_json::to_value(&data).unwrap())
+                }
+            };
+            let decode = |direct| serde_json::from_str::<Envelope>(&render(direct)).unwrap();
+            assert_eq!(decode(false), decode(true));
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..31 {
+                for slot in [i % 2, 1 - i % 2] {
+                    let start = std::time::Instant::now();
+                    for _ in 0..100 {
+                        std::hint::black_box(render(slot == 1));
+                    }
+                    samples[slot].push(start.elapsed() / 100);
+                }
+            }
+            for (name, mut times) in ["value", "direct"].into_iter().zip(samples) {
+                times.sort_unstable();
+                println!("rows={count} {name} median={:?} p95={:?}", times[15], times[29]);
+            }
+        }
+    }
 
     #[test]
     fn modes_use_wire_names() {

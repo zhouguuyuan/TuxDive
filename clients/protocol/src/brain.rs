@@ -609,7 +609,7 @@ pub fn encode_brain(kind: &str, id: &str, session: &str, ts: f64, data: &impl Se
         id: Some(id.to_string()),
         session: Some(session.to_string()),
         ts,
-        data: serde_json::to_value(data).map_err(|e| e.to_string())?,
+        data,
     };
     serde_json::to_string(&env).map_err(|e| e.to_string())
 }

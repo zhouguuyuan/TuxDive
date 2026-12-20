@@ -178,6 +178,10 @@ impl ElementTable {
 /// whose centre lies inside the frame, at most MAX_ELEMENTS in the client's
 /// order. The error is Python's ValueError text.
 pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static str> {
+    parse_rows(data, "elements")
+}
+
+fn parse_rows(data: &Map<String, Value>, field: &str) -> Result<ElementTable, &'static str> {
     let table = match data.get("table") {
         Some(Value::String(t)) if (1..=64).contains(&len(t)) && is_printable(t) => t.clone(),
         _ => return Err("invalid element table id"),
@@ -193,7 +197,7 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
         },
         _ => return Err("invalid element table frame size"),
     };
-    let els = match data.get("elements").and_then(Value::as_array) {
+    let els = match data.get(field).and_then(Value::as_array) {
         Some(els) if els.len() <= MAX_WIRE_ELEMENTS => els,
         _ => return Err("invalid or oversized element list"),
     };
@@ -276,6 +280,9 @@ impl ElementStore {
     /// names still holds for a newer frame. A malformed table is refused
     /// and leaves the store as it was.
     pub fn receive(&mut self, data: &Map<String, Value>) -> Result<(), &'static str> {
+        if data.contains_key("unchanged") && (data.contains_key("changes") || data.contains_key("base")) {
+            return Err("invalid element table changes");
+        }
         if data.get("unchanged") == Some(&Value::Bool(true)) {
             if let Some(t) = &mut self.latest
                 && data.get("table").and_then(Value::as_str) == Some(t.table.as_str())
@@ -289,39 +296,43 @@ impl ElementStore {
             }
             return Ok(());
         }
-        if let Some(changes) = data.get("changes").and_then(Value::as_array) {
-            let mut updated = self.latest.clone().ok_or("invalid element table base")?;
-            if data.get("base").and_then(Value::as_str) != Some(updated.table.as_str())
-                || data.get("table").and_then(Value::as_str) == Some(updated.table.as_str())
+        if data.contains_key("changes") || data.contains_key("base") {
+            let current = self.latest.as_mut().ok_or("invalid element table base")?;
+            if data.get("base").and_then(Value::as_str) != Some(current.table.as_str())
+                || data.get("table").and_then(Value::as_str) == Some(current.table.as_str())
             {
                 return Err("invalid element table base");
             }
-            let mut patch = data.clone();
-            patch.insert("elements".into(), Value::Array(changes.clone()));
-            patch.remove("base");
-            patch.remove("changes");
-            let patch = parse_table(&patch)?;
-            if changes.is_empty()
-                || patch.elements.len() != changes.len()
-                || !patch.fits(updated.width, updated.height)
-                || patch.truncated != updated.truncated
+            let changes = data
+                .get("changes")
+                .and_then(Value::as_array)
+                .ok_or("invalid element table changes")?;
+            if changes.is_empty() || changes.len() > current.len() || data.contains_key("elements") {
+                return Err("invalid element table changes");
+            }
+            let patch = parse_rows(data, "changes")?;
+            if patch.elements.len() != changes.len()
+                || !patch.fits(current.width, current.height)
+                || patch.truncated != current.truncated
             {
                 return Err("invalid element table changes");
             }
-            updated.table = data
-                .get("table")
-                .and_then(Value::as_str)
-                .ok_or("invalid element table id")?
-                .into();
-            updated.frame_seq = patch.frame_seq;
-            updated.truncated |= patch.truncated;
-            for (n, element) in patch.elements {
-                let Some((_, current)) = updated.elements.iter_mut().find(|(id, _)| *id == n) else {
-                    return Err("invalid element table change number");
-                };
-                *current = element;
+            // 先定位所有行，最后一个编号无效时也不能留下部分更新。
+            let mut slots = Vec::with_capacity(changes.len());
+            for (n, _) in &patch.elements {
+                let slot = current
+                    .elements
+                    .iter()
+                    .position(|(id, _)| id == n)
+                    .ok_or("invalid element table change number")?;
+                slots.push(slot);
             }
-            self.put(updated);
+            for (slot, row) in slots.into_iter().zip(patch.elements) {
+                current.elements[slot] = row;
+            }
+            current.table = patch.table;
+            current.frame_seq = patch.frame_seq;
+            self.received += 1;
             return Ok(());
         }
         self.put(parse_table(data)?);
@@ -418,6 +429,24 @@ mod tests {
             }))),
             Err("invalid element table base")
         );
+    }
+
+    #[test]
+    fn invalid_last_row_leaves_the_whole_table_intact() {
+        let mut store = ElementStore::default();
+        let row = |n, x| json!({"n":n,"role":"button","x":x,"y":1,"w":2,"h":2});
+        let full = |table: &str, seq, x| {
+            obj(json!({"table":table,"frame_seq":seq,"frame":[100,100],"elements":[row(7,x),row(3,20)]}))
+        };
+        store.receive(&full("a", 1, 10)).unwrap();
+        let before = store.clone();
+        let mut delta =
+            obj(json!({"table":"b","base":"a","frame_seq":2,"frame":[100,100],"changes":[row(7,15),row(4,25)]}));
+        assert!(store.receive(&delta).is_err());
+        assert_eq!(store, before);
+        delta.insert("changes".into(), json!([row(7, 15)]));
+        store.receive(&delta).unwrap();
+        assert_eq!(store.latest, Some(parse_table(&full("b", 2, 15)).unwrap()));
     }
 
     #[test]

@@ -96,12 +96,11 @@ fn main() {
     }
 
     let mut ax = AtspiAx::new(src, Box::new(ProcProbe));
-    let observe = |ax: &mut AtspiAx<DbusSource>| ax.observe(target, region, frame).expect("观察失败");
-    assert!(observe(&mut ax).as_ref() == Some(&expected.0));
+    assert!(ax.observe(target, region, frame).unwrap().as_deref() == Some(expected.0.as_slice()));
     let mut hits = Vec::new();
     for _ in 0..repeats {
         let started = Instant::now();
-        let current = observe(&mut ax);
+        let current = ax.observe(target, region, frame).expect("观察失败");
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if let Some(tree) = current {
             assert!(tree == expected.0);
@@ -118,7 +117,7 @@ fn main() {
         if !ax.frame_pending().expect("合成窗口事件订阅失效") {
             continue;
         }
-        let changed = observe(&mut ax).is_some_and(|tree| {
+        let changed = ax.observe(target, region, frame).unwrap().is_some_and(|tree| {
             element_table(&tree, target, frame)
                 .0
                 .iter()
@@ -131,7 +130,7 @@ fn main() {
     }
     let change_seen_ms = started.elapsed().as_secs_f64() * 1000.0;
     let frame_count = repeats.min(5);
-    let (frame_updates, ax_elements_bytes) = frame_updates(ax, target, region, trigger.clone(), frame_count);
+    let (frame_updates, ax_elements_bytes, deltas) = frame_updates(ax, target, region, trigger.clone(), frame_count);
     let observer = AtspiAx::new(DbusSource::connect().expect("无障碍总线不可用"), Box::new(ProcProbe));
     let (changed_observe, changed_full) = changed_updates(
         observer,
@@ -150,7 +149,7 @@ fn main() {
             "full": timings(times), "hits": timings(hits),
             "change_seen_ms": change_seen_ms, "frame_updates_ms": frame_updates,
             "changed_observe": timings(changed_observe), "changed_full": timings(changed_full),
-            "ax_elements_bytes": ax_elements_bytes,
+            "ax_elements_bytes": ax_elements_bytes, "ax_deltas": deltas,
         })
     );
 }
@@ -205,11 +204,12 @@ fn changed_updates(
         for slot in [revision % 2, 1 - revision % 2] {
             let started = Instant::now();
             if slot == 0 {
-                trees[0] = ax
+                let observed = ax
                     .observe(target, region, frame)
                     .expect("变化观察失败")
                     .expect("未刷新变化树");
                 observed_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                trees[0] = observed.into_owned();
             } else {
                 trees[1] = read_tree(&mut ax.src, target, &ProcProbe, region, frame)
                     .expect("变化后的独立完整读取失败")
@@ -238,7 +238,7 @@ fn frame_updates(
     region: [f64; 4],
     trigger: String,
     count: usize,
-) -> (Vec<f64>, Vec<usize>) {
+) -> (Vec<f64>, Vec<usize>, usize) {
     use freefall_client_core::fakes::{self, FakeCapture};
     use freefall_client_core::privacy::{CaptureScope, WindowInfo};
     use freefall_client_core::protocol::{encode, ev};
@@ -269,7 +269,7 @@ fn frame_updates(
     };
     let (transport, mut peer) = mem_pair();
     let mut client = Client::new(cfg, transport, backends);
-    let created = json!({"session":"s_1", "brain":"fixture"});
+    let created = json!({"session":"s_1", "brain":"fixture", "capabilities":["ax.elements.delta"]});
     peer.send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0., 1, &created))
         .unwrap();
     client.start(Duration::from_secs(1)).unwrap();
@@ -278,6 +278,9 @@ fn frame_updates(
     let receiver = std::thread::spawn(move || {
         let mut times = Vec::new();
         let mut bytes = Vec::new();
+        let mut store = freefall_lines::elements::ElementStore::default();
+        let mut deltas = 0;
+        let mut offered = false;
         let mut started = Instant::now();
         for revision in 0..=count {
             let title = if revision == 0 {
@@ -290,11 +293,29 @@ fn frame_updates(
                 let msg = peer.recv(timeout).unwrap().expect("未在兜底刷新前收到更新表");
                 let Incoming::Text(text) = msg else { continue };
                 let msg: Value = serde_json::from_str(&text).unwrap();
-                if msg["type"] == ev::AX_ELEMENTS {
-                    let rows = msg["data"]["elements"]
+                if msg["type"] == ev::SESSION_CREATE {
+                    offered = msg["data"]["capabilities"]
                         .as_array()
-                        .or_else(|| msg["data"]["changes"].as_array());
-                    if rows.is_some_and(|rows| rows.iter().any(|row| row["title"] == title)) {
+                        .unwrap()
+                        .contains(&json!("ax.elements.delta"));
+                }
+                if msg["type"] == ev::AX_ELEMENTS {
+                    assert!(offered);
+                    let data = msg["data"].as_object().unwrap();
+                    store.receive(data).expect("Brain 拒绝元素表");
+                    deltas += usize::from(data.contains_key("changes"));
+                    let table = store.latest.as_ref().unwrap();
+                    assert!(
+                        !table
+                            .elements
+                            .iter()
+                            .any(|(_, row)| row.get("value").and_then(Value::as_str) == Some("bench-secret"))
+                    );
+                    if table
+                        .elements
+                        .iter()
+                        .any(|(_, row)| row.get("title").and_then(Value::as_str) == Some(&title))
+                    {
                         bytes.push(text.len());
                         break;
                     }
@@ -311,7 +332,7 @@ fn frame_updates(
         let done = json!({"task_id":1, "state":"done", "title":"bench"});
         peer.send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1., 2, &done))
             .unwrap();
-        (times, bytes)
+        (times, bytes, deltas)
     });
     let outcome = run_pending_task(&mut client, Duration::from_secs(7), |_| {});
     let result = receiver.join().unwrap();

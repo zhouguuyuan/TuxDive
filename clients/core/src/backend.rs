@@ -64,8 +64,8 @@ pub trait Accessibility {
         target: TargetBinding,
         region: [f64; 4],
         frame: [u32; 2],
-    ) -> Result<Option<Vec<AxNode>>, String> {
-        self.tree(target, region, frame).map(Some)
+    ) -> Result<Option<std::borrow::Cow<'_, [AxNode]>>, String> {
+        self.tree(target, region, frame).map(|tree| Some(tree.into()))
     }
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.

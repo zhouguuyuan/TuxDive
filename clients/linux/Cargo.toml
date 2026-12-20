@@ -45,3 +45,7 @@ tungstenite.workspace = true
 name = "tuxdive-session"
 path = "src/desktop.rs"
 required-features = ["pipewire"]
+
+[dev-dependencies]
+# 合成 GTK 基准使用实际 Brain 的元素表接收器。
+freefall-lines.workspace = true

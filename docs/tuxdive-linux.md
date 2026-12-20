@@ -133,7 +133,19 @@ Results on December 20, 2026 (Ryzen 7 7435H, synthetic GTK 3 forms, 20 paired up
 | Freefall `8fc22dd` | 13 / 43 | 56.45 / 84.91 | 2.00 / 14.26 | 28.2× |
 | Freefall `8fc22dd` | 6 / 22 | 33.38 / 46.96 | 1.91 / 7.78 | 17.5× |
 
-In the separate task-loop check, the first new label reached the in-memory receiver after 34.5 ms (13 rows) and 26.8 ms (6 rows). The fifth took 250.2 and 249.3 ms respectively under the existing rate limit. With the 13-row form, the six successive `ax.elements` JSON envelopes were **3256, 1122, 234, 234, 234, 234 bytes**: the initial full table was followed by sparse replacements rather than six full tables. These use a fixed JPEG. The client enables sparse tables only after the Brain echoes `ax.elements.delta` in `session.created`; older Brains continue to receive full `elements` tables. Neither test measures real screen capture, network, inference, action completion or Skydive. A button rename is a favorable case; rebuilding a form can require a full read.
+In the separate task-loop check, the first new label reached the in-memory receiver after 34.5 ms (13 rows) and 26.8 ms (6 rows). The fifth took 250.2 and 249.3 ms respectively under the existing rate limit. With the 13-row form, the six successive `ax.elements` JSON envelopes were **3255, 234, 1121, 234, 234, 234 bytes**: the initial full table was followed by sparse replacements rather than six full tables. The receiver was the Rust Brain `ElementStore`, so each update was parsed and merged before the new title was accepted; the synthetic password value was checked after every merge. These use a fixed JPEG. The client enables sparse tables only after the Brain echoes `ax.elements.delta` in `session.created`; older Brains continue to receive full `elements` tables. Neither test measures real screen capture, network, inference, action completion or Skydive. A button rename is a favorable case; rebuilding a form can require a full read.
+
+### Structured table encoding
+
+The Rust client and Brain encode typed element payloads directly into the JSON envelope instead of first materializing a `serde_json::Value` tree. `AxElements` can also borrow rows while encoding; the client moves the owned table into its bounded history only after sending. This changes neither the wire schema nor parsed JSON. On the same release build, the direct-versus-`Value` encoder benchmark measured median / p95 in nanoseconds as follows:
+
+| Rows | Via `Value` | Direct typed payload | Median speedup |
+|---:|---:|---:|---:|
+| 1 | 941 / 1,387 | 469 / 725 | 2.01× |
+| 43 | 21,964 / 23,403 | 4,952 / 6,015 | 4.44× |
+| 150 | 77,254 / 86,900 | 16,363 / 17,901 | 4.72× |
+
+The benchmark checks parsed envelope equality before timing. It measures JSON encoding only, not WebSocket transfer, Brain scheduling, model latency or end-to-end task completion. Rust Brain sparse-table merging also validates all replacement slots before changing the current table, so malformed late rows cannot leave a partial update.
 
 ### Early refresh for Private windows
 
@@ -193,7 +205,7 @@ The main gain is at 2× downscaling. Original-size encoding mainly saves memory;
 
 ### Shared Linux scaling path
 
-The RGB canvas used by X11 and the four-channel Wayland path now share fixed 2×2, 3×3 and 4×4 block sizes. Each output channel is the integer sum divided once by the block area. Incomplete edges are discarded. On x86-64 with SSSE3, the four-channel 2× path sums pairs in 16-bit lanes, with a scalar tail for the last complete block. Other CPUs use portable Rust. The fourth channel and row padding never contribute. This reuses [Rust's x86-64 intrinsics](https://doc.rust-lang.org/std/arch/x86_64/) instead of adding [libyuv](https://github.com/lemenkov/libyuv) (BSD-3-Clause), whose scaling API does not guarantee the required integer rounding. The [JPEG encoder](https://github.com/vstroebel/jpeg-encoder) and quality 70 are unchanged.
+The X11 private/cropped canvas and the four-channel Wayland path now share fixed 2×2, 3×3 and 4×4 block sizes. A full-screen X11 ZPixmap keeps its source stride and uses the same `RawFrame` direct JPEG/scaling path as PipeWire; private X11 composition and other crops retain the black-backed canvas path. Each output channel is the integer sum divided once by the block area. Incomplete edges are discarded. On x86-64 with SSSE3, the four-channel 2× path sums pairs in 16-bit lanes, with a scalar tail for the last complete block. Other CPUs use portable Rust. The fourth channel and row padding never contribute. This reuses [Rust's x86-64 intrinsics](https://doc.rust-lang.org/std/arch/x86_64/) instead of adding [libyuv](https://github.com/lemenkov/libyuv) (BSD-3-Clause), whose scaling API does not guarantee the required integer rounding. The [JPEG encoder](https://github.com/vstroebel/jpeg-encoder) and quality 70 are unchanged.
 
 From `clients/`, compare with the previous paths using synthetic data, without a desktop session:
 
@@ -219,6 +231,8 @@ The Wayland benchmark includes scaling and JPEG, comparing against the previous 
 | 1919×1079 crop → 959×539 | 23.84 / 27.15 | 8.82 / 11.01 |
 | 3840×2160 → 1280×720 | 46.90 / 56.90 | 16.98 / 21.51 |
 | 3840×2160 → 960×540 | 28.66 / 32.51 | 9.25 / 10.33 |
+
+A fresh release rerun on December 20, 2026, with the bounded row-striped scaler enabled, measured the 3840×2160 source reduction itself as follows (serial → striped, median / p95 in ms): RGB 2× **5.060 / 5.701 → 2.456 / 3.024**, RGB 3× **3.640 / 3.790 → 1.760 / 2.189**, BGRx 3× **4.657 / 5.117 → 2.382 / 2.765**, and BGRx 4× **3.715 / 4.719 → 1.982 / 2.487**. Each pair was checked for identical output first; the implementation uses at most four scoped workers and leaves small frames serial to avoid thread overhead. These are scaling-only measurements, not end-to-end task times.
 
 These are separate in-memory measurements, not additive savings or end-to-end task times. They exclude compositor delivery, network, inference and actions. To roll back, rebuild and reinstall the previous revision's Linux binaries; no settings or data migration is required.
 

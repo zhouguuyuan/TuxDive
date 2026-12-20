@@ -119,17 +119,27 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
-fn table_delta(previous: &[AxElement], next: &[AxElement]) -> Option<Vec<AxElement>> {
-    if previous.len() != next.len() || previous.iter().zip(next).any(|(old, new)| old.n != new.n) {
+fn table_delta<'a>(previous: &[AxElement], next: &'a [AxElement]) -> Option<Vec<&'a AxElement>> {
+    if previous.len() != next.len() {
         return None;
     }
-    let changes: Vec<_> = previous
-        .iter()
-        .zip(next)
-        .filter_map(|(old, new)| (old != new).then_some(new.clone()))
-        .collect();
-    // A patch is useful only while it is materially smaller than the full table.
-    (changes.len() * 2 < next.len()).then_some(changes)
+    let mut changes = Vec::new();
+    for (old, new) in previous.iter().zip(next) {
+        if old == new {
+            continue;
+        }
+        if (changes.len() + 1) * 2 >= next.len()
+            || old.n != new.n
+            || old.role != new.role
+            || old.enabled != new.enabled
+            || old.dialog != new.dialog
+            || old.id != new.id
+        {
+            return None;
+        }
+        changes.push(new);
+    }
+    Some(changes)
 }
 
 pub struct Client<T: Transport> {
@@ -283,7 +293,6 @@ impl<T: Transport> Client<T> {
             while Instant::now() < deadline {
                 let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
                 if let Some(BrainEvent::SessionCreated(c)) = event {
-                    self.handle(&BrainEvent::SessionCreated(c.clone()))?;
                     return Ok(c);
                 }
             }
@@ -386,7 +395,7 @@ impl<T: Transport> Client<T> {
         let tree = if self.cfg.mode.posts_nothing() {
             self.b.ax.observe(target, region, size)?
         } else {
-            Some(self.b.ax.live_frame(target, region, size)?)
+            Some(self.b.ax.live_frame(target, region, size)?.into())
         };
         let next = tree.map(|roots| privacy::element_table(&roots, target, size));
         if let Some((last_size, truncated)) = self.last_table
@@ -399,7 +408,7 @@ impl<T: Transport> Client<T> {
             let table = table.clone();
             return self.send(
                 ev::AX_ELEMENTS,
-                &AxElements {
+                &AxElements::<Vec<AxElement>> {
                     table,
                     frame_seq: seq,
                     frame: size,
@@ -421,19 +430,23 @@ impl<T: Transport> Client<T> {
             .flatten();
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        let stored = elements.clone();
-        let update = AxElements {
+        let mut update = AxElements {
             table,
             frame_seq: seq,
             frame: size,
-            elements: delta.is_none().then_some(elements),
+            elements: Some(elements.as_slice()),
             truncated: truncated.then_some(true),
             unchanged: None,
-            base: delta.as_ref().map(|(base, _)| base.clone()),
-            changes: delta.map(|(_, changes)| changes),
+            base: None,
+            changes: None,
         };
+        if let Some((base, changes)) = delta {
+            update.elements = None;
+            update.base = Some(base);
+            update.changes = Some(changes);
+        }
         self.send(ev::AX_ELEMENTS, &update)?;
-        self.tables.push_back((update.table, stored));
+        self.tables.push_back((update.table, elements));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
