@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#121218">
   <title>TuxDive — A desktop agent for Linux</title>
-  <meta name="description" content="Preview desktop tasks in a native GTK 4 workbench. Explore TuxDive’s Linux capture path, inspect the measurements and build it from source.">
+  <meta name="description" content="Try an interactive Linux desktop simulation. Write a note, find a file or add a to-do, then review every action. No installation or screen access required.">
   <link rel="canonical" href="https://zhouguuyuan.github.io/TuxDive/">
   <meta property="og:title" content="TuxDive — A desktop agent for Linux">
   <meta property="og:description" content="A native GTK 4 workbench with event-driven window updates and low-latency PipeWire capture.">
-  <meta property="og:image" content="https://zhouguuyuan.github.io/TuxDive/result.png">
+  <meta name="referrer" content="no-referrer">
   <link rel="icon" href="tuxdive.png">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -18,54 +18,94 @@
     <a class="brand" href="./"><img src="tuxdive.png" width="44" height="44" alt="">TuxDive</a>
     <nav aria-label="Project">
       <a href="#performance">Performance</a>
+      <a class="build" href="#install">Install</a>
       <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/docs/tuxdive-linux.md">Guide</a>
       <a href="https://github.com/zhouguuyuan/TuxDive">GitHub <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg></a>
     </nav>
   </header>
   <main>
-    <section class="hero" aria-labelledby="title">
-      <div class="intro wrap">
-        <h1 id="title">A desktop agent built for Linux.</h1>
-        <p>Choose a window and describe your task. Preview actions in a native GTK workbench without changing your desktop.</p>
-        <a class="primary" href="#install"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="m3 5 5 5-5 5m7 0h7"/></svg>Build from source</a>
+    <section class="intro wrap" aria-labelledby="title">
+      <h1 id="title">A desktop agent built for Linux.</h1>
+      <p>Edit an example and run it step by step.<br> The demo uses a simulated desktop in your browser.</p>
+      <noscript>Enable JavaScript to try the demo, or <a href="#install">build the GTK app</a> to run it locally.</noscript>
+    </section>
+    <section id="demo" class="wrap" aria-label="Interactive browser demo" hidden>
+      <div class="bar">
+        <div class="tabs" role="group" aria-label="Demo views">
+          <button id="work-tab" aria-pressed="true" aria-controls="work">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="3" width="19" height="18" rx="4"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>Workbench
+          </button>
+          <button id="history-tab" aria-pressed="false" aria-controls="history">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v5l3 2"/></svg>History
+          </button>
+        </div>
+        <span id="status" role="status">Ready</span>
       </div>
-      <div class="stage">
-        <svg class="ribbon" aria-hidden="true" viewBox="0 0 1600 920" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
-          <defs>
-            <linearGradient id="edge" x1="0" y1=".8" x2="1" y2=".2">
-              <stop stop-color="#50488f"/><stop offset=".16" stop-color="#c7bdff"/><stop offset=".5" stop-color="#484074"/><stop offset=".86" stop-color="#ddd6ff"/><stop offset="1" stop-color="#66619d"/>
-            </linearGradient>
-            <linearGradient id="fold" x2=".14" y2="1">
-              <stop stop-color="#7063be" stop-opacity=".65"/><stop offset=".29" stop-color="#25213f"/><stop offset=".71" stop-color="#433682"/><stop offset="1" stop-color="#a599e5" stop-opacity=".12"/>
-            </linearGradient>
-            <path id="arc" d="M-200 592C270 950 294 48 860 377S1480 166 1820 174"/>
-            <g id="strand"><use href="#arc"/><use href="#arc" y="7"/><use href="#arc" y="14"/><use href="#arc" y="21"/></g>
-          </defs>
-          <path fill="url(#fold)" d="M-200 592C270 950 294 48 860 377S1480 166 1820 174v290C1420 410 1120 840 720 596S160 956-200 830Z"/>
-          <g fill="none" stroke="url(#edge)">
-            <use href="#arc" stroke-width="2"/>
-            <use href="#strand" y="7" opacity=".59"/><use href="#strand" y="35" opacity=".41"/><use href="#strand" y="63" opacity=".26"/><use href="#strand" y="91" opacity=".16"/><use href="#strand" y="119" opacity=".09"/>
-          </g>
-        </svg>
-        <fieldset class="tour">
-          <legend class="sr">Select a workbench screenshot</legend>
-          <input class="sr" type="radio" name="view" id="task" checked><label for="task">Workbench</label>
-          <input class="sr" type="radio" name="view" id="result"><label for="result">Run log</label>
-          <input class="sr" type="radio" name="view" id="history"><label for="history">History</label>
-          <figure>
-            <a href="task.png"><img src="task.png" alt="Enlarge the GTK workbench with a task editor, dry run mode and a sharing target" width="1000" height="740" fetchpriority="high"></a>
-            <figcaption>Choose <b>Load example</b> to try a task without a model or a real screen.</figcaption>
-          </figure>
-          <figure>
-            <a href="result.png"><img src="result.png" alt="Enlarge the offline run log showing a reply and five successful command receipts" width="1000" height="740"></a>
-            <figcaption>Five simulated commands returned successfully. Nothing was posted.</figcaption>
-          </figure>
-          <figure>
-            <a href="history.png"><img src="history.png" alt="Enlarge a saved task with its original text, command counts and reply" width="1000" height="740"></a>
-            <figcaption>Search the last 100 tasks on this machine. Loading a task never runs it.</figcaption>
-          </figure>
-        </fieldset>
+      <div id="work">
+        <div class="workspace">
+          <form id="composer">
+            <label class="legend" for="scenario">Task</label>
+            <div class="picker">
+              <select id="scenario">
+                <option value="note">Write a note</option>
+                <option value="files">Find a file</option>
+                <option value="todo">Add a to-do</option>
+              </select>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+            </div>
+            <div class="field-head">
+              <label class="legend" for="draft" id="prompt">Note text</label>
+              <button type="button" id="reset">Reset example</button>
+            </div>
+            <textarea id="draft" rows="3" maxlength="180" autocomplete="off" spellcheck="false" required aria-describedby="hint"></textarea>
+            <div class="actions">
+              <button id="run" class="primary" type="submit"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3 17 10 5 17Z" fill="currentColor" stroke="none"/></svg>Run demo</button>
+              <button id="stop" class="stop" type="button" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>Stop</button>
+              <button id="skip" type="button" hidden>Skip to end</button>
+              <span id="keyhint"><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span>
+            </div>
+            <p id="hint">No screen access, model calls or uploads.</p>
+          </form>
+          <div id="desktop">
+            <svg class="weave" aria-hidden="true" viewBox="0 0 660 430" preserveAspectRatio="xMidYMid slice">
+              <defs>
+                <linearGradient id="silk" x1="0" y1="0" x2=".84" y2="1">
+                  <stop stop-color="#9c91e7"/><stop offset=".45" stop-color="#40357c"/><stop offset=".82" stop-color="#221c43"/><stop offset="1" stop-color="#65599f"/>
+                </linearGradient>
+                <path id="curve" d="M-40 380C150 290 5 43 374 111S641 50 746 -36"/>
+                <g id="pleat"><use href="#curve"/><use href="#curve" y="5"/><use href="#curve" y="10"/><use href="#curve" y="15"/></g>
+              </defs>
+              <path fill="url(#silk)" d="M-40 380C150 290 5 43 374 111S641 50 746 -36V500H-40Z"/>
+              <g fill="none" stroke="#ded6ff" stroke-width=".8">
+                <use href="#pleat" opacity=".75"/><use href="#pleat" y="20" opacity=".5"/><use href="#pleat" y="40" opacity=".35"/><use href="#pleat" y="60" opacity=".23"/><use href="#pleat" y="80" opacity=".12"/>
+              </g>
+            </svg>
+            <span class="screen-label"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>Simulated desktop</span>
+            <div id="screen">
+              <div class="window-head">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path id="app-icon"/></svg>
+                <strong id="app-name">Notes</strong>
+              </div>
+              <div id="canvas"></div>
+              <svg class="pointer" viewBox="0 0 30 36" aria-hidden="true"><path d="M3 2 26 20 15 21 9 31Z" fill="#191326" stroke="white" stroke-width="2.4" stroke-linejoin="round"/></svg>
+            </div>
+            <div id="activity" role="status" aria-live="polite"></div>
+          </div>
+        </div>
+        <details id="log" hidden>
+          <summary>Action log <span id="count"></span></summary>
+          <ol id="receipts"></ol>
+        </details>
       </div>
+      <section id="history" aria-label="Demo history" hidden>
+        <div class="tools">
+          <input type="search" id="search" placeholder="Search demo runs" aria-label="Search demo runs" autocomplete="off">
+          <button id="clear-history">Clear history</button>
+        </div>
+        <p class="note">The last 20 runs stay in this tab until you reload. Loading a task replaces the draft without running it.</p>
+        <ul id="runs"></ul>
+        <p id="empty"></p>
+      </section>
     </section>
     <section id="performance" class="wrap split">
       <div>
@@ -83,7 +123,7 @@
     </section>
     <section id="install" class="wrap split">
       <div>
-        <h2>Start with an offline demo.</h2>
+        <h2>Run the native app.</h2>
         <p>This source preview is for Linux x86_64. You’ll need a graphical session, Python 3.11+, stable Rust with Cargo, GTK 4, PyGObject and PipeWire development headers.</p>
         <a href="https://github.com/zhouguuyuan/TuxDive#build-on-linux">Install the Ubuntu dependencies</a>
       </div>
@@ -95,7 +135,7 @@ cd TuxDive
 make linux-app
 .venv/bin/tuxdive</code></pre>
         </div>
-        <p>The first build needs internet access. Once the workbench opens, select <strong>Load example</strong>. Check for <strong>Simulated screen</strong>, then press <kbd>Ctrl</kbd> + <kbd>Enter</kbd>.</p>
+        <p>The first build needs internet access. The GTK app has its own fixed offline script, separate from the browser examples above. Once the workbench opens, select <strong>Load example</strong>. Check for <strong>Simulated screen</strong>, then press <kbd>Ctrl</kbd> + <kbd>Enter</kbd>.</p>
         <details>
           <summary>Does a dry run share my screen?</summary>
           <p>It can. A dry run prevents input, not data transfer. Only the offline demo uses a simulated screen. Other modes require a local Orchestra gateway that can forward tasks and shared frames to paid remote models. Check the recipients and sharing scope first.</p>
@@ -108,25 +148,8 @@ make linux-app
     </section>
   </main>
   <footer class="wrap"><span>TuxDive is based on <a href="https://github.com/walidboulanouar/freefall">Freefall</a>.</span><a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/LICENSE">MIT license</a></footer>
-  <dialog aria-label="Workbench screenshot">
-    <form method="dialog"><button>Close</button></form>
-    <div class="zoom"><img alt=""></div>
-  </dialog>
+  <script src="demo.js"></script>
   <script>
-    const viewer = document.querySelector('dialog');
-    const image = viewer.querySelector('img');
-    if (viewer.showModal) {
-      for (const link of document.querySelectorAll('figure a')) {
-        link.addEventListener('click', event => {
-          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-          event.preventDefault();
-          image.src = link.href;
-          image.alt = link.querySelector('img').alt.replace(/^Enlarge /, '');
-          viewer.showModal();
-        });
-      }
-      viewer.addEventListener('click', event => { if (event.target === viewer) viewer.close(); });
-    }
     const copy = document.querySelector('.terminal button');
     const code = document.querySelector('code');
     if (navigator.clipboard) {

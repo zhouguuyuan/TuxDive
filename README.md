@@ -1,13 +1,17 @@
 <p align="center"><img src="docs/site/tuxdive.png" alt="" width="76"></p>
 <h1 align="center">TuxDive</h1>
 <p align="center"><strong>A desktop agent built for Linux.</strong><br>Describe a task, choose a window, and preview actions without changing your desktop.</p>
-<p align="center"><a href="https://zhouguuyuan.github.io/TuxDive/">Explore the workbench</a> · <a href="#build-on-linux">Build on Linux</a> · <a href="#performance">Performance</a> · <a href="docs/tuxdive-linux.md">Linux guide</a></p>
-
-[![TuxDive’s GTK workbench with a task editor, dry run selected and a choice of sharing targets](docs/site/task.png)](https://zhouguuyuan.github.io/TuxDive/)
+<p align="center"><a href="https://zhouguuyuan.github.io/TuxDive/#demo">Try the interactive demo</a> · <a href="#build-on-linux">Build on Linux</a> · <a href="#performance">Performance</a> · <a href="docs/tuxdive-linux.md">Linux guide</a></p>
 
 TuxDive specializes [Freefall](https://github.com/walidboulanouar/freefall) for Linux. Its GTK 4 workbench and Rust client use Linux accessibility events and native screen capture to shorten the wait between a window changing and the agent seeing it. Planning, decisions and safety checks follow upstream Freefall.
 
 **Source preview for Linux x86_64.** The default branch is `linux-python-adaptation`. Upstream Freefall packages do not include this workbench.
+
+## [Try the workbench in your browser](https://zhouguuyuan.github.io/TuxDive/#demo)
+
+Write a note, search a sample folder or add a to-do. Edit the example and select **Run demo** to watch a simulated pointer and follow the five steps in the action log. Press <kbd>Esc</kbd> to stop, or open **History** to load and edit a previous run.
+
+The browser demo is scripted, not a live agent. It never reads your desktop, calls a model or uploads your draft. Reload the page to clear the session. The [native GTK app](#build-on-linux) has its own offline demo and separate safety controls.
 
 ## Build on Linux
 
@@ -27,15 +31,11 @@ make linux-app
 
 The first build downloads dependencies, creates `.venv`, and builds the session bridge and capture helper. To add a per-user launcher, run `make linux-desktop` and keep this checkout in place. [Build help and removal instructions](docs/tuxdive-linux.md#build-and-run)
 
-## Try it without a model
+## Try the native app without a model
 
 1. Click **Load example** in the empty workbench. Check that **Offline demo** and **Simulated screen** appear.
 2. Click **Start task** or press <kbd>Ctrl</kbd> + <kbd>Enter</kbd>. The built-in script returns a reply and simulated command receipts. It needs no gateway, API key or screen access.
 3. Open **History** and expand the task. **Load** restores it to the editor without running it again.
-
-| Read the reply and command receipts | Reopen the task from local history |
-| --- | --- |
-| [![Completed offline demo in the run log](docs/site/result.png)](docs/site/result.png) | [![Expanded task with saved reply and receipt counts](docs/site/history.png)](docs/site/history.png) |
 
 Press <kbd>Enter</kbd> for a new line. With [local speech](docs/tuxdive-linux.md#local-speech) installed, dictate at the cursor or replace a selection, then undo the whole edit with <kbd>Ctrl</kbd> + <kbd>Z</kbd>. History keeps the last 100 tasks on this machine. Press <kbd>Ctrl</kbd> + <kbd>F</kbd> to search tasks, apps and replies, or combine a query with **Failed only**.
 

@@ -35,7 +35,7 @@ If compiling `libspa-sys` reports `ar: ... invalid choice: 'cq'`, use `type -a a
 
 ## GTK workbench
 
-![TuxDive dark workbench: task input, run mode, sharing target, and offline example](site/task.png)
+[Try the interactive browser demo](https://zhouguuyuan.github.io/TuxDive/#demo) to explore a simulated task without installing anything. The instructions below apply to the native GTK app.
 
 On first use, click **Load example**, then **Start task**. The offline demo displays only a “Simulated screen”; it does not share the screen or call a model. When switching to a real mode, the UI shows the previously entered goal again; verify the target and cost notice. Click the pixel count to the right of “New task” to adjust screenshot width.
 
