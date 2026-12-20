@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """在独立的 XDG 目录中操作真实 GTK 控件，不调用模型、录音或屏幕共享。"""
 
+import argparse
 import os
 from pathlib import Path
 import runpy
@@ -8,22 +9,94 @@ import tempfile
 from unittest.mock import Mock
 
 
-def check():
-    ui = runpy.run_path(str(Path(__file__).with_name("tuxdive.py")), run_name="tuxdive_check")
+def await_paint(GLib, window, name, content, ready=lambda: True, seconds=5):
+    clock = window.get_frame_clock()
+    loop = GLib.MainLoop()
+    frame = clock.get_frame_counter()
+    painted = False
+
+    def after_paint(current):
+        nonlocal painted
+        if current.get_frame_counter() <= frame or not ready():
+            return
+        if content.get_mapped() and content.get_width() and content.get_height():
+            painted = True
+            loop.quit()
+
+    # Wayland 下被遮挡的窗口可能停止获得帧。定时器只用于报错，不作为绘制成功的依据。
+    signal = clock.connect_after("after-paint", after_paint)
+    timeout = GLib.timeout_add_seconds(seconds, loop.quit)
+    window.queue_draw()
+    loop.run()
+    clock.disconnect(signal)
+    if not painted:
+        raise TimeoutError(
+            f"{name} 未完成绘制：帧 {frame} → {clock.get_frame_counter()}，"
+            f"控件 {content.get_width()}×{content.get_height()}。请保持测试窗口可见。"
+        )
+    GLib.source_remove(timeout)
+
+
+def preview(ui, window, directory):
+    """只渲染隔离窗口；不读取显示器或其他窗口。"""
+    Gtk, GLib = ui["Gtk"], ui["GLib"]
+    directory.mkdir()
+
+    def capture(name, content, ready=lambda: True, seconds=5):
+        await_paint(GLib, window, name, content, ready, seconds)
+        shot = Gtk.Snapshot.new()
+        image = Gtk.WidgetPaintable.new(window)
+        image.snapshot(shot, window.get_width(), window.get_height())
+        node = shot.to_node()
+        if node is None:
+            raise RuntimeError(f"{name} 已分配尺寸但 GTK 没有返回渲染节点")
+        path = directory / f"{name}.png"
+        if not window.get_renderer().render_texture(node, None).save_to_png(str(path)):
+            raise OSError(f"无法写入 {path}")
+        print(path)
+
+    capture("task", window.task_entry)
+    window.demo.emit("clicked")
+    if window.current_settings()["mode"] != "demo" or window.job:
+        raise RuntimeError("未进入离线演示，已取消预览")
+    window.start.emit("clicked")
+    capture("result", window.logview, lambda: window.job is None, seconds=30)
+    if not window.verified or not window.saw_reply or window.state.get_text() != "已结束":
+        raise RuntimeError("离线会话未通过验证，请检查 result.png 中的运行记录")
+    window.nav["history"].emit("clicked")
+    expander = window.history_box.get_row_at_index(0).get_child().get_first_child()
+    expander.set_expanded(True)
+    result = expander.get_child().get_last_child()
+    assert result.get_text() == "\n\n".join(ui["load_history"]()[0]["reply"])
+    capture("history", result)
+
+
+def check(directory=None):
+    script = Path(__file__).resolve()
+    entry = script.parents[1] / ".venv/bin/tuxdive" if directory else script.with_name("tuxdive.py")
+    if not entry.is_file():
+        raise FileNotFoundError(f"找不到 {entry}，请先执行 make linux-app")
+    ui = runpy.run_path(str(entry), run_name="tuxdive_check")
     Gtk, Gdk, GLib = ui["Gtk"], ui["Gdk"], ui["GLib"]
     app = Gtk.Application()
     app.register()
     ui["install_theme"]()
+    if directory:
+        # 只在导图进程内关闭动画，避免截到按钮状态切换的中间帧。
+        Gtk.Settings.get_default().props.gtk_enable_animations = False
     window = ui["Window"](app, False)
+    if directory:
+        try:
+            preview(ui, window, directory)
+        finally:
+            if window.job:
+                window.job.cancel()
+            window.destroy()
+        return
     window.launch = Mock()
 
-    def settle():
-        loop = GLib.MainLoop()
-        GLib.timeout_add(200, loop.quit)
-        loop.run()
-
     try:
-        settle()
+        await_paint(GLib, window, "工作台", window.task_entry)
         window.nav["history"].emit("clicked")
         assert window.history_empty.get_visible() and not window.clear_log.get_sensitive()
         assert window.current_settings() == ui["DEFAULT_SETTINGS"]
@@ -34,12 +107,12 @@ def check():
         assert not window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
         window.nav["task"].emit("clicked")
         window.set_default_size(650, 610)
-        settle()
+        await_paint(GLib, window, "窄窗", window.sidebar, lambda: window.sidebar.get_width() < 100)
         assert window.compact and window.sidebar.get_width() < 100
         view = window.stack.get_visible_child()
         assert view.get_hadjustment().get_upper() <= view.get_hadjustment().get_page_size()
         window.resolution.popup()
-        settle()
+        await_paint(GLib, window, "宽度弹窗", window.width)
         window.width.set_value(960)
         window.resolution.popdown()
         assert window.resolution.get_label() == "960 px" and ui["load_settings"]()["width"] == 960
@@ -60,17 +133,36 @@ def check():
         sample = {"task": "示例任务", "target": "示例应用", "mode": "guide", "reply": ["<b>原文</b>", "第二条"]}
         window.history = [sample] + [{"task": f"旧任务 {i}"} for i in range(1, ui["HISTORY_LIMIT"])]
         window.render_history()
-        assert window.history_box.get_first_child() is None
+        assert window.history_box.get_row_at_index(0) is None
         window.nav["history"].emit("clicked")
-        line = window.history_box.get_row_at_index(0).get_child()
+        assert window.on_key(None, Gdk.KEY_f, 0, Gdk.ModifierType.CONTROL_MASK)
+        first = window.history_box.get_row_at_index(0)
+        second = window.history_box.get_row_at_index(1)
+        line = first.get_child()
         expander = line.get_first_child()
         assert expander.get_child() is None
         expander.set_expanded(True)
         result = expander.get_child().get_last_child()
         assert result.get_text() == "<b>原文</b>\n\n第二条" and result.get_selectable()
+        for term, show_first, show_second in (
+            (" 第二条 ", True, False), ("示例应用", True, False), ("旧任务 1", False, True), ("未命中", False, False)
+        ):
+            window.history_search.set_text(term)
+            window.history_search.emit("search-changed")
+            assert first.get_child_visible() == show_first and second.get_child_visible() == show_second
+            assert not window.clear_all.get_sensitive()
+        window.history_search.emit("stop-search")
+        assert not window.history_search.get_text() and window.clear_all.get_sensitive()
+        assert first.get_child_visible() and second.get_child_visible() and expander.get_expanded()
         expander.set_expanded(False)
         assert expander.get_child() is None
         assert window.stack.get_visible_child_name() == "history" and window.task_entry.get_text() == request["text"]
+        window.history_search.set_text("旧任务 1")
+        await_paint(GLib, window, "历史筛选", second, lambda: not first.get_child_visible())
+        second.get_child().get_first_child().get_next_sibling().emit("clicked")
+        assert window.task_entry.get_text() == "旧任务 1"
+        window.nav["history"].emit("clicked")
+        window.history_search.set_text("")
         expander.get_next_sibling().emit("clicked")
         assert window.nav["task"].get_active() and window.task_entry.get_text() == "示例任务"
         assert window.target.get_text() == "示例应用" and window.current_settings()["mode"] == "guide"
@@ -85,6 +177,7 @@ def check():
         window.job = job
         window.controls_sensitive(False)
         assert not window.mic.get_sensitive() and not window.start.get_sensitive()
+
         def visible_log():
             return window.buffer.get_text(*window.buffer.get_bounds(), False)
 
@@ -116,16 +209,20 @@ def check():
         saved = ui["load_history"]()
         assert saved == window.history and len(saved) == ui["HISTORY_LIMIT"]
         assert saved[1] == sample and saved[-1]["task"] == f"旧任务 {ui['HISTORY_LIMIT'] - 2}"
-        settle()
         adj = window.logview.get_vadjustment()
+
+        def at_bottom():
+            return adj.get_upper() - adj.get_page_size() - adj.get_value() < 2
+
+        await_paint(GLib, window, "显示日志", window.logview, at_bottom)
         for index in range(50):
             window.log(f"记录 {index}")
-        settle()
+        await_paint(GLib, window, "追加记录", window.logview, at_bottom)
         assert adj.get_upper() - adj.get_page_size() > 100
         assert adj.get_upper() - adj.get_page_size() - adj.get_value() < 2
         adj.set_value(55)
         window.log("追加一行")
-        settle()
+        await_paint(GLib, window, "保留阅读位置", window.logview)
         assert abs(adj.get_value() - 55) < 2
         window.clear_log.emit("clicked")
         assert not window.details.get_visible() and not visible_log()
@@ -141,7 +238,11 @@ def check():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preview", type=Path, metavar="新目录", help="运行安装版离线演示并导出工作台、结果和历史页")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         os.environ.update(XDG_CONFIG_HOME=temp + "/config", XDG_DATA_HOME=temp + "/data")
-        check()
-    print("GTK 工作台、导航、离线示例、历史、设置与授权检查通过。")
+        check(args.preview)
+    if not args.preview:
+        print("GTK 工作台、导航、离线示例、历史、设置与授权检查通过。")

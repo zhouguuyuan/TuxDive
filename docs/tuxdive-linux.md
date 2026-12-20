@@ -41,6 +41,10 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 
 在图形桌面中运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py`，用临时配置检查导航、设置、历史载入、快捷键、日志跟随和授权默认拒绝。用 `.venv/bin/tuxdive --self-test` 检查安装后的离线会话，不写入日常设置或历史。可在命令前加 `GTK_THEME=Adwaita`、`GTK_THEME=Adwaita:dark` 或 `GTK_THEME=HighContrast` 复测主题。
 
+历史页按 `Ctrl+F` 搜索本机任务、应用名或已保存的回复，英文不区分大小写。筛选保留展开状态，**清空历史** 在筛选期间不可用。没有任务运行时，搜索框中的 `Esc` 清除搜索；运行时优先停止任务。
+
+要查看安装版的真实窗口，执行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview /tmp/tuxdive-preview`，指定一个尚不存在的目录。命令使用临时配置和历史运行一次离线演示，输出 `task.png`、`result.png` 和展开回复的 `history.png`。只渲染本次创建的 GTK 窗口，不截取桌面。保持窗口可见；Wayland 可能暂停被遮挡窗口的绘制。脚本根据 [GDK 帧时钟](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) 和控件尺寸判断绘制是否完成，超时会报告阶段和帧号。
+
 `make linux-app` 将主题和插画装入 `.venv/share/tuxdive/`。`make linux-desktop` 在 `${XDG_DATA_HOME:-~/.local/share}` 下安装 `applications/io.github.tuxdive.Desktop.desktop` 和 `icons/hicolor/{scalable,symbolic}/apps/` 中同名的彩色及 `-symbolic` 图标。移除这三个文件即可撤销桌面入口，不影响设置和历史。旧版 `tuxdive.desktop` 不会被自动删除。
 
 布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。企鹅应用图标和水下插画为项目原创 SVG，参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)。

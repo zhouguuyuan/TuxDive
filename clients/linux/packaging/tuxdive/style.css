@@ -68,7 +68,10 @@
   text-shadow: none;
 }
 .tuxdive .page button:not(.flat):hover { background: @wash; color: @accent; }
-.tuxdive .page entry:focus-within { border-color: @accent; }
+.tuxdive .page searchentry { min-height: 32px; border: 1px solid @edge; border-radius: 10px; background: @paper; color: @ink; padding: 3px 10px; }
+.tuxdive .page searchentry placeholder { color: @muted; opacity: 1; }
+.tuxdive .page entry:focus-within, .tuxdive .page searchentry:focus-within { border-color: @accent; }
+.tuxdive list.entries .blank { margin: 36px 16px; }
 .tuxdive .page entry.command { font-size: 18px; min-height: 56px; padding: 0 2px; background: none; border: none; outline: none; }
 .tuxdive .page entry placeholder { color: @muted; opacity: 1; }
 .tuxdive .page .primary:not(.flat), .tuxdive .page .primary:not(.flat):hover {

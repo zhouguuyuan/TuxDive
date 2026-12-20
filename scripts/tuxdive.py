@@ -436,6 +436,8 @@ class Window(Gtk.ApplicationWindow):
         self.render_history()
         self.present()
         self.key = Gtk.EventControllerKey()
+        # 运行期间 Esc 必须先到达停止操作，不能被搜索框用来清空查询。
+        self.key.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         self.key.connect("key-pressed", self.on_key)
         self.add_controller(self.key)
         if test:
@@ -568,10 +570,11 @@ class Window(Gtk.ApplicationWindow):
             nonlocal bottom, pending
             if not adj.get_page_size():
                 return
-            if not pending and adj.get_value() >= bottom - 2:
+            new_bottom = max(0, adj.get_upper() - adj.get_page_size())
+            if new_bottom > bottom and not pending and adj.get_value() >= bottom - 2:
                 pending = True
                 GLib.idle_add(scroll_after_layout, adj)
-            bottom = max(0, adj.get_upper() - adj.get_page_size())
+            bottom = new_bottom
 
         self.logview.get_vadjustment().connect("changed", follow_log)
 
@@ -599,12 +602,20 @@ class Window(Gtk.ApplicationWindow):
 
     def history_tab(self):
         box = page("历史记录", f"仅在本机保留最近 {HISTORY_LIMIT} 条任务。展开查看结果，载入后不会自动运行。")
-        bar = section("最近的任务", "document-open-recent")
+        bar = row()
+        self.history_search = Gtk.SearchEntry(hexpand=True, placeholder_text="搜索任务、应用或回复")
+        self.history_search.set_tooltip_text("搜索本机历史记录 (Ctrl+F)")
+        self.history_search.update_property([Gtk.AccessibleProperty.LABEL], ["搜索本机历史记录"])
+        self.history_search.connect("search-changed", self.filter_history)
+        self.history_search.connect("stop-search", lambda entry: entry.set_text(""))
+        bar.append(self.history_search)
         bar.append(button("刷新", lambda _: self.refresh_history(), "view-refresh", "flat"))
-        bar.append(button("清空历史", self.clear_history, "user-trash", "flat", "remove"))
+        self.clear_all = button("清空历史", self.clear_history, "user-trash", "flat", "remove")
+        bar.append(self.clear_all)
         box.append(bar)
         self.history_box = style(Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE), "entries")
         self.history_box.set_valign(Gtk.Align.START)
+        self.history_box.set_placeholder(empty_state("system-search", "没有匹配的记录", "换个关键词或清除搜索条件。"))
         self.history_empty = empty_state("document-open-recent", "还没有历史记录", "运行过的任务会保存在这里。")
         box.append(self.history_empty)
         box.append(self.history_box)
@@ -756,10 +767,14 @@ class Window(Gtk.ApplicationWindow):
         self.history_dirty = self.stack.get_visible_child_name() != "history"
         if self.history_dirty:
             return
-        while child := self.history_box.get_first_child():
+        while child := self.history_box.get_row_at_index(0):
             self.history_box.remove(child)
+        if not self.history:
+            self.history_search.set_text("")
         self.history_empty.set_visible(not self.history)
         self.history_box.set_visible(bool(self.history))
+        self.history_search.set_sensitive(bool(self.history))
+        self.filter_history(self.history_search)
         for index, item in enumerate(self.history):
             line = row(12)
             details = column(5)
@@ -780,14 +795,32 @@ class Window(Gtk.ApplicationWindow):
                 line.append(action)
             self.history_box.append(line)
 
+    def filter_history(self, entry):
+        if self.history_dirty:
+            return
+        query = entry.get_text().strip().casefold()
+        self.clear_all.set_sensitive(bool(self.history) and not query)
+        self.clear_all.set_tooltip_text("先清除搜索条件，再清空全部历史" if query else "清空全部本机历史")
+
+        def matches(record):
+            # GTK 只改变行的可见性，索引始终对应原始历史，不重建控件或丢失展开状态。
+            item = self.history[record.get_index()]
+            fields = (item["task"], item.get("target", ""), *self.history_replies(item))
+            return any(query in text.casefold() for text in fields if isinstance(text, str))
+
+        self.history_box.set_filter_func(matches if query else None)
+
     @staticmethod
-    def history_details(expander, _prop, item):
+    def history_replies(item):
+        replies = item.get("reply")
+        return [s for s in replies if isinstance(s, str) and s.strip()] if isinstance(replies, list) else []
+
+    def history_details(self, expander, _prop, item):
         # 只为展开的记录排版长回复，所有内容均以可复制的纯文本呈现。
         if not expander.get_expanded():
             expander.set_child(None)
             return
-        replies = item.get("reply")
-        lines = [s for s in replies if isinstance(s, str) and s.strip()] if isinstance(replies, list) else []
+        lines = self.history_replies(item)
         result = style(column(7), "history-result")
         for heading, text in (
             ("任务", item["task"]),
@@ -836,7 +869,7 @@ class Window(Gtk.ApplicationWindow):
         dialog.present()
 
     def clear_history(self, _):
-        if not self.history:
+        if not self.history or self.history_search.get_text().strip():
             return
         self.confirm("清空全部历史记录？", "只删除本机保存的运行记录，不可恢复。", self.do_clear_history)
 
@@ -980,9 +1013,6 @@ class Window(Gtk.ApplicationWindow):
             return
         self.job = Job(self)
         self.job.meta = meta
-        # 从输入框用快捷键启动时，先移交焦点再禁用编辑，避免 GtkText 丢失焦点退出事件。
-        if self.stack.get_visible_child_name() == "task":
-            self.logview.grab_focus()
         self.controls_sensitive(False)
         self.stop.set_sensitive(True)
         self.state.set_text("运行中")
@@ -991,6 +1021,9 @@ class Window(Gtk.ApplicationWindow):
         threading.Thread(target=self.job.run, args=(request,), daemon=True).start()
 
     def controls_sensitive(self, on):
+        # 从输入框用快捷键启动时，先移交焦点再禁用编辑，避免 GtkText 丢失焦点退出事件。
+        if not on and self.stack.get_visible_child_name() == "task":
+            self.logview.grab_focus()
         for control in (self.start, self.mode, self.mic, self.demo, self.resolution, self.task_entry,
                         self.history_box, self.voice_controls, self.reset, self.check):
             control.set_sensitive(on)
@@ -1168,6 +1201,10 @@ class Window(Gtk.ApplicationWindow):
     def on_key(self, _controller, keyval, _keycode, state):
         if keyval == Gdk.KEY_Escape and self.job:
             self.cancel()
+            return True
+        if (self.stack.get_visible_child_name() == "history" and self.history_search.get_sensitive()
+                and keyval == Gdk.KEY_f and state & Gdk.ModifierType.CONTROL_MASK):
+            self.history_search.grab_focus()
             return True
         if (self.stack.get_visible_child_name() == "task" and not self.job and not self.dialog
                 and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK):
