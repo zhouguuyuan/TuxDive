@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>TuxDive</title>
+  <defs>
+    <linearGradient id="sea" x2=".32" y2="1"><stop stop-color="#50e6db"/><stop offset=".51" stop-color="#168fe5"/><stop offset="1" stop-color="#3156ce"/></linearGradient>
+    <linearGradient id="feather" x2=".8" y2="1"><stop stop-color="#204170"/><stop offset="1" stop-color="#071739"/></linearGradient>
+    <linearGradient id="ice" x2=".55" y2="1"><stop stop-color="white"/><stop offset=".7" stop-color="#eefbff"/><stop offset="1" stop-color="#9addff"/></linearGradient>
+  </defs>
+  <rect x="8" y="11" width="112" height="112" rx="31" fill="#143592"/>
+  <rect x="8" y="6" width="112" height="112" rx="31" fill="url(#sea)"/>
+  <path d="M10 48Q23 13 69 7H39Q8 7 9 39Z" fill="#fff" opacity=".32"/>
+  <path d="M10 87Q42 132 106 82Q76 116 41 115Q14 112 10 87Z" fill="#68eeff" opacity=".42"/>
+  <g transform="rotate(30 61 64)">
+    <path d="M36 58Q14 55 12 44Q28 42 42 50M40 61Q23 75 16 68Q21 57 34 56" fill="#ffac45" stroke="#ffac45" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M62 40Q46 11 25 21Q29 38 44 48" fill="#123059"/>
+    <path d="M16 56Q24 54 33 47Q60 25 85 34C112 44 108 80 88 89Q58 102 26 66Z" fill="url(#feather)"/>
+    <path d="M28 67Q54 83 71 58C77 42 100 47 100 63C104 88 80 96 60 89Q41 84 28 67Z" fill="url(#ice)"/>
+    <path d="M70 64C62 53 25 84 31 96Q55 94 70 64Z" fill="#10264c"/>
+    <path d="M32 94Q51 85 66 62Q47 64 32 94Z" fill="#244574"/>
+    <circle cx="87" cy="59" r="5" fill="#091d41"/><circle cx="88" cy="57" r="1.6" fill="#fff"/>
+    <path d="M98 61Q108 60 116 66L99 73Q94 68 98 61" fill="#ffad36"/><path d="M99 69L116 66L99 73Z" fill="#ff7b24"/>
+  </g>
+  <g fill="#caffff"><circle cx="98" cy="28" r="7"/><circle cx="84" cy="39" r="3"/><circle cx="106" cy="47" r="3.5"/></g>
+</svg>

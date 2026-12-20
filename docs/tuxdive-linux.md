@@ -31,7 +31,19 @@ On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLI
 .venv/bin/python -I -m freefall.desktop status   # local gateway/speech diagnostics, sends nothing
 ```
 
-## Front end tabs
+## GTK 任务工作台
+
+![TuxDive 深色主题：任务输入、共享目标与运行记录](assets/tuxdive-workbench.png)
+
+首次使用，点 **填入离线示例**，再点 **开始任务**。示例不会共享屏幕或调用模型。真实模式下请先检查共享目标和费用提示；点击右侧的像素数可调整截图宽度。工作台中按 `Ctrl+Enter` 开始，窗口内按 `Esc` 或点击顶栏的 **停止** 取消。窄窗或矮窗中，侧栏会折叠成图标，悬停可查看名称。
+
+在图形桌面中运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py`，用临时配置检查导航、设置、历史载入、快捷键和授权默认拒绝。用 `.venv/bin/tuxdive --self-test` 检查安装后的离线会话，不写入日常设置或历史。可在命令前加 `GTK_THEME=Adwaita`、`GTK_THEME=Adwaita:dark` 或 `GTK_THEME=HighContrast` 复测主题。
+
+`make linux-app` 将主题和插画装入 `.venv/share/tuxdive/`。`make linux-desktop` 在 `${XDG_DATA_HOME:-~/.local/share}` 下安装 `applications/io.github.tuxdive.Desktop.desktop` 和 `icons/hicolor/{scalable,symbolic}/apps/` 中同名的彩色及 `-symbolic` 图标。移除这三个文件即可撤销桌面入口，不影响设置和历史。旧版 `tuxdive.desktop` 不会被自动删除。
+
+布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。企鹅应用图标和水下插画为项目原创 SVG，参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)。
+
+### 侧栏页面
 
 - **Task**: pick dry-run, guide, background or the offline demo; width and optional target app/pid; live log; share and per-action confirmation prompts; stop by button, Esc or the session stop shortcut.
 - **History**: last 100 task results stored in `${XDG_DATA_HOME:-~/.local/share}/tuxdive/history.json`; reload fills the task form, delete/clear are local.

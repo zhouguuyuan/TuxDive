@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="330" viewBox="0 0 200 330">
+  <defs>
+    <linearGradient id="water" x2="0" y2="1"><stop stop-color="#153e69" stop-opacity="0"/><stop offset=".68" stop-color="#146091"/><stop offset="1" stop-color="#075678"/></linearGradient>
+    <linearGradient id="light" x2="0" y2="1"><stop stop-color="#8af7f2" stop-opacity="0"/><stop offset=".6" stop-color="#8af7f2" stop-opacity=".14"/><stop offset="1" stop-color="#8af7f2" stop-opacity="0"/></linearGradient>
+    <linearGradient id="wing" x2="1" y2="1"><stop stop-color="#23426d"/><stop offset="1" stop-color="#061937"/></linearGradient>
+    <linearGradient id="belly" x2=".2" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#99e3ff"/></linearGradient>
+    <path id="fish" d="M0 0Q7 -6 15 0Q7 6 0 0L-4 3L-4 -3Z"/>
+    <path id="leaf" d="M0 0Q-11 -25 -2 -50T0 -94Q20 -75 9 -46T0 0Z"/>
+  </defs>
+  <path fill="url(#water)" d="M0 0H200V330H0Z"/>
+  <path fill="url(#light)" d="M133 0L12 267L86 267L169 0ZM183 0L105 234L142 234L194 0ZM84 0L0 145V204L111 0Z"/>
+  <g fill="none" stroke="#7cedfc" stroke-width="1.6" opacity=".74">
+    <circle cx="47" cy="46" r="5"/><circle cx="66" cy="80" r="3"/><circle cx="80" cy="59" r="2"/><circle cx="144" cy="112" r="5.5"/><circle cx="154" cy="84" r="3"/><circle cx="129" cy="92" r="2"/><circle cx="144" cy="194" r="2"/><circle cx="68" cy="210" r="4"/>
+    <path d="M34 79Q13 150 78 192M23 111Q21 147 47 170" stroke-linecap="round" opacity=".45"/>
+  </g>
+  <g transform="translate(43 62) rotate(34 60 70)">
+    <path d="M31 63Q3 57 5 48Q15 44 33 53M35 62Q9 76 8 68Q12 59 28 58" fill="#ffb74d"/>
+    <path d="M63 42Q43 3 17 17Q19 34 44 55" fill="#0c2349"/>
+    <path d="M15 58Q24 56 35 47Q66 25 90 37C118 51 109 86 87 92Q50 100 25 66Z" fill="url(#wing)"/>
+    <path d="M31 70Q58 83 76 59C85 42 103 52 104 67Q104 94 74 93Q46 89 31 70Z" fill="url(#belly)"/>
+    <path d="M73 64C59 56 22 91 29 105Q59 99 73 64Z" fill="url(#wing)"/>
+    <path d="M32 99Q44 77 67 64Q42 71 32 99" fill="#3887bd"/>
+    <circle cx="92" cy="62" r="4.2" fill="#0b2343"/><circle cx="93" cy="60.5" r="1.4" fill="white"/>
+    <path d="M103 64Q112 62 122 69L103 76Q98 73 103 64" fill="#ffc05c"/><path d="M102 73L122 69L103 76Z" fill="#ff8442"/>
+  </g>
+  <g fill="#65dbdf" opacity=".7"><use href="#fish" transform="translate(100 235) scale(.8)"/><use href="#fish" transform="translate(70 248) scale(.6)"/><use href="#fish" transform="translate(131 241) scale(.48)"/><use href="#fish" transform="translate(88 260) scale(.5)"/></g>
+  <path d="M0 254Q56 274 102 289T200 266V330H0Z" fill="#0e486d"/>
+  <g fill="#187e91"><use href="#leaf" transform="translate(10 305) rotate(14)"/><use href="#leaf" transform="translate(188 329) rotate(-20)"/><use href="#leaf" transform="translate(175 324) rotate(6) scale(.9)"/></g>
+  <path d="M0 302Q32 292 85 311Q136 268 200 281V330H0Z" fill="#0a3356"/>
+  <g fill="#0c596d"><use href="#leaf" transform="translate(12 346) rotate(26) scale(.94)"/><use href="#leaf" transform="translate(39 334) rotate(-16) scale(.75)"/><use href="#leaf" transform="translate(201 333) rotate(-29) scale(.7)"/></g>
+  <path d="M0 277Q40 276 89 305T200 301V330H0Z" fill="#0b223f"/>
+  <g fill="#4bafba"><circle cx="73" cy="314" r="2"/><circle cx="31" cy="294" r="1.4"/><circle cx="178" cy="320" r="1.5"/></g>
+</svg>

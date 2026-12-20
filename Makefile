@@ -113,6 +113,8 @@ linux-portal: venv
 linux-app: linux-portal
 	cargo build --locked --release --manifest-path $(CLIENTS) -p freefall-linux --bin tuxdive-session --features pipewire
 	install -m 755 "$${CARGO_TARGET_DIR:-clients/target}/release/tuxdive-session" .venv/bin/tuxdive-session
+	install -d .venv/share/tuxdive
+	install -m 644 clients/linux/packaging/tuxdive/*.svg clients/linux/packaging/tuxdive/style.css .venv/share/tuxdive/
 	install -m 755 scripts/tuxdive.py .venv/bin/tuxdive
 
 .PHONY: linux-desktop

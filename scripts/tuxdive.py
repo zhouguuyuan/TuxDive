@@ -22,9 +22,12 @@ import gi
 
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 BIN = Path(__file__).resolve().parent
+APP_ID = "io.github.tuxdive.Desktop"
+STOP_INFO = "系统急停键由桌面环境绑定，绑定成功后会显示在顶栏。"
+ART = BIN.parent / "share" / "tuxdive" if BIN.name == "bin" else BIN.parent / "clients/linux/packaging/tuxdive"
 PY = [str(BIN / "python"), "-I", "-m", "freefall.desktop"]
 FREEFALL = str(BIN / "freefall")
 MODES = ["dry-run", "guide", "background", "demo"]
@@ -244,10 +247,99 @@ class Job:
             pass
 
 
-def button(label, action):
-    widget = Gtk.Button(label=label)
+def style(widget, *classes):
+    for name in classes:
+        widget.add_css_class(name)
+    return widget
+
+
+def icon(name, size=18):
+    return Gtk.Image(icon_name=name + "-symbolic", pixel_size=size, valign=Gtk.Align.CENTER)
+
+
+def label(text, kind="muted"):
+    return style(Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR), kind)
+
+
+def button(text, action, symbol=None, *classes):
+    widget = style(Gtk.Button(valign=Gtk.Align.CENTER), *classes)
+    if symbol:
+        content = row(7)
+        content.set_halign(Gtk.Align.CENTER)
+        content.append(icon(symbol, 16))
+        if text:
+            content.append(Gtk.Label(label=text))
+        widget.set_child(content)
+    else:
+        widget.set_label(text)
     widget.connect("clicked", action)
     return widget
+
+
+def page(title, detail):
+    box = style(column(16), "page")
+    header = column(5)
+    header.append(label(title, "heading"))
+    header.append(label(detail))
+    box.append(header)
+    return box
+
+
+def section(text, symbol):
+    line = row(9)
+    line.append(style(icon(symbol), "section-icon"))
+    heading = label(text, "section")
+    heading.set_hexpand(True)
+    line.append(heading)
+    return line
+
+
+def empty_state(symbol, title, detail):
+    box = style(column(8), "blank")
+    box.set_valign(Gtk.Align.CENTER)
+    box.set_halign(Gtk.Align.CENTER)
+    box.set_vexpand(True)
+    for child in (icon(symbol, 23), label(title, "section"), label(detail, "caption")):
+        child.set_halign(Gtk.Align.CENTER)
+        box.append(child)
+    return box
+
+
+def install_theme():
+    provider = Gtk.CssProvider()
+    css = (ART / "style.css").read_text(encoding="utf-8").replace('"dive.svg"', f'"{(ART / "dive.svg").as_uri()}"')
+
+    def update(settings, *_):
+        name = os.environ.get("GTK_THEME", settings.props.gtk_theme_name).lower()
+        contrast = settings.find_property("gtk-interface-contrast")
+        if ("highcontrast" in name or "high-contrast" in name
+                or (contrast and settings.props.gtk_interface_contrast == Gtk.InterfaceContrast.MORE)):
+            provider.load_from_data(b"")
+            return
+        dark = "dark" in name or settings.props.gtk_application_prefer_dark_theme
+        if "GTK_THEME" not in os.environ and settings.find_property("gtk-interface-color-scheme"):
+            dark = dark or settings.props.gtk_interface_color_scheme == Gtk.InterfaceColorScheme.DARK
+        colors = {
+            "water": ("#f3f7fb", "#101c2b"), "paper": ("#ffffff", "#19293c"),
+            "ink": ("#172f49", "#edf6ff"), "muted": ("#526b82", "#aec3d8"),
+            "field": ("#f8fbfe", "#132235"), "edge": ("#d9e4ef", "#30465d"),
+            "accent": ("#155fb9", "#81c1ff"), "wash": ("#e8f2ff", "#233f60"),
+            "deep": ("#097567", "#77e4ce"), "tide": ("#dcf7ef", "#183e42"),
+            "warning": ("#af352c", "#ffaba0"),
+        }
+        palette = "".join(f"@define-color {key} {values[dark]};\n" for key, values in colors.items())
+        provider.load_from_data((palette + css).encode())
+
+    settings = Gtk.Settings.get_default()
+    update(settings)
+    for prop in (
+        "gtk-theme-name", "gtk-application-prefer-dark-theme", "gtk-interface-color-scheme", "gtk-interface-contrast"
+    ):
+        if settings.find_property(prop):
+            settings.connect(f"notify::{prop}", update)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
 
 
 def column(spacing=10):
@@ -266,40 +358,68 @@ def scrolled(child):
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, test):
-        super().__init__(application=app, title="TuxDive", default_width=820, default_height=700)
+        super().__init__(application=app, title="TuxDive", default_width=1000, default_height=740)
+        self.set_icon_name(APP_ID)
+        self.add_css_class("tuxdive")
         self.job = self.dialog = self.speech_proc = None
         self.test = test
         self.loading = True
         self.verified = self.saw_reply = False
         self.first_run = not (config_dir() / "settings.json").exists()
-        self.history = load_history()
-        self.settings = load_settings()
+        self.history = [] if test else load_history()
+        self.settings = dict(DEFAULT_SETTINGS) if test else load_settings()
         self.connect("close-request", self.closing)
 
         top = Gtk.HeaderBar()
         self.set_titlebar(top)
-        self.state = Gtk.Label(label="就绪")
-        top.pack_start(self.state)
-        self.stop_hint = Gtk.Label(label="急停：启动会话后显示")
-        top.pack_start(self.stop_hint)
-        self.stop = button("停止", lambda _: self.cancel())
-        self.stop.add_css_class("destructive-action")
+        top.pack_start(Gtk.Image(file=str(ART / "tuxdive.svg"), pixel_size=36))
+        top.pack_start(style(Gtk.Label(label="TuxDive"), "brand"))
+        self.stop_hint = label("", "caption")
+        self.stop_hint.set_max_width_chars(30)
+        top.set_title_widget(self.stop_hint)
+        self.state = style(Gtk.Label(label="就绪", valign=Gtk.Align.CENTER), "status")
+        self.stop = button("停止", lambda _: self.cancel(), "media-playback-stop", "destructive-action")
+        self.stop.set_tooltip_text("停止当前任务 (Esc)")
         self.stop.set_sensitive(False)
         top.pack_end(self.stop)
+        top.pack_end(self.state)
 
-        root = column(0)
-        self.set_child(root)
-        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.NONE, hexpand=True, vexpand=True)
-        switch = Gtk.StackSwitcher(stack=self.stack, halign=Gtk.Align.CENTER)
-        switch.set_margin_top(8)
-        switch.set_margin_bottom(4)
-        root.append(switch)
-        root.append(self.stack)
-        self.stack.add_titled(self.task_tab(), "task", "任务")
-        self.stack.add_titled(self.history_tab(), "history", "历史")
-        self.stack.add_titled(self.voice_tab(), "voice", "语音与备注")
-        self.stack.add_titled(self.settings_tab(), "settings", "设置")
-        self.stack.add_titled(self.diagnostics_tab(), "diag", "诊断")
+        self.root = row(0)
+        self.set_child(self.root)
+        self.sidebar = style(column(6), "sidebar")
+        self.sidebar.set_size_request(196, -1)
+        self.root.append(self.sidebar)
+        self.stack = Gtk.Stack(hexpand=True, vexpand=True, hhomogeneous=False, vhomogeneous=False)
+        self.root.append(self.stack)
+        self.nav = {}
+        self.wrap_rows = []
+        for key, name, symbol, build in (
+            ("task", "任务工作台", "go-home", self.task_tab),
+            ("history", "历史记录", "document-open-recent", self.history_tab),
+            ("voice", "语音与备注", "audio-input-microphone", self.voice_tab),
+            ("settings", "设置", "preferences-system", self.settings_tab),
+            ("diag", "环境诊断", "utilities-system-monitor", self.diagnostics_tab),
+        ):
+            if key == "settings":
+                self.sidebar.append(Gtk.Separator())
+            view = scrolled(build())
+            view.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            self.stack.add_titled(view, key, name)
+            item = Gtk.ToggleButton(tooltip_text=name)
+            item.update_property([Gtk.AccessibleProperty.LABEL], [name])
+            line = row(13)
+            line.append(icon(symbol, 19))
+            line.append(Gtk.Label(label=name))
+            item.set_child(line)
+            if self.nav:
+                item.set_group(self.nav["task"])
+            item.connect("clicked", lambda _, page_name=key: self.stack.set_visible_child_name(page_name))
+            self.sidebar.append(item)
+            self.nav[key] = item
+        self.nav["task"].set_active(True)
+        self.stack.connect("notify::visible-child-name", self.sync_nav)
+        self.compact = self.short = self.narrow = False
+        self.connect("realize", lambda w: w.get_surface().connect("layout", self.resize_nav))
         self.apply_settings()
         self.loading = False
         self.render_history()
@@ -312,233 +432,248 @@ class Window(Gtk.ApplicationWindow):
             self.task_entry.set_text("demo")
             self.start.emit("clicked")
             GLib.timeout_add_seconds(25, self.expire)
-        elif self.first_run:
-            GLib.idle_add(self.welcome)
 
-    def welcome(self):
-        if self.dialog:
-            return False
-        dialog = Gtk.MessageDialog(
-            transient_for=self,
-            modal=True,
-            message_type=Gtk.MessageType.INFO,
-            buttons=Gtk.ButtonsType.OK,
-            text="欢迎使用 TuxDive",
-        )
-        dialog.set_secondary_text(
-            "• 默认是仅预演（dry-run）：只规划和显示命令，不向桌面注入输入。\n"
-            "• 真实模式会通过本机 Orchestra 网关调用 Super 规划、Sub 决策；画面与任务可能被转发到远程模型并产生费用。\n"
-            "• 后台模式只操作指定应用，启动后显示系统急停快捷键，随时可按停止或 Esc 取消。\n"
-            "• 本地听写需要先在“语音与备注”下载 Whisper 模型；录音不会上传。\n"
-            "• 首次启动的真实屏幕共享由桌面 Portal 对话框决定，拒绝或拒绝授权不会回退到其他捕获方式。"
-        )
-        dialog.connect("response", lambda d, _r: self.close_dialog(d))
-        self.dialog = dialog
-        dialog.present()
-        return False
+    def sync_nav(self, *_):
+        self.nav[self.stack.get_visible_child_name()].set_active(True)
 
-    def close_dialog(self, dialog):
-        if self.dialog is dialog:
-            self.dialog = None
-        dialog.destroy()
-
-    # ------------------------------------------------------------------ tabs
+    def resize_nav(self, _surface, width, height):
+        short = height < 700
+        if short != self.short:
+            self.short = short
+            if short:
+                self.root.add_css_class("short")
+            else:
+                self.root.remove_css_class("short")
+            self.task_page.set_spacing(9 if short else 16)
+            self.shortcuts.set_visible(not short)
+        narrow = width < 600
+        if narrow != self.narrow:
+            self.narrow = narrow
+            for line in self.wrap_rows:
+                line.set_orientation(Gtk.Orientation.VERTICAL if narrow else Gtk.Orientation.HORIZONTAL)
+        compact = width < 840 or height < 660
+        if compact == self.compact:
+            return
+        self.compact = compact
+        if compact:
+            self.root.add_css_class("compact")
+        else:
+            self.root.remove_css_class("compact")
+        self.sidebar.set_size_request(64 if compact else 196, -1)
+        for item in self.nav.values():
+            line = item.get_child()
+            line.get_last_child().set_visible(not compact)
+            line.set_halign(Gtk.Align.CENTER if compact else Gtk.Align.FILL)
 
     def task_tab(self):
-        page = column()
-        for side in ("start", "end", "top", "bottom"):
-            getattr(page, "set_margin_" + side)(16)
-        title = Gtk.Label(label="希望桌面助手做什么？", xalign=0)
-        title.add_css_class("title-2")
-        page.append(title)
-        intro = Gtk.Label(
-            xalign=0,
-            wrap=True,
-            label=(
-                "第一次使用：输入任务 → 选择模式（默认仅预演，不注入输入）→ 开始。"
-                "真实模式会弹出系统共享/急停授权，日志中的共享与操作确认都需要你亲自点击。"
-            ),
-        )
-        page.append(intro)
-        self.task_entry = Gtk.Entry(placeholder_text="输入任务，例如：说明当前窗口里的选项")
-        page.append(self.task_entry)
-        controls = row()
-        page.append(controls)
+        box = page("新任务", "描述你想完成的事，再选择助手可以做什么。")
+        self.task_page = box
+        composer = style(column(13), "panel", "input")
+        prompt = row(12)
+        prompt.append(style(icon("document-edit", 20), "prompt-icon"))
+        self.task_entry = style(Gtk.Entry(hexpand=True, placeholder_text="例如：帮我解释当前窗口的选项"), "command")
+        self.task_entry.update_property([Gtk.AccessibleProperty.LABEL], ["任务内容"])
+        prompt.append(self.task_entry)
+        self.mic = button("", self.dictate, "audio-input-microphone", "mic")
+        self.mic.set_tooltip_text("本地听写 8 秒，识别后只填入任务框")
+        self.mic.update_property([Gtk.AccessibleProperty.LABEL], ["本地听写 8 秒"])
+        prompt.append(self.mic)
+        composer.append(prompt)
+        composer.append(Gtk.Separator())
+        controls = row(10)
+        self.wrap_rows.append(controls)
         self.mode = Gtk.DropDown.new_from_strings(MODE_LABELS)
+        self.mode.update_property([Gtk.AccessibleProperty.LABEL], ["运行模式"])
         self.mode.connect("notify::selected", self.describe)
-        self.target = Gtk.Entry(hexpand=True, placeholder_text="私有应用名或 pid:N，留空共享屏幕")
-        self.start = button("开始", self.begin)
-        self.start.add_css_class("suggested-action")
+        self.target = Gtk.Entry(hexpand=True)
+        self.target.update_property([Gtk.AccessibleProperty.LABEL], ["共享目标"])
+        self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "computer-symbolic")
+        self.start = button("开始任务", self.begin, "media-playback-start", "primary")
+        self.start.set_tooltip_text("开始任务 (Ctrl+Enter)")
         for item in (self.mode, self.target, self.start):
             controls.append(item)
-        self.hint = Gtk.Label(xalign=0, wrap=True)
-        page.append(self.hint)
-        options = Gtk.Expander(label="本次截图宽度")
-        options.set_expanded(False)
-        width_row = row()
+        composer.append(controls)
+        box.append(composer)
+        info = row(9)
+        info.append(style(icon("security-high", 16), "shield"))
+        self.hint = label("", "inline-note")
+        self.hint.set_hexpand(True)
+        info.append(self.hint)
         self.width = Gtk.SpinButton.new_with_range(320, 7680, 80)
-        self.width.connect("value-changed", self.changed)
-        width_row.append(Gtk.Label(label="最大宽度"))
-        width_row.append(self.width)
-        width_row.append(Gtk.Label(label="像素（320–7680）", xalign=0))
-        options.set_child(width_row)
-        page.append(options)
-        logbar = row()
-        logbar.append(Gtk.Label(label="本次运行记录", xalign=0, hexpand=True))
-        logbar.append(button("清空显示", lambda _: self.buffer.set_text("")))
-        page.append(logbar)
-        self.logview = Gtk.TextView(
-            editable=False,
-            cursor_visible=False,
-            wrap_mode=Gtk.WrapMode.WORD_CHAR,
-            left_margin=10,
-            right_margin=10,
-            top_margin=10,
-            bottom_margin=10,
-        )
+        self.width.update_property([Gtk.AccessibleProperty.LABEL], ["最大截图宽度（像素）"])
+        width_box = column(8)
+        width_box.append(label("截图最大宽度（像素）", "section"))
+        width_box.append(self.width)
+        width_box.append(label("可设为 320 至 7680，自动保存。", "caption"))
+        self.resolution = Gtk.MenuButton(popover=Gtk.Popover(child=width_box), valign=Gtk.Align.CENTER)
+        self.resolution.set_tooltip_text("调整最大截图宽度")
+        self.width.connect("value-changed", self.update_width)
+        self.update_width()
+        info.append(self.resolution)
+        box.append(info)
+        logbar = section("运行记录", "view-list")
+        self.clear_log = button("清空显示", lambda _: self.buffer.set_text(""), "edit-clear", "flat")
+        logbar.append(self.clear_log)
+        box.append(logbar)
+        log = style(Gtk.Stack(vexpand=True, height_request=185), "panel")
+        if self.first_run:
+            blank = empty_state("security-high", "第一次使用？可以先离线体验", "演示使用模拟画面，不共享屏幕，也不调用模型。")
+        else:
+            blank = empty_state("text-x-generic", "等待任务开始", "助手的回复和操作步骤会显示在这里。")
+        self.demo = button("填入离线示例", self.prepare_demo, "media-playback-start", "secondary")
+        self.demo.set_halign(Gtk.Align.CENTER)
+        self.demo.set_margin_top(5)
+        self.demo.set_tooltip_text("填入示例，点击开始后才会运行。不共享画面，不调用模型。")
+        self.task_entry.connect("changed", lambda entry: self.demo.set_visible(not entry.get_text().strip()))
+        blank.append(self.demo)
+        log.add_named(blank, "empty")
+        self.logview = style(Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                          pixels_below_lines=4), "log")
         self.buffer = self.logview.get_buffer()
-        page.append(scrolled(self.logview))
-        return page
+        self.reply_tag = self.buffer.create_tag(
+            "reply", weight=Pango.Weight.BOLD, pixels_above_lines=5, pixels_below_lines=8
+        )
+        log.add_named(scrolled(self.logview), "text")
+
+        def display_log(buffer):
+            filled = buffer.get_char_count() > 0
+            log.set_visible_child_name("text" if filled else "empty")
+            self.clear_log.set_sensitive(filled)
+
+        self.buffer.connect("changed", display_log)
+        display_log(self.buffer)
+        box.append(log)
+        self.shortcuts = label("Ctrl + Enter  开始任务        Esc  停止", "caption")
+        self.shortcuts.set_halign(Gtk.Align.END)
+        box.append(self.shortcuts)
+        return box
+
+    def prepare_demo(self, _):
+        if self.job:
+            return
+        self.select_mode("demo")
+        self.task_entry.set_text("演示一次桌面操作")
+        self.task_entry.grab_focus()
 
     def history_tab(self):
-        page = column()
-        for side in ("start", "end", "top", "bottom"):
-            getattr(page, "set_margin_" + side)(16)
-        bar = row()
-        bar.append(Gtk.Label(label="本机历史记录（只保存在本机）", xalign=0, hexpand=True))
-        bar.append(button("刷新", lambda _: self.refresh_history()))
-        bar.append(button("清空历史", self.clear_history))
-        page.append(bar)
-        self.history_box = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        box = page("历史记录", "历史只保存在本机。载入后可以修改任务，不会自动运行。")
+        bar = section("最近的任务", "document-open-recent")
+        bar.append(button("刷新", lambda _: self.refresh_history(), "view-refresh", "flat"))
+        bar.append(button("清空历史", self.clear_history, "user-trash", "flat", "remove"))
+        box.append(bar)
+        self.history_box = style(Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE), "entries")
         self.history_box.set_valign(Gtk.Align.START)
-        page.append(scrolled(self.history_box))
-        return page
+        self.history_empty = empty_state("document-open-recent", "还没有历史记录", "运行过的任务会保存在这里。")
+        box.append(self.history_empty)
+        box.append(self.history_box)
+        return box
 
     def voice_tab(self):
-        page = column()
-        for side in ("start", "end", "top", "bottom"):
-            getattr(page, "set_margin_" + side)(16)
-        heading = Gtk.Label(label="本地听写", xalign=0)
-        heading.add_css_class("title-4")
-        page.append(heading)
-        page.append(
-            Gtk.Label(
-                xalign=0,
-                wrap=True,
-                label="录音只交给本机已安装的语音模型，不会上传；识别结果只填入任务框，不会自动开始。",
-            )
-        )
+        box = page("语音与备注", "录音仅在本机识别。听写结果填入任务框后，仍需手动开始。")
+        self.voice_controls = box
+        voice = style(column(12), "panel")
+        voice.append(section("本地听写", "audio-input-microphone"))
         speech_row = row()
         self.speech = Gtk.DropDown.new_from_strings(SPEECH)
         self.speech.connect("notify::selected", self.changed)
         speech_row.append(self.speech)
-        speech_row.append(button("本地听写 8 秒", self.dictate))
-        speech_row.append(button("刷新语音模型状态", self.speech_status))
-        page.append(speech_row)
+        speech_row.append(button("听写 8 秒", self.dictate, "audio-input-microphone", "primary"))
+        speech_row.append(button("检查状态", self.speech_status, "view-refresh", "flat"))
+        voice.append(speech_row)
         model_row = row()
-        model_row.append(button("下载所选模型", self.install_speech))
-        model_row.append(button("删除所选模型", self.remove_speech))
-        model_row.append(Gtk.Label(label="模型下载到 ~/.freefall/models，删除后需要重新下载", xalign=0, wrap=True))
-        page.append(model_row)
-        self.speech_label = Gtk.Label(xalign=0, wrap=True, label="语音模型状态：未检查")
-        page.append(self.speech_label)
+        model_row.append(button("下载模型", self.install_speech, "folder-download"))
+        model_row.append(button("删除模型", self.remove_speech, "user-trash", "flat", "remove"))
+        voice.append(model_row)
+        self.speech_label = label("尚未检查模型状态。模型目录：~/.freefall/models", "caption")
+        voice.append(self.speech_label)
+        voice.append(Gtk.Separator())
         self.speak = Gtk.Switch(valign=Gtk.Align.CENTER)
         self.speak.connect("notify::active", self.changed)
         speak_row = row()
+        speak_text = label("朗读助手回复（本机 spd-say，停止任务时一并取消）")
+        speak_text.set_hexpand(True)
+        speak_row.append(speak_text)
+        self.speak.update_property([Gtk.AccessibleProperty.LABEL], ["朗读助手回复"])
         speak_row.append(self.speak)
-        speak_row.append(Gtk.Label(label="朗读回复（本机 spd-say；停止时一并取消）", xalign=0))
-        page.append(speak_row)
-        page.append(Gtk.Separator())
-        heading = Gtk.Label(label="应用备注", xalign=0)
-        heading.add_css_class("title-4")
-        page.append(heading)
+        voice.append(speak_row)
+        box.append(voice)
+        notes = style(column(12), "panel")
+        notes.append(section("应用备注", "document-edit"))
         notes_row = row()
-        self.app_name = Gtk.Entry(placeholder_text="应用名")
+        self.app_name = Gtk.Entry(placeholder_text="应用名", width_chars=10)
         self.note = Gtk.Entry(placeholder_text="该应用内的指令", hexpand=True)
         notes_row.append(self.app_name)
         notes_row.append(self.note)
-        page.append(notes_row)
+        notes_row.append(button("添加备注", self.add_note, "list-add", "secondary"))
+        notes.append(notes_row)
         buttons = row()
-        buttons.append(button("添加备注", self.add_note))
-        buttons.append(button("删除该应用备注", self.remove_note))
-        buttons.append(button("查看全部", self.list_notes))
-        buttons.append(button("清空全部备注", self.clear_notes))
-        page.append(buttons)
-        self.notes_view = Gtk.TextView(
-            editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=8, top_margin=8
-        )
+        buttons.append(button("查看全部", self.list_notes, "view-list", "flat"))
+        buttons.append(button("删除该应用备注", self.remove_note, None, "flat", "remove"))
+        buttons.append(button("清空全部备注", self.clear_notes, None, "flat", "remove"))
+        notes.append(buttons)
+        self.wrap_rows.extend((speech_row, notes_row, buttons))
+        self.notes_view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.notes_buffer = self.notes_view.get_buffer()
-        page.append(scrolled(self.notes_view))
-        return page
+        self.notes_buffer.set_text("点击“查看全部”读取已保存的备注。")
+        notes.append(scrolled(self.notes_view))
+        box.append(notes)
+        return box
 
     def settings_tab(self):
-        page = column()
-        for side in ("start", "end", "top", "bottom"):
-            getattr(page, "set_margin_" + side)(16)
-        heading = Gtk.Label(label="模型与决策", xalign=0)
-        heading.add_css_class("title-4")
-        page.append(heading)
-        page.append(
-            Gtk.Label(
-                xalign=0,
-                wrap=True,
-                label=(
-                    "规划器：本机 Orchestra 的 Super 角色（orchestra:super → agentos-superior）\n"
-                    "快速决策：本机 Orchestra 的 Sub 角色（structured:orchestra:sub → agentos-subordinate）\n"
-                    "网关仅允许本机 127.0.0.1；可在环境变量 TUXDIVE_ORCHESTRA_URL 指定。"
-                    "界面不保存 API Key，也不自行切换或回退到其他模型。"
-                ),
-            )
-        )
-        page.append(Gtk.Separator())
-        heading = Gtk.Label(label="数据与费用说明", xalign=0)
-        heading.add_css_class("title-4")
-        page.append(heading)
-        page.append(
-            Gtk.Label(
-                xalign=0,
-                wrap=True,
-                label=(
-                    "• 本机 Orchestra 网关不等于推理一定在本机：任务文本与共享画面可能被转发到远程模型并产生费用。\n"
-                    "• 本地听写不上传录音；只有点击“开始”的任务才会进入 Brain。\n"
-                    "• 历史记录、设置和应用备注只保存在本机用户目录。\n"
-                    "• 默认仅预演；后台模式只对指定应用执行无障碍操作，需要系统急停快捷键。\n"
-                    "• Drive 真实输入尚未通过接管与按键释放验收，当前界面不提供。"
-                ),
-            )
-        )
-        page.append(Gtk.Separator())
-        heading = Gtk.Label(label="急停与快捷键", xalign=0)
-        heading.add_css_class("title-4")
-        page.append(heading)
-        self.shortcut_label = Gtk.Label(
-            xalign=0, wrap=True, label="系统急停键在每次启动真实模式时由桌面环境绑定并显示在顶栏。"
-        )
-        page.append(self.shortcut_label)
-        page.append(Gtk.Label(xalign=0, wrap=True, label="窗口快捷键：Ctrl+Enter 开始，Esc 停止当前会话。"))
-        page.append(Gtk.Separator())
-        defaults = row()
-        defaults.append(button("恢复默认设置", self.reset_settings))
-        defaults.append(Gtk.Label(xalign=0, label="修改模式、宽度、语音与朗读开关会自动保存。"))
-        page.append(defaults)
-        return page
+        box = page("设置", "模式、截图宽度、语音模型和朗读开关会自动保存到本机。")
+        models = style(column(12), "panel")
+        models.append(section("模型与决策", "preferences-system"))
+        for role, name in (("任务规划", "orchestra:super → agentos-superior"),
+                           ("快速决策", "structured:orchestra:sub → agentos-subordinate")):
+            line = row(18)
+            line.append(Gtk.Label(label=role))
+            line.append(label(name))
+            models.append(line)
+        models.append(label("Orchestra 网关仅允许 127.0.0.1，可通过 TUXDIVE_ORCHESTRA_URL 指定。"
+                            "界面不保存 API Key，不会自动切换模型。", "caption"))
+        box.append(models)
+        privacy = style(column(10), "panel")
+        privacy.append(section("数据与授权", "security-high"))
+        for note in (
+            "任务启动后，任务文本与共享画面可能经本机网关转发到远程模型并产生费用。",
+            "听写录音不上传。设置、历史与应用备注保存在本机用户目录。",
+            "Wayland 屏幕共享需经系统授权。拒绝或撤销后会停止，不会切换到其他捕获方式。",
+            "默认仅预演。后台操作仅限指定应用，必须启用系统急停。Drive 接管与按键释放尚未验收，暂不开放。",
+        ):
+            privacy.append(label(note))
+        privacy.append(Gtk.Separator())
+        privacy.append(section("急停与快捷键", "preferences-desktop-keyboard"))
+        self.shortcut_label = label(STOP_INFO)
+        privacy.append(self.shortcut_label)
+        privacy.append(label("任务工作台：Ctrl + Enter 开始。窗口内：Esc 停止当前会话。"))
+        box.append(privacy)
+        self.reset = button("恢复默认设置", self.reset_settings, "edit-undo")
+        self.reset.set_halign(Gtk.Align.START)
+        box.append(self.reset)
+        return box
 
     def diagnostics_tab(self):
-        page = column()
-        for side in ("start", "end", "top", "bottom"):
-            getattr(page, "set_margin_" + side)(16)
-        bar = row()
-        bar.append(Gtk.Label(label="环境、Orchestra 与本地依赖检查（不发送屏幕或麦克风）", xalign=0, hexpand=True))
-        bar.append(button("运行诊断", self.diagnose))
-        page.append(bar)
-        self.diag_view = Gtk.TextView(
-            editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR, left_margin=8, top_margin=8
+        box = page("环境诊断", "检查本机依赖和 Orchestra 连接，不会采集屏幕或麦克风。")
+        bar = section("检查结果", "utilities-system-monitor")
+        self.check = button("运行诊断", self.diagnose, "view-refresh", "primary")
+        bar.append(self.check)
+        box.append(bar)
+        output = style(Gtk.Stack(vexpand=True, height_request=190), "panel")
+        output.add_named(empty_state("utilities-system-monitor", "尚未运行诊断", "运行后可在这里查看每项依赖的状态。"), "empty")
+        self.diag_view = style(
+            Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR), "log"
         )
         self.diag_buffer = self.diag_view.get_buffer()
-        page.append(scrolled(self.diag_view))
-        return page
+        output.add_named(scrolled(self.diag_view), "text")
+        self.diag_buffer.connect("changed", lambda _: output.set_visible_child_name("text"))
+        box.append(output)
+        return box
 
     # ------------------------------------------------------------------ settings / history
+
+    def update_width(self, *_):
+        self.resolution.set_label(f"{self.width.get_value_as_int()} px")
+        self.changed()
 
     def apply_settings(self):
         self.select_mode(self.settings["mode"])
@@ -558,7 +693,7 @@ class Window(Gtk.ApplicationWindow):
         }
 
     def changed(self, *_):
-        if self.loading:
+        if self.loading or self.test:
             return
         self.settings = self.current_settings()
         save_settings(self.settings)
@@ -566,7 +701,7 @@ class Window(Gtk.ApplicationWindow):
     def select_mode(self, mode):
         self.mode.set_selected(MODES.index(mode) if mode in MODES else 0)
 
-    def reset_settings(self):
+    def reset_settings(self, _):
         self.settings = dict(DEFAULT_SETTINGS)
         self.loading = True
         self.apply_settings()
@@ -577,21 +712,21 @@ class Window(Gtk.ApplicationWindow):
     def render_history(self):
         while child := self.history_box.get_first_child():
             self.history_box.remove(child)
-        if not self.history:
-            self.history_box.append(Gtk.Label(label="还没有历史记录。", xalign=0, margin_top=8))
-            return
+        self.history_empty.set_visible(not self.history)
+        self.history_box.set_visible(bool(self.history))
         for index, item in enumerate(self.history):
-            line = row()
-            line.set_margin_top(4)
-            line.set_margin_bottom(4)
+            line = row(12)
+            details = column(5)
+            details.set_hexpand(True)
+            text = item.get("task", "").replace("\n", " ")
+            details.append(Gtk.Label(label=text, xalign=0, ellipsize=Pango.EllipsizeMode.END, width_chars=6))
             when = str(item.get("time", ""))[:16].replace("T", " ")
             mode = item.get("mode", "")
-            text = item.get("task", "").replace("\n", " ")[:70]
-            status = item.get("status", "")
-            line.append(Gtk.Label(label=f"{when}  {mode}  {status}  {text}", xalign=0, hexpand=True))
-            again = button("载入", lambda _b, i=index: self.load_history_item(i))
-            delete = button("删除", lambda _b, i=index: self.delete_history_item(i))
-            line.append(again)
+            name = MODE_LABELS[MODES.index(mode)] if mode in MODES else mode
+            details.append(label(f"{when}    {name}    {item.get('status', '')}", "caption"))
+            line.append(details)
+            line.append(button("载入", lambda _b, i=index: self.load_history_item(i), "go-jump", "secondary"))
+            delete = button("删除", lambda _b, i=index: self.delete_history_item(i), "user-trash", "flat", "remove")
             line.append(delete)
             self.history_box.append(line)
 
@@ -605,8 +740,9 @@ class Window(Gtk.ApplicationWindow):
         mode = item.get("mode", "dry-run")
         self.select_mode(mode)
         self.target.set_text(item.get("target", ""))
+        self.changed()
         self.stack.set_visible_child_name("task")
-        self.log(f"已载入历史任务（{mode}）。")
+        self.log(f"已载入历史任务（{MODE_LABELS[self.mode.get_selected()]}）。")
 
     def delete_history_item(self, index):
         if 0 <= index < len(self.history):
@@ -642,7 +778,11 @@ class Window(Gtk.ApplicationWindow):
 
     def describe(self, *_):
         mode = MODES[self.mode.get_selected()]
-        self.target.set_sensitive(mode != "demo")
+        self.target.set_sensitive(not self.job and mode != "demo")
+        self.target.set_placeholder_text({
+            "demo": "使用模拟画面",
+            "background": "必填：应用名或 pid:N",
+        }.get(mode, "应用名或 pid:N，留空共享屏幕"))
         self.changed()
         note = {
             "dry-run": "仅预演，不注入输入。",
@@ -656,7 +796,11 @@ class Window(Gtk.ApplicationWindow):
         )
 
     def log(self, text):
-        self.buffer.insert(self.buffer.get_end_iter(), text + "\n")
+        end = self.buffer.get_end_iter()
+        if text.startswith("say: "):
+            self.buffer.insert_with_tags(end, "助手：" + text[5:] + "\n", self.reply_tag)
+        else:
+            self.buffer.insert(end, text + "\n")
         self.logview.scroll_to_iter(self.buffer.get_end_iter(), 0, False, 0, 1)
         if self.test:
             print(text, flush=True)
@@ -666,9 +810,9 @@ class Window(Gtk.ApplicationWindow):
         task = self.task_entry.get_text().strip()
         target = None if mode == "demo" else self.target.get_text().strip() or None
         if not task or (mode == "background" and not target):
-            self.log("请填写任务；后台操作还需要指定应用。")
+            self.log("请先填写任务。" if not task else "请指定后台操作的应用名或 pid:N。")
             return
-        self.log(f"\n{mode} · {target or ('模拟画面' if mode == 'demo' else '屏幕')}\n{task}")
+        self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {target or ('模拟画面' if mode == 'demo' else '屏幕')}\n{task}")
         self.launch(
             dict(
                 mode="dry-run" if mode == "demo" else mode,
@@ -740,13 +884,15 @@ class Window(Gtk.ApplicationWindow):
         self.controls_sensitive(False)
         self.stop.set_sensitive(True)
         self.state.set_text("运行中")
+        self.state.remove_css_class("failed")
+        self.state.add_css_class("busy")
         threading.Thread(target=self.job.run, args=(request,), daemon=True).start()
 
     def controls_sensitive(self, on):
-        self.start.set_sensitive(on)
-        self.mode.set_sensitive(on)
+        for control in (self.start, self.mode, self.mic, self.demo, self.resolution, self.task_entry,
+                        self.history_box, self.voice_controls, self.reset, self.check):
+            control.set_sensitive(on)
         self.target.set_sensitive(on and MODES[self.mode.get_selected()] != "demo")
-        self.task_entry.set_sensitive(on)
 
     # ------------------------------------------------------------------ events
 
@@ -758,7 +904,7 @@ class Window(Gtk.ApplicationWindow):
                 self.dialog.destroy()
                 self.dialog = None
             if meta := job.meta:
-                if "task" in meta:
+                if "task" in meta and not self.test:
                     entry = dict(
                         time=datetime.datetime.now().isoformat(timespec="seconds"),
                         task=meta["task"],
@@ -777,6 +923,12 @@ class Window(Gtk.ApplicationWindow):
             self.controls_sensitive(True)
             self.stop.set_sensitive(False)
             self.state.set_text(text)
+            self.state.remove_css_class("busy")
+            if text == "失败":
+                self.state.add_css_class("failed")
+                self.stack.set_visible_child_name("task")
+            self.stop_hint.set_text("")
+            self.shortcut_label.set_text(STOP_INFO)
             self.log(text)
             if self.test:
                 app = self.get_application()
@@ -788,6 +940,7 @@ class Window(Gtk.ApplicationWindow):
             self.ask(job, kind, text)
         elif kind == "voice":
             self.task_entry.set_text(text)
+            self.stack.set_visible_child_name("task")
         elif kind == "speech":
             lines = []
             for line in text.splitlines():
@@ -804,8 +957,7 @@ class Window(Gtk.ApplicationWindow):
             self.show_diagnostics(text)
         elif kind == "stop":
             self.stop_hint.set_text(text)
-            if self.shortcut_label:
-                self.shortcut_label.set_text(text + "（由桌面环境绑定；窗口内 Esc 也可停止会话）")
+            self.shortcut_label.set_text(text + "（由桌面环境绑定；窗口内 Esc 也可停止会话）")
             self.log(text)
         else:
             if text.startswith("brain verified:"):
@@ -913,7 +1065,8 @@ class Window(Gtk.ApplicationWindow):
         if keyval == Gdk.KEY_Escape and self.job:
             self.cancel()
             return True
-        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK:
+        if (self.stack.get_visible_child_name() == "task" and not self.job and not self.dialog
+                and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK):
             self.begin(None)
             return True
         return False
@@ -932,14 +1085,15 @@ class Window(Gtk.ApplicationWindow):
     def closing(self, *_):
         self.cancel()
         self.stop_speaking()
-        if not self.loading:
+        if not self.loading and not self.test:
             save_settings(self.current_settings())
         return False
 
 
 if __name__ == "__main__":
     test = sys.argv[1:] == ["--self-test"]
-    app = Gtk.Application(application_id="io.github.tuxdive.Desktop", flags=0)
+    app = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE if test else 0)
+    app.connect("startup", lambda _: install_theme())
     app.passed = False
 
     def activate(application):

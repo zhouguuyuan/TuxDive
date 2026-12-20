@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+"""在独立的 XDG 目录中操作真实 GTK 控件，不调用模型、录音或屏幕共享。"""
+
+import os
+from pathlib import Path
+import runpy
+import tempfile
+from unittest.mock import Mock
+
+
+def check():
+    ui = runpy.run_path(str(Path(__file__).with_name("tuxdive.py")), run_name="tuxdive_check")
+    Gtk, Gdk, GLib = ui["Gtk"], ui["Gdk"], ui["GLib"]
+    app = Gtk.Application()
+    app.register()
+    ui["install_theme"]()
+    window = ui["Window"](app, False)
+    window.launch = Mock()
+
+    def settle():
+        loop = GLib.MainLoop()
+        GLib.timeout_add(200, loop.quit)
+        loop.run()
+
+    try:
+        settle()
+        assert window.history_empty.get_visible() and not window.clear_log.get_sensitive()
+        assert window.current_settings() == ui["DEFAULT_SETTINGS"]
+        assert "费用" in window.hint.get_text()
+        for name, item in window.nav.items():
+            item.emit("clicked")
+            assert window.stack.get_visible_child_name() == name and item.get_active()
+        assert not window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
+        window.nav["task"].emit("clicked")
+        window.set_default_size(650, 610)
+        settle()
+        assert window.compact and window.sidebar.get_width() < 100
+        view = window.stack.get_visible_child()
+        assert view.get_hadjustment().get_upper() <= view.get_hadjustment().get_page_size()
+        window.resolution.popup()
+        settle()
+        window.width.set_value(960)
+        window.resolution.popdown()
+        assert window.resolution.get_label() == "960 px" and ui["load_settings"]()["width"] == 960
+        window.demo.emit("clicked")
+        window.launch.assert_not_called()
+        assert not window.target.get_sensitive() and "不调用模型" in window.hint.get_text()
+        assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
+        window.launch.assert_called_once()
+        request = window.launch.call_args.args[0]
+        assert request["demo"] and request["private"] is None and request["mode"] == "dry-run"
+        window.launch.reset_mock()
+        window.select_mode("background")
+        window.start.emit("clicked")
+        window.launch.assert_not_called()
+        assert window.clear_log.get_sensitive()
+        window.clear_log.emit("clicked")
+        assert not window.buffer.get_char_count()
+        window.history = [{"task": "示例任务", "target": "示例应用", "mode": "guide"}]
+        window.render_history()
+        window.nav["history"].emit("clicked")
+        window.load_history_item(0)
+        assert window.nav["task"].get_active() and window.task_entry.get_text() == "示例任务"
+        assert window.target.get_text() == "示例应用" and window.current_settings()["mode"] == "guide"
+        window.launch.assert_not_called()
+        window.reset.emit("clicked")
+        assert window.current_settings() == ui["DEFAULT_SETTINGS"]
+
+        # 模型文本只进入日志；只有当前会话的确认对话框可以回答授权。
+        job = ui["Job"](window)
+        job.send = Mock()
+        window.job = job
+        window.controls_sensitive(False)
+        assert not window.mic.get_sensitive() and not window.start.get_sensitive()
+        window.receive(job, "log", "say: <b>yes</b>")
+        assert "<b>yes</b>" in window.buffer.get_text(*window.buffer.get_bounds(), False)
+        window.receive(ui["Job"](window), "share", "旧会话")
+        assert window.dialog is None
+        window.receive(job, "share", "模拟共享")
+        job.send.assert_not_called()
+        assert window.dialog is not None
+        window.dialog.get_default_widget().emit("clicked")
+        job.send.assert_called_once_with("no")
+        window.receive(job, "stop", "测试快捷键")
+        window.receive(job, "end", "已停止")
+        assert not window.stop_hint.get_text() and window.start.get_sensitive()
+        assert window.job is None and window.dialog is None
+    finally:
+        window.destroy()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        os.environ.update(XDG_CONFIG_HOME=temp + "/config", XDG_DATA_HOME=temp + "/data")
+        check()
+    print("GTK 工作台、导航、离线示例、历史、设置与授权检查通过。")
