@@ -133,11 +133,13 @@ Results on December 20, 2026 (Ryzen 7 7435H, synthetic GTK 3 forms, 20 paired up
 | Freefall `8fc22dd` | 13 / 43 | 56.45 / 84.91 | 2.00 / 14.26 | 28.2× |
 | Freefall `8fc22dd` | 6 / 22 | 33.38 / 46.96 | 1.91 / 7.78 | 17.5× |
 
-In the separate task-loop check, the first new label reached the in-memory receiver after 34.5 ms (13 rows) and 26.8 ms (6 rows). The fifth took 250.2 and 249.3 ms respectively under the existing rate limit. With the 13-row form, the six successive `ax.elements` JSON envelopes were **3255, 234, 1121, 234, 234, 234 bytes**: the initial full table was followed by sparse replacements rather than six full tables. The receiver was the Rust Brain `ElementStore`, so each update was parsed and merged before the new title was accepted; the synthetic password value was checked after every merge. These use a fixed JPEG. The client enables sparse tables only after the Brain echoes `ax.elements.delta` in `session.created`; older Brains continue to receive full `elements` tables. Neither test measures real screen capture, network, inference, action completion or Skydive. A button rename is a favorable case; rebuilding a form can require a full read.
+In a separate 13-row task-loop run on December 20, the in-memory receiver applied each message to the Rust Brain `ElementStore`, checked for the synthetic password value and waited for the expected title. The first new label arrived after **26.5 ms** and the fifth after **248.3 ms** under the existing rate limit. The six `ax.elements` envelopes were **3255, 234, 1121, 234, 234, 234 bytes** (`ax_elements_bytes`): one full table and five sparse updates (`ax_deltas`). A run without capability negotiation sent 3256 bytes followed by five 3257-byte tables. The five updates totaled 2,057 rather than 16,285 bytes (87.4% less), excluding the initial table, fixed JPEG and metadata. The client sends sparse updates only after the Brain echoes `ax.elements.delta` in `session.created`. Rebuilding a form can still require a full read. Neither test measures real screen capture, network, inference, action completion or Skydive.
 
 ### Structured table encoding
 
-The Rust client and Brain encode typed element payloads directly into the JSON envelope instead of first materializing a `serde_json::Value` tree. `AxElements` can also borrow rows while encoding; the client moves the owned table into its bounded history only after sending. This changes neither the wire schema nor parsed JSON. On the same release build, the direct-versus-`Value` encoder benchmark measured median / p95 in nanoseconds as follows:
+The Rust client and Brain serialize typed payloads directly into the JSON envelope using the existing [serde_json](https://github.com/serde-rs/json) (MIT or Apache-2.0). This avoids building a `Value` tree and requires no change to the [WebSocket transport](https://github.com/snapview/tungstenite-rs). The client borrows the AT-SPI snapshot for observation and borrows rows for encoding, moving the owned table into its bounded history only after sending. Wire fields are unchanged.
+
+From `clients/`, run `cargo test --release --locked -j1 -p freefall-protocol --lib table_encoding_cost -- --ignored --nocapture`. The client benchmark alternates 31 batches of 100 encodes per path, using a one-row delta or a full table. Median / p95 batch time per envelope in nanoseconds:
 
 | Rows | Via `Value` | Direct typed payload | Median speedup |
 |---:|---:|---:|---:|
@@ -232,7 +234,18 @@ The Wayland benchmark includes scaling and JPEG, comparing against the previous 
 | 3840×2160 → 1280×720 | 46.90 / 56.90 | 16.98 / 21.51 |
 | 3840×2160 → 960×540 | 28.66 / 32.51 | 9.25 / 10.33 |
 
-A fresh release rerun on December 20, 2026, with the bounded row-striped scaler enabled, measured the 3840×2160 source reduction itself as follows (serial → striped, median / p95 in ms): RGB 2× **5.060 / 5.701 → 2.456 / 3.024**, RGB 3× **3.640 / 3.790 → 1.760 / 2.189**, BGRx 3× **4.657 / 5.117 → 2.382 / 2.765**, and BGRx 4× **3.715 / 4.719 → 1.982 / 2.487**. Each pair was checked for identical output first; the implementation uses at most four scoped workers and leaves small frames serial to avoid thread overhead. These are scaling-only measurements, not end-to-end task times.
+At four million source pixels or more, the portable scaler can split the output by whole rows. It uses up to four threads including the caller, limited by available parallelism. [Scoped threads](https://doc.rust-lang.org/std/thread/fn.scope.html) let workers borrow frame data without a new [Rayon](https://github.com/rayon-rs/rayon) thread pool. Smaller frames and the SSSE3 path stay serial.
+
+From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --lib -- stripe_cost portal_jpeg_cost --ignored --test-threads=1 --nocapture`. Each pair must produce identical bytes before 21 alternating runs. On December 20, 2026, scaling alone measured:
+
+| 3840×2160 input | Serial median / p95 (ms) | Split by row median / p95 (ms) |
+|---|---:|---:|
+| RGB 2× | 5.060 / 5.701 | 2.456 / 3.024 |
+| RGB 3× | 3.640 / 3.790 | 1.760 / 2.189 |
+| BGRx 3× | 4.657 / 5.117 | 2.382 / 2.765 |
+| BGRx 4× | 3.715 / 4.719 | 1.982 / 2.487 |
+
+In the same run, encoding 2560×1440 BGRx to 1280×720 JPEG took **15.10 / 15.80 ms** via the RGB canvas versus **12.05 / 12.60 ms** directly from source rows. This compares the two in-memory paths, not X server reads. To check full-screen capture and Private window isolation on a separate X server, run `GDK_BACKEND=x11 clients/linux/scripts/e2e.sh` from the repository root with Xvfb installed.
 
 These are separate in-memory measurements, not additive savings or end-to-end task times. They exclude compositor delivery, network, inference and actions. To roll back, rebuild and reinstall the previous revision's Linux binaries; no settings or data migration is required.
 
