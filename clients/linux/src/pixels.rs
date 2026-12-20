@@ -134,10 +134,10 @@ impl Canvas {
 
     /// Box-average down by an integer factor so the width is at most `max_w`.
     pub fn fit_width(self, max_w: u32) -> Canvas {
-        if self.width <= max_w || max_w == 0 {
+        let k = scale_factor(self.width, max_w);
+        if k == 1 {
             return self;
         }
-        let k = self.width.div_ceil(max_w) as usize;
         let (w, h) = (self.width as usize / k, self.height as usize / k);
         let mut rgb = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -166,16 +166,39 @@ impl Canvas {
     }
 
     pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>, String> {
-        let (w, h) = (u16::try_from(self.width), u16::try_from(self.height));
-        let (Ok(w), Ok(h)) = (w, h) else {
-            return Err("frame too large for JPEG".into());
-        };
-        let mut out = Vec::new();
-        jpeg_encoder::Encoder::new(&mut out, quality)
-            .encode(&self.rgb, w, h, jpeg_encoder::ColorType::Rgb)
-            .map_err(|e| format!("jpeg: {e}"))?;
-        Ok(out)
+        encode_jpeg(
+            &self.rgb,
+            self.width,
+            self.height,
+            jpeg_encoder::ColorType::Rgb,
+            quality,
+        )
     }
+}
+
+pub(crate) fn scale_factor(width: u32, max_w: u32) -> usize {
+    if width <= max_w || max_w == 0 {
+        1
+    } else {
+        width.div_ceil(max_w) as usize
+    }
+}
+
+pub(crate) fn encode_jpeg(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    color: jpeg_encoder::ColorType,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
+        return Err("frame too large for JPEG".into());
+    };
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, quality)
+        .encode(data, w, h, color)
+        .map_err(|e| format!("jpeg: {e}"))?;
+    Ok(out)
 }
 
 /// Global points `[x, y, w, h]` to canvas pixels for a canvas showing `region`.

@@ -115,6 +115,28 @@ cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::po
 
 2026-12-19，release 合成帧从读取到 RGB 画布的耗时（中位数 / P95）：1280×720 从 6.65 / 8.57 ms 降至 1.67 / 1.96 ms；1920×1080 从 16.95 / 20.11 ms 降至 3.89 / 5.26 ms。以上不能直接从真实桌面抓取耗时中扣除。
 
+### Wayland：从共享帧到 JPEG
+
+桌面前端默认最大宽度为 1280。对紧密排列的整帧 BGRx/RGBx，原尺寸直接交给已锁定的 [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html)（`(MIT OR Apache-2.0) AND IJG`）；需要缩小两倍时，直接从四通道源帧计算 2×2 均值，忽略第四通道，保留原通道顺序、向下取整和奇数边缘舍弃规则。两种情况都省去全尺寸 RGB 临时缓冲区（1080p 为 5.93 MiB），不改变 JPEG 质量。裁剪、补黑、行填充及更大缩放倍数继续使用原画布。窗口流归属检查在编码前完成。
+
+在 `clients/` 运行以下命令。首条检查两种格式、奇数尺寸、错位裁剪、补黑、行填充、短帧和归属；第二条先比对完整 JPEG 字节，再交替测两条路径各 21 次。
+
+```bash
+cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_jpeg_matches_canvas_for_packed_and_fallback_paths -- --exact
+cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_jpeg_cost -- --ignored --exact --nocapture
+```
+
+2026-12-19，合成 BGRx，从内存帧到 JPEG 的中位数 / P95（ms），同一二进制中的画布对照与新路径。含缩放和编码，不含真实桌面取帧、网络、模型或执行。
+
+| 输入 → 输出 | 原画布 | 新路径 |
+|---|---:|---:|
+| 1280×720 → 原尺寸 | 14.00 / 15.81 | 13.89 / 15.09 |
+| 1920×1080 → 原尺寸 | 33.28 / 52.86 | 32.78 / 52.94 |
+| 1920×1080 → 960×540 | 19.88 / 21.76 | 10.48 / 12.79 |
+| 2560×1440 → 1280×720 | 33.66 / 39.54 | 17.79 / 21.02 |
+
+主要收益在两倍缩小。原尺寸主要节省内存，未观察到稳定的尾延迟改善。没有引入 [yuvutils-rs](https://github.com/awxkee/yuvutils-rs)（无需独立 YUV 转换）或 [fast_image_resize](https://github.com/Cykooz/fast_image_resize/)（需要严格复现原整数均值和边缘规则）。也未启用编码器可选的 `simd`：本机 AVX2 与原标量编码跨构建对照，质量 70、69 组尺寸 × 4 种布局，276 项中有 80 项 JPEG 字节不同；同批像素只改布局、保留标量编码时，276 项均与原 RGB 编码逐字节一致。
+
 ### 浏览器对照
 
 The CDP benchmark launches an isolated synthetic Chromium profile and uses only `127.0.0.1`. On 2026-12-17, with 30 repetitions, three warm-up rounds and 138 AX nodes / 13 form rows, the measured steady-state results were:

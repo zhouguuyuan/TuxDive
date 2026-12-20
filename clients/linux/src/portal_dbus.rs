@@ -308,11 +308,52 @@ pub struct RawFrame {
 }
 
 impl RawFrame {
+    fn full_rect(&self) -> [i64; 4] {
+        [0, 0, i64::from(self.width), i64::from(self.height)]
+    }
+
+    fn encode(&self, rect: [i64; 4], max_w: u32, owner: Option<TargetBinding>) -> Result<Frame, String> {
+        use jpeg_encoder::ColorType;
+
+        // 只直读完整、无行填充的流。裁剪、补黑和其他布局仍由画布处理。
+        let scale = pixels::scale_factor(self.width, max_w);
+        let direct = rect == self.full_rect() && self.stride == self.width as usize * 4 && scale <= 2;
+        let colors = match (direct, self.format) {
+            (true, PixelFormat::BGRX) => Some((ColorType::Bgra, ColorType::Bgr)),
+            (true, PixelFormat::RGBX) => Some((ColorType::Rgba, ColorType::Rgb)),
+            _ => None,
+        };
+        if let Some((packed, averaged)) = colors {
+            let len = self.stride * self.height as usize;
+            let data = self.data.get(..len).ok_or("short image")?;
+            let (width, height) = (self.width / scale as u32, self.height / scale as u32);
+            let jpeg = if scale == 1 {
+                pixels::encode_jpeg(data, width, height, packed, pixels::JPEG_QUALITY)?
+            } else {
+                let half = half_size(data, self.stride);
+                pixels::encode_jpeg(&half, width, height, averaged, pixels::JPEG_QUALITY)?
+            };
+            return Ok(Frame {
+                jpeg,
+                width,
+                height,
+                owner,
+            });
+        }
+        let canvas = self.canvas(rect)?.fit_width(max_w);
+        Ok(Frame {
+            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
+            width: canvas.width,
+            height: canvas.height,
+            owner,
+        })
+    }
+
     fn canvas(&self, rect: [i64; 4]) -> Result<Canvas, String> {
         let rgb = pixels::to_rgb(&self.data, self.width, self.height, self.stride, self.format)?;
         let [x, y, w, h] = rect;
         // Portal 的整屏和单窗口流通常正好覆盖采集区，直接移交 RGB 缓冲区。
-        if rect == [0, 0, i64::from(self.width), i64::from(self.height)] {
+        if rect == self.full_rect() {
             return Ok(Canvas {
                 width: self.width,
                 height: self.height,
@@ -323,6 +364,21 @@ impl RawFrame {
         canvas.paste(&rgb, self.width, self.height, -x, -y, [0, 0, w, h]);
         Ok(canvas)
     }
+}
+
+// 保留 BGR 或 RGB 的顺序，忽略第四通道。与 Canvas::fit_width 一样，
+// 不完整的末行、末列直接舍弃，四个像素先求和再向下取整。
+fn half_size(data: &[u8], stride: usize) -> Vec<u8> {
+    let rows = data.chunks_exact(2 * stride);
+    let mut out = Vec::with_capacity(rows.len() * (stride / 8) * 3);
+    for pair in rows {
+        let (top, bottom) = pair.split_at(stride);
+        for (a, b) in top.chunks_exact(8).zip(bottom.chunks_exact(8)) {
+            let mean = |i: usize| (u16::from(a[i]) + u16::from(a[i + 4]) + u16::from(b[i]) + u16::from(b[i + 4])) / 4;
+            out.extend_from_slice(&[mean(0) as u8, mean(1) as u8, mean(2) as u8]);
+        }
+    }
+    out
 }
 
 pub trait FrameSource {
@@ -411,22 +467,15 @@ impl Capture for PortalCapture {
             plan.region[3],
         ];
         let r = pixels::to_canvas(region, [0.0, 0.0, bounds[2], bounds[3]], [f.width, f.height]);
-        let canvas = f.canvas(r)?;
         let owner = match (plan.keep.is_some(), self.target) {
             (false, _) => None,
             // The compositor streams only the picked window.
             (true, Some(t)) if self.session.stream.source_type == Some(portal::SOURCE_WINDOW) => Some(t),
             (true, _) => return Err("Private mode without a window stream".into()),
         };
-        let canvas = canvas.fit_width(pixels::frame_width());
-        let jpeg = canvas.jpeg(pixels::JPEG_QUALITY)?;
+        let frame = f.encode(r, pixels::frame_width(), owner)?;
         self.last = Arc::downgrade(&f);
-        Ok(Frame {
-            jpeg,
-            width: canvas.width,
-            height: canvas.height,
-            owner,
-        })
+        Ok(frame)
     }
 }
 
@@ -688,11 +737,88 @@ mod tests {
         assert_eq!(frame.canvas([-1, 1, 2, 1]).unwrap().rgb, [0, 0, 0, 7, 8, 9]);
     }
 
+    fn synthetic_frame(width: u32, height: u32, format: PixelFormat, padding: usize) -> RawFrame {
+        let stride = width as usize * 4 + padding;
+        let data = (0..stride * height as usize - padding)
+            .map(|i| (i * 73 + (i >> 5) * 17 + (i >> 13)) as u8)
+            .collect();
+        RawFrame {
+            width,
+            height,
+            stride,
+            format,
+            data,
+        }
+    }
+
+    #[test]
+    fn portal_jpeg_matches_canvas_for_packed_and_fallback_paths() {
+        let owner = Some(TargetBinding { pid: 42, start_time: 7 });
+        for format in [PixelFormat::BGRX, PixelFormat::RGBX] {
+            for padding in [0, 7] {
+                let mut f = synthetic_frame(39, 23, format, padding);
+                for rect in [f.full_rect(), [1, 0, 38, 23], [-1, 1, 39, 23]] {
+                    for cap in [0, 39, 20, 13] {
+                        let expected = f.canvas(rect).unwrap().fit_width(cap);
+                        let got = f.encode(rect, cap, owner).unwrap();
+                        assert_eq!(got.owner, owner);
+                        assert_eq!((got.width, got.height), (expected.width, expected.height));
+                        assert_eq!(got.jpeg, expected.jpeg(pixels::JPEG_QUALITY).unwrap());
+                    }
+                }
+                f.data.pop();
+                for cap in [39, 20] {
+                    assert_eq!(f.encode(f.full_rect(), cap, None).unwrap_err(), "short image");
+                }
+            }
+        }
+    }
+
+    fn compare_cost<T: PartialEq>(label: &str, paths: [&str; 2], render: impl Fn(bool) -> T) {
+        assert!(render(true) == render(false), "{label} 输出不一致");
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..21 {
+            for slot in [i % 2, 1 - i % 2] {
+                let start = std::time::Instant::now();
+                std::hint::black_box(render(slot == 1));
+                samples[slot].push(start.elapsed());
+            }
+        }
+        for (path, mut times) in paths.into_iter().zip(samples) {
+            times.sort_unstable();
+            println!("{label} {path} median={:?} p95={:?}", times[10], times[19]);
+        }
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：从合成 PipeWire 帧到 JPEG，不请求真实桌面"]
+    fn portal_jpeg_cost() {
+        for (w, h, cap) in [
+            (1280, 720, 1280),
+            (1920, 1080, 1920),
+            (1920, 1080, 1280),
+            (2560, 1440, 1280),
+        ] {
+            let f = synthetic_frame(w, h, PixelFormat::BGRX, 0);
+            let rect = f.full_rect();
+            compare_cost(&format!("{w}x{h} cap={cap}"), ["canvas", "direct"], |direct| {
+                if direct {
+                    f.encode(rect, cap, None).unwrap().jpeg
+                } else {
+                    f.canvas(rect)
+                        .unwrap()
+                        .fit_width(cap)
+                        .jpeg(pixels::JPEG_QUALITY)
+                        .unwrap()
+                }
+            });
+        }
+    }
+
     #[test]
     #[ignore = "手动 release 基准：合成 Private 帧，不请求真实桌面"]
     fn portal_frame_cost() {
         use std::hint::black_box;
-        use std::time::Instant;
 
         for (w, h) in [(1280, 720), (1920, 1080)] {
             let frame = Arc::new(RawFrame {
@@ -719,19 +845,7 @@ mod tests {
                 canvas.paste(&rgb, w, h, 0, 0, rect);
                 canvas
             };
-            assert_eq!(render(true), render(false));
-            let mut samples = [Vec::new(), Vec::new()];
-            for i in 0..21 {
-                for slot in [i % 2, 1 - i % 2] {
-                    let start = Instant::now();
-                    black_box(render(slot == 1));
-                    samples[slot].push(start.elapsed());
-                }
-            }
-            for (path, mut times) in ["copy", "shared"].into_iter().zip(samples) {
-                times.sort_unstable();
-                println!("{w}x{h} {path} median={:?} p95={:?}", times[10], times[19]);
-            }
+            compare_cost(&format!("{w}x{h}"), ["copy", "shared"], render);
         }
     }
 
