@@ -656,11 +656,47 @@ class Window(Gtk.ApplicationWindow):
             link.set_tooltip_text(f"Jump to {name} in activity")
             links.append(link)
             self.log_links[kind] = link
+        self.log_find = style(
+            Gtk.ToggleButton(icon_name="edit-find-symbolic", tooltip_text="Find in activity (Ctrl+F)"), "flat"
+        )
+        self.log_find.update_property([Gtk.AccessibleProperty.LABEL], ["Find in activity"])
+        findbar = self.log_findbar = row(4)
+        findbar.set_visible(False)
+        self.log_search = Gtk.SearchEntry(hexpand=True, placeholder_text="Find in activity", width_chars=8)
+        self.log_search.update_property([Gtk.AccessibleProperty.LABEL], ["Find in activity"])
+        findbar.append(self.log_search)
+        self.log_miss = style(Gtk.Label(label="No match"), "caption")
+        self.log_miss.set_visible(False)
+        findbar.append(self.log_miss)
+        for step, symbol, hint in ((-1, "go-up", "Previous match (Shift+Enter)"), (1, "go-down", "Next match (Enter)")):
+            arrow = button(None, lambda _, n=step: self.find_activity(n), symbol, "flat")
+            arrow.set_tooltip_text(hint)
+            arrow.update_property([Gtk.AccessibleProperty.LABEL], [hint])
+            findbar.append(arrow)
+        logbar.append(findbar)
+
+        def toggle_find(toggle):
+            active = toggle.get_active()
+            links.set_visible(not active)
+            findbar.set_visible(active)
+            if active:
+                self.log_search.grab_focus()
+            else:
+                self.log_search.set_text("")
+                self.logview.grab_focus()
+
+        self.log_find.connect("toggled", toggle_find)
+        self.log_search.connect("changed", lambda _: self.find_activity())
+        self.log_search.connect("stop-search", lambda _: self.log_find.set_active(False))
+        self.log_search.connect("activate", lambda _: self.find_activity(1))
+        self.log_search.connect("next-match", lambda _: self.find_activity(1))
+        self.log_search.connect("previous-match", lambda _: self.find_activity(-1))
         self.details = Gtk.CheckButton(label="Technical details", valign=Gtk.Align.CENTER)
         self.details.set_tooltip_text(
             "Show session IDs, raw status, and receipts for successful commands. Errors are always shown."
         )
         tools = row(9)
+        tools.append(self.log_find)
         tools.append(self.details)
         self.clear_log = button("Clear", lambda _: self.buffer.set_text(""), "edit-clear", "flat")
         tools.append(self.clear_log)
@@ -679,32 +715,26 @@ class Window(Gtk.ApplicationWindow):
         self.context_tag = self.buffer.create_tag("context", scale=0.94)
         log = scrolled(self.logview)
         bottom = 0
-        pending = 0
+        self.pending_scroll = 0
 
         def jump_to_event(kind):
-            nonlocal pending
-            if pending:
-                GLib.source_remove(pending)
-                pending = 0
-            # 即时定位，避免滚动动画与紧接着的清空、隐藏日志发生冲突。
-            start = self.buffer.get_iter_at_mark(self.buffer.get_mark(kind))
-            self.logview.get_vadjustment().set_value(self.logview.get_iter_location(start).y)
+            self.position_activity(self.buffer.get_iter_at_mark(self.buffer.get_mark(kind)))
 
         def scroll_after_layout(adj):
-            nonlocal pending
-            pending = 0
-            adj.set_value(bottom)
+            self.pending_scroll = 0
+            if not (self.log_find.get_active() and self.buffer.get_has_selection()):
+                adj.set_value(bottom)
 
         def follow_log(adj):
             # 首次显示时 GTK 会在同一轮排版中重置滚动位置。合并到排版后再跟随，不打断上翻阅读。
-            nonlocal bottom, pending
+            nonlocal bottom
             if not adj.get_page_size():
                 return
             new_bottom = max(0, adj.get_upper() - adj.get_page_size())
             for kind, link in self.log_links.items():
                 link.set_visible(new_bottom > 0 and self.buffer.get_mark(kind) is not None)
-            if new_bottom > bottom and not pending and adj.get_value() >= bottom - 2:
-                pending = GLib.idle_add(scroll_after_layout, adj)
+            if new_bottom > bottom and not self.pending_scroll and adj.get_value() >= bottom - 2:
+                self.pending_scroll = GLib.idle_add(scroll_after_layout, adj)
             bottom = new_bottom
 
         self.logview.get_vadjustment().connect("changed", follow_log)
@@ -717,6 +747,7 @@ class Window(Gtk.ApplicationWindow):
             log.set_visible(filled)
             self.clear_log.set_sensitive(filled)
             if not filled:
+                self.log_find.set_active(False)
                 self.details.set_visible(False)
                 for kind, link in self.log_links.items():
                     link.set_visible(False)
@@ -1182,8 +1213,43 @@ class Window(Gtk.ApplicationWindow):
             else "This demo uses a simulated screen and does not call a model."
         )
 
+    def position_activity(self, start, align=0):
+        # 即时定位，避免滚动动画与紧接着的清空、隐藏日志发生冲突。
+        if self.pending_scroll:
+            GLib.source_remove(self.pending_scroll)
+            self.pending_scroll = 0
+        adj = self.logview.get_vadjustment()
+        rect = self.logview.get_iter_location(start)
+        adj.set_value(rect.y - align * (adj.get_page_size() - rect.height))
+
+    def find_activity(self, step=0, *, appended_at=None):
+        query = self.log_search.get_text()
+        flags = Gtk.TextSearchFlags.VISIBLE_ONLY | Gtk.TextSearchFlags.CASE_INSENSITIVE
+        first, last = self.buffer.get_bounds()
+        selection = self.buffer.get_selection_bounds()
+        match = None
+        if query:
+            if appended_at is not None:
+                match = self.buffer.get_iter_at_offset(appended_at).forward_search(query, flags)
+            elif step < 0:
+                if selection:
+                    match = selection[0].backward_search(query, flags)
+                match = match or last.backward_search(query, flags)
+            else:
+                if step and selection:
+                    match = selection[1].forward_search(query, flags)
+                match = match or first.forward_search(query, flags)
+        self.log_miss.set_visible(bool(query) and not match)
+        if match:
+            self.buffer.select_range(*match)
+            self.position_activity(match[0], align=0.5)
+        elif selection:
+            self.buffer.place_cursor(selection[0])
+
     def toggle_details(self, button):
         self.detail_tag.props.invisible = not button.get_active()
+        if self.log_search.get_text():
+            self.find_activity()
 
     def log(self, text, tag=None, *, display=None, event=None):
         if self.test:
@@ -1191,6 +1257,7 @@ class Window(Gtk.ApplicationWindow):
         if tag is self.detail_tag:
             self.details.set_visible(True)
         end = self.buffer.get_end_iter()
+        appended_at = end.get_offset()
         if event:
             # 只按协议事件定位，回复正文里的换行和伪回执不产生标记。
             if mark := self.buffer.get_mark(event):
@@ -1205,6 +1272,9 @@ class Window(Gtk.ApplicationWindow):
             self.buffer.insert(end, line)
         else:
             self.buffer.insert_with_tags(end, line, tag)
+        # 等技术行的可见性标签生效后，只查找新增的完整行，不打断正在阅读的匹配项。
+        if self.log_miss.get_visible():
+            self.find_activity(appended_at=appended_at)
 
     def session_log(self, job, text):
         # 仅折叠已知的纯技术行；披露、拒绝、未知事件和失败原因始终保留。
@@ -1571,23 +1641,29 @@ class Window(Gtk.ApplicationWindow):
         if keyval == Gdk.KEY_Escape and self.job:
             self.cancel()
             return True
-        if (
-            self.stack.get_visible_child_name() == "history"
-            and self.history_search.get_sensitive()
-            and keyval == Gdk.KEY_f
-            and state & Gdk.ModifierType.CONTROL_MASK
-        ):
-            self.history_search.grab_focus()
+        page = self.stack.get_visible_child_name()
+        ctrl = state & Gdk.ModifierType.CONTROL_MASK
+        if keyval == Gdk.KEY_f and ctrl:
+            if page == "history" and self.history_search.get_sensitive():
+                self.history_search.grab_focus()
+                return True
+            if page == "task" and self.buffer.get_char_count():
+                self.log_find.set_active(True)
+                self.log_search.grab_focus()
+                return True
+        if page == "task" and self.log_find.get_active() and keyval == Gdk.KEY_Escape:
+            self.log_find.set_active(False)
             return True
-        if (
-            self.stack.get_visible_child_name() == "task"
-            and not self.job
-            and not self.dialog
-            and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)
-            and state & Gdk.ModifierType.CONTROL_MASK
-        ):
-            self.begin(None)
-            return True
+        if page == "task" and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if self.log_findbar.get_focus_child():
+                shift = state & Gdk.ModifierType.SHIFT_MASK
+                if self.log_search.get_focus_child() and (shift or ctrl):
+                    self.find_activity(-1 if shift else 1)
+                    return True
+                return False
+            if ctrl and not self.job and not self.dialog:
+                self.begin(None)
+                return True
         return False
 
     def cancel(self):

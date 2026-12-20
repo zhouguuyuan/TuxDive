@@ -451,7 +451,69 @@ def check(directory=None):
 
         jump("error", "Error details\nAction failed: c_000000000002")
         jump("reply", "Assistant reply\n最近一次回复\nError details\n<b>原样显示</b>")
+        assert window.on_key(None, Gdk.KEY_f, 0, Gdk.ModifierType.CONTROL_MASK)
+        assert window.log_find.get_active()
+
+        def match_offset():
+            return window.buffer.get_selection_bounds()[0].get_offset()
+
+        def selected_text():
+            bounds = window.buffer.get_selection_bounds()
+            return window.buffer.get_text(*bounds, False) if bounds else ""
+
+        def match_visible():
+            start = window.buffer.get_selection_bounds()[0]
+            rect = window.logview.get_iter_location(start)
+            view = window.logview.get_visible_rect()
+            return view.y <= rect.y and rect.y + rect.height <= view.y + view.height
+
+        def search(term, match):
+            window.log_search.set_text(term)
+            await_paint(GLib, window, "Activity search", window.log_search, lambda: selected_text() == match)
+            if match:
+                assert match_visible(), term
+
+        search("error", "Error")
+        first_match = match_offset()
+        window.log_search.emit("activate")
+        assert selected_text() == "Error" and match_offset() > first_match
+        window.log_search.emit("previous-match")
+        assert match_offset() == first_match
+        assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.SHIFT_MASK)
+        assert selected_text() == "Error" and match_offset() > first_match
+        assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
+        assert match_offset() == first_match and not window.job
+        window.launch.assert_not_called()
+        search("记录 38", "记录 38")
+        search("最近一次回复", "最近一次回复")
+        chinese_match = match_offset()
+        window.log("say: 最近一次回复")
+        await_paint(GLib, window, "Append matching activity", window.log_search)
+        assert match_offset() == chinese_match
+        search("incoming", "")
+        assert window.log_miss.get_visible()
+        window.log("incoming reply", window.detail_tag)
+        assert not selected_text()
+        window.log("incoming reply")
+        assert selected_text() == "incoming" and not window.log_miss.get_visible()
+        await_paint(GLib, window, "Locate new match", window.logview, match_visible)
+        search("ok=true", "")
+        window.details.set_active(True)
+        assert selected_text() == "ok=true"
+        window.details.set_active(False)
+        assert not selected_text() and window.log_miss.get_visible()
+        window.job = Mock()
+        window.stop_speaking = Mock()
+        assert window.on_key(None, Gdk.KEY_Escape, 0, 0)
+        window.job.cancel.assert_called_once_with()
+        assert window.log_find.get_active()
+        window.job = None
+        assert window.on_key(None, Gdk.KEY_Escape, 0, 0)
+        assert not window.log_find.get_active() and not window.log_search.get_text()
+        window.log_find.emit("clicked")
+        search("Error", "Error")
         window.clear_log.emit("clicked")
+        assert not window.log_find.get_active() and not window.log_search.get_text()
         assert not window.details.get_visible() and not visible_log()
         for kind, link in window.log_links.items():
             assert window.buffer.get_mark(kind) is None and not link.get_visible()
