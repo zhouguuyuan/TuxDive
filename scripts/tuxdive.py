@@ -545,7 +545,7 @@ class Window(Gtk.ApplicationWindow):
         self.task_warning.set_visible(False)
         prompt.append(self.task_warning)
         self.mic = button("", self.dictate, "audio-input-microphone", "flat", "mic")
-        self.mic.set_tooltip_text("本地听写 8 秒，识别后只填入任务框")
+        self.mic.set_tooltip_text("本地听写 8 秒，插入光标处或替换选中文字，不自动运行")
         self.mic.update_property([Gtk.AccessibleProperty.LABEL], ["本地听写 8 秒"])
         prompt.append(self.mic)
         composer.append(prompt)
@@ -744,7 +744,7 @@ class Window(Gtk.ApplicationWindow):
         return box
 
     def voice_tab(self):
-        box = page("语音与备注", "录音仅在本机识别。听写结果填入任务框后，仍需手动开始。")
+        box = page("语音与备注", "录音仅在本机识别。听写结果插入任务框的光标处或替换选中文字，不自动运行。")
         self.voice_controls = box
         voice = style(column(12), "panel")
         voice.append(section("本地听写", "audio-input-microphone"))
@@ -1195,8 +1195,34 @@ class Window(Gtk.ApplicationWindow):
         )
 
     def dictate(self, _):
+        # 禁用输入框会折叠选区，先保留光标与选区另一端的字符位置。
+        buf = self.task_buffer
+        anchor = buf.get_iter_at_mark(buf.get_selection_bound()).get_offset()
         self.log("本地听写：录音 8 秒，识别结果仅填入任务框。")
-        self.launch({"argv": [*PY, "dictate", SPEECH[self.speech.get_selected()]], "kind": "voice"})
+        self.launch(
+            {"argv": [*PY, "dictate", SPEECH[self.speech.get_selected()]], "kind": "voice"},
+            meta={"dictation": (buf.props.cursor_position, anchor)},
+        )
+
+    def finish_dictation(self, position, text):
+        buf = self.task_buffer
+        cursor, anchor = (buf.get_iter_at_offset(offset) for offset in position)
+        if text:
+            # GTK 会合并相邻的纯插入，即使分属不同 user action。无选区时原样
+            # 带回前一个完整字素，让这次替换可以独立撤销，不连带撤销手打的字。
+            if cursor.equal(anchor) and not cursor.is_start():
+                cursor.backward_cursor_position()
+                text = cursor.get_text(anchor) + text
+            buf.begin_user_action()
+            buf.delete(cursor, anchor)
+            buf.insert(cursor, text)
+            buf.end_user_action()
+        else:
+            buf.select_range(cursor, anchor)
+            self.log("未识别到语音，任务内容未更改。请靠近麦克风重试。")
+        self.stack.set_visible_child_name("task")
+        self.task_entry.grab_focus()
+        self.task_entry.scroll_mark_onscreen(buf.get_insert())
 
     def speech_status(self, *_):
         self.launch({"argv": [FREEFALL, "speech-model", "status"], "kind": "speech"})
@@ -1299,6 +1325,8 @@ class Window(Gtk.ApplicationWindow):
             if refresh == "speech":
                 GLib.idle_add(self.speech_status)
             self.controls_sensitive(True)
+            if meta and "dictation" in meta and text == "已结束" and not job.cancelled.is_set():
+                self.finish_dictation(meta["dictation"], meta["transcript"])
             self.stop.set_visible(False)
             self.state.set_text(text)
             self.state.remove_css_class("busy")
@@ -1316,9 +1344,8 @@ class Window(Gtk.ApplicationWindow):
             return
         elif kind in ("share", "confirm"):
             self.ask(job, kind, text)
-        elif kind == "voice":
-            self.task_buffer.set_text(text)
-            self.stack.set_visible_child_name("task")
+        elif kind == "voice" and job.meta and "dictation" in job.meta:
+            job.meta["transcript"] = text
         elif kind == "speech":
             lines = []
             for line in text.splitlines():

@@ -167,6 +167,51 @@ def history_safety(ui, window):
     window.launch.assert_not_called()
 
 
+def dictation_safety(ui, window):
+    # 仅模拟本机识别结果，不打开麦克风、下载模型或运行桌面任务。
+    buf = window.task_buffer
+    draft = "开头📝\n替换这里\n末尾"
+    original_history = window.history.copy()
+
+    def dictate(start, end, transcript, cancel=False, initial=draft):
+        buf.set_text("")
+        window.task_entry.emit("insert-at-cursor", initial)
+        buf.select_range(buf.get_iter_at_offset(start), buf.get_iter_at_offset(end))
+        window.mic.emit("clicked")
+        window.launch.assert_called_once()
+        assert window.launch.call_args.args[0]["kind"] == "voice"
+        job = window.job = ui["Job"](window)
+        job.meta = window.launch.call_args.kwargs["meta"]
+        window.launch.reset_mock()
+        window.controls_sensitive(False)
+        window.receive(job, "voice", transcript)
+        assert buf.props.text == initial
+        if cancel:
+            job.cancel()
+        window.receive(job, "end", "已停止" if cancel else "已结束")
+        window.launch.assert_not_called()
+        assert window.history == original_history and window.job is None
+
+    for prefix in ("", "桌面", "e\u0301"):
+        dictate(len(prefix), len(prefix), "操作", initial=prefix)
+        assert buf.props.text == prefix + "操作"
+        buf.undo()
+        assert buf.props.text == prefix
+        buf.redo()
+        assert buf.props.text == prefix + "操作"
+    dictate(4, 4, "插入\n")
+    assert buf.props.text == "开头📝\n插入\n替换这里\n末尾" and buf.props.cursor_position == 7
+    assert window.get_focus() is window.task_entry
+    dictate(8, 4, "<b>新内容</b>")
+    assert buf.props.text == "开头📝\n<b>新内容</b>\n末尾"
+    buf.undo()
+    assert buf.props.text == draft
+    dictate(4, 8, "")
+    assert buf.props.text == draft and buf.get_has_selection()
+    dictate(4, 8, "取消后不要写入", cancel=True)
+    assert buf.props.text == draft
+
+
 def check(directory=None):
     script = Path(__file__).resolve()
     entry = script.parents[1] / ".venv/bin/tuxdive" if directory else script.with_name("tuxdive.py")
@@ -413,6 +458,7 @@ def check(directory=None):
         view = window.stack.get_visible_child()
         assert view.get_hadjustment().get_upper() <= view.get_hadjustment().get_page_size()
         history_safety(ui, window)
+        dictation_safety(ui, window)
     finally:
         window.destroy()
 
