@@ -1,73 +1,75 @@
 # TuxDive on Linux
 
-TuxDive keeps Freefall's brain, wire protocol, safety gates and planner/decider split and adapts the platform to Linux. The GTK 4 front end starts its own authenticated brain on loopback and talks to the local Orchestra gateway.
+TuxDive 专为 Linux 桌面优化。它保留 Freefall 的 Brain、通信协议、规划与决策分工和安全检查，利用 AT-SPI 事件、PipeWire 帧和原生窗口接口缩短等待时间。GTK 4 前端在本机回环地址启动经过身份验证的 Brain；离线演示不需要 Orchestra 网关。
 
-## What runs where
+[返回项目 README](../README.md)
 
-- **Brain**: `freefall/` (unchanged Freefall protocol, default dry-run, owner-token HMAC proof, dangerous-action confirmation, kill switch).
-- **Planner (Super)**: `orchestra:super` → `agentos-superior` through the local Orchestra Anthropic-compatible gateway.
-- **Fast decisions (Sub)**: `structured:orchestra:sub` → `agentos-subordinate`.
-- **Client bridge**: `tuxdive-session` (Rust; wraps `freefall-client-core` and `freefall-linux`).
-- **Front end**: `scripts/tuxdive.py` installed as `.venv/bin/tuxdive` (GTK 4 with the system PyGObject).
+## 组件分工
 
-The gateway URL is discovered from `orchestra url` or `TUXDIVE_ORCHESTRA_URL` and must be `http://127.0.0.1:PORT`. No API key is stored or sent by the front end. A local gateway does not mean inference is local: tasks and shared frames can be forwarded to remote models and incur cost.
+- **Brain**：`freefall/`（沿用 Freefall 线协议；默认仅预演；使用所有者令牌 HMAC 证明、危险操作确认和急停开关）。
+- **规划器（Super）**：通过本地兼容 Anthropic API 的 Orchestra 网关调用 `orchestra:super` → `agentos-superior`。
+- **快速决策（Sub）**：`structured:orchestra:sub` → `agentos-subordinate`。
+- **客户端桥接**：Rust 程序 `tuxdive-session`，封装 `freefall-client-core` 与 `freefall-linux`。
+- **前端**：`scripts/tuxdive.py` 安装为 `.venv/bin/tuxdive`；使用系统 Python 的 GTK 4 与 PyGObject。
 
-## Build and run
+网关地址从 `orchestra url` 或 `TUXDIVE_ORCHESTRA_URL` 获取，必须是 `http://127.0.0.1:PORT`。前端不会保存或发送 API 密钥。本地网关不代表推理也在本机完成：任务和共享画面可能转发给远程模型并产生费用。
 
-Requirements: Linux x86_64 (Ubuntu/GNOME tested), Rust, pkg-config, libclang and PipeWire development headers (`build-essential pkg-config libclang-dev libpipewire-0.3-dev`), `python3-gi` and `gir1.2-gtk-4.0` for the system Python, and the project `.venv`.
+## 构建与启动
+
+依赖：Linux x86_64（已在 Ubuntu/GNOME 测试）、Rust、pkg-config、libclang、PipeWire 开发头文件（`build-essential pkg-config libclang-dev libpipewire-0.3-dev`），系统 Python 的 `python3-gi` 与 `gir1.2-gtk-4.0`。`make linux-app` 会自动创建项目 `.venv`（优先使用 `uv`，否则使用 `python3 -m venv`），并在其中安装 `.[dev]` 依赖。
 
 ```bash
-make linux-app        # builds and installs freefall-portal, tuxdive-session, tuxdive
-.venv/bin/tuxdive     # start the GTK front end
-.venv/bin/tuxdive --self-test   # offline demo: Brain + bridge + UI, no model or screen
-make linux-desktop    # optional per-user .desktop launcher
+make linux-app        # 构建并安装 freefall-portal、tuxdive-session、tuxdive
+.venv/bin/tuxdive     # 启动 GTK 前端
+.venv/bin/tuxdive --self-test   # 离线演示：Brain、桥接和界面；不调用模型、不共享屏幕
+make linux-desktop    # 可选：安装当前用户的 .desktop 启动器
 ```
 
-On a build machine without network, run the Cargo commands with `CARGO_NET_OFFLINE=true cargo build --offline --locked ...` after satisfying dependencies.
+离线构建机需先准备好依赖，再对 Cargo 构建命令使用 `CARGO_NET_OFFLINE=true cargo build --offline --locked ...`。
 
-如果编译 `libspa-sys` 时出现 `ar: ... invalid choice: 'cq'`，用 `type -a ar` 检查是否有同名命令。确认 `/usr/bin/ar --version` 为 GNU Binutils 后可用 `AR=/usr/bin/ar make linux-app`，无需修改系统 PATH。
+若编译 `libspa-sys` 时出现 `ar: ... invalid choice: 'cq'`，用 `type -a ar` 检查是否有同名命令。确认 `/usr/bin/ar --version` 显示 GNU Binutils 后，可运行 `AR=/usr/bin/ar make linux-app`，无需修改系统 PATH。
 
 ```bash
-.venv/bin/python -I -m freefall.desktop status   # local gateway/speech diagnostics, sends nothing
+.venv/bin/python -I -m freefall.desktop status   # 检查本地网关和语音配置；不发送数据
 ```
 
 ## GTK 任务工作台
 
-![TuxDive 深色工作台：任务输入、运行模式、共享目标与离线示例](assets/tuxdive-workbench.png)
+![TuxDive 深色工作台：任务输入、运行模式、共享目标与离线示例](site/task.png)
 
-首次使用，点 **填入离线示例**，再点 **开始任务**。离线模式只显示“模拟画面”，不会共享屏幕或调用模型。切回真实模式时会重新显示原先填写的目标，请核对目标和费用提示；点击“新任务”右侧的像素数可调整截图宽度。
+首次使用时，点击 **填入离线示例**，再点击 **开始任务**。此离线演示只显示“模拟画面”，不会共享屏幕或调用模型。切换到真实模式后，界面会重新显示先前填写的目标；请核对操作目标和费用提示。点击“新任务”右侧的像素数可调整截图宽度。
 
-在任务框中按 `Enter` 换行，`Tab` 移到下一个控件，`Ctrl+Enter` 开始任务。长行自动折行，任务框随内容增高，到达上限后可在框内上下滚动。提交时去除首尾空白，保留段落之间的空行和缩进。运行期间，按 `Esc` 或点击顶栏出现的 **停止** 取消。窄窗或矮窗中，侧栏会折叠成图标，悬停可查看名称。任务为空或后台操作缺少目标时，焦点移到对应输入框；提示只出现在输入区，不启动会话，也不写入运行记录。
+任务框中按 `Enter` 换行，按 `Tab` 移到下一个控件，按 `Ctrl+Enter` 开始任务。长行会自动折行，任务框随内容增高；达到上限后可在框内滚动。提交时会去除首尾空白，但保留段落间空行和缩进。运行期间按 `Esc` 或点击顶栏中的 **停止** 取消任务。窄窗或矮窗会将侧栏折叠为图标，悬停可查看名称。任务为空或后台操作缺少目标时，焦点会移到对应输入框；提示只显示在输入区，不会启动会话或写入运行记录。
 
-运行记录默认显示回复、服务披露、错误和命令回执汇总。勾选 **技术细节** 可查看会话编号、状态和成功命令的逐条回执；上翻阅读时暂停跟随，滚回底部后恢复。回执只说明命令返回结果，预演成功并不意味着已经对桌面执行了操作。记录超过一屏时，可点击 **最近回复** 或 **最近错误** 跳到对应段落；没有相应事件时不显示按钮。定位范围是上次清空显示以来的记录。使用 GTK 原生 [TextMark](https://docs.gtk.org/gtk4/class.TextMark.html) 标记协议事件的起点，与 [TextTag](https://docs.gtk.org/gtk4/class.TextTag.html) 共用一个文本缓冲区。展开技术细节不改变定位目标，也无需从助手正文中搜索错误关键字。
+运行记录默认显示回复、服务披露、错误和命令回执汇总。勾选 **技术细节** 可查看会话编号、状态和成功命令的逐条回执。向上滚动阅读时会暂停自动跟随，回到底部后恢复。回执只说明命令返回结果；仅预演成功不表示已对桌面执行操作。记录超过一屏时，可点击 **最近回复** 或 **最近错误** 跳转；没有对应事件时不显示按钮。定位范围从上次清空显示后开始。界面使用 GTK 原生 [TextMark](https://docs.gtk.org/gtk4/class.TextMark.html) 标记协议事件起点，并与 [TextTag](https://docs.gtk.org/gtk4/class.TextTag.html) 共用一个文本缓冲区。展开技术细节不会改变定位目标，也无需在助手正文中搜索错误关键字。
 
-在图形桌面中运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py`，用临时配置检查导航、设置、历史载入、快捷键、日志跟随和授权默认拒绝。用 `.venv/bin/tuxdive --self-test` 检查安装后的离线会话，不写入日常设置或历史。可在命令前加 `GTK_THEME=Adwaita`、`GTK_THEME=Adwaita:dark` 或 `GTK_THEME=HighContrast` 复测主题。
+在图形桌面中运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py`，使用临时配置检查导航、设置、历史载入、快捷键、日志跟随和授权默认拒绝。运行 `.venv/bin/tuxdive --self-test` 可检查安装后的离线会话，且不会写入日常设置或历史。可在命令前设置 `GTK_THEME=Adwaita`、`GTK_THEME=Adwaita:dark` 或 `GTK_THEME=HighContrast` 来复测主题。
 
-历史页按 `Ctrl+F` 搜索本机任务、应用名或已保存的回复，英文不区分大小写。**仅看失败** 显示会话失败或有失败回执的任务，可与关键词组合。展开可查看本次收到的成功和失败回执数；没有计数的旧记录只根据已保存状态筛选，不推断为零失败。切换筛选保留展开状态，**清空历史** 在搜索或筛选期间不可用。复用 GTK 的 [ListBox 筛选](https://docs.gtk.org/gtk4/method.ListBox.set_filter_func.html)，不复制或重排记录。没有任务运行时，搜索框中的 `Esc` 清除搜索；运行时优先停止任务。
+历史页按 `Ctrl+F` 搜索本机任务、应用名或已保存回复；英文搜索不区分大小写。**仅看失败** 筛选会话失败或包含失败回执的任务，也可与关键词组合。展开记录可查看本次收到的成功、失败回执数；旧记录若无计数，只按已保存状态筛选，不推断为零失败。切换筛选会保留展开状态；搜索或筛选期间不能 **清空历史**。此处复用 GTK 的 [ListBox 筛选](https://docs.gtk.org/gtk4/method.ListBox.set_filter_func.html)，不复制或重排记录。没有任务运行时，搜索框中的 `Esc` 会清除搜索；任务运行时则优先停止任务。
 
-要查看安装版的真实窗口，执行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview /tmp/tuxdive-preview`，指定一个尚不存在的目录。命令使用临时配置和历史运行一次离线演示，输出 `task.png`、`result.png`、展开回复的 `history.png`，以及 `voice.png`、`settings.png`、`diag.png` 和窄窗 `compact.png`。打开语音和诊断页不会启动录音或诊断。只渲染本次创建的 GTK 窗口，不截取桌面。保持窗口可见；Wayland 可能暂停被遮挡窗口的绘制。脚本根据 [GDK 帧时钟](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) 和控件尺寸判断绘制是否完成，超时会报告阶段和帧号。
+要查看安装版的真实窗口，运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview /tmp/tuxdive-preview`，并指定一个尚不存在的目录。此命令用临时配置和历史运行一次离线演示，生成 `task.png`、`result.png`、展开回复的 `history.png`，以及 `voice.png`、`settings.png`、`diag.png` 和窄窗 `compact.png`。打开语音页和诊断页不会启动录音或诊断。命令只渲染本次创建的 GTK 窗口，不截取桌面。请保持窗口可见；Wayland 可能暂停被遮挡窗口的绘制。脚本根据 [GDK 帧时钟](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) 和控件尺寸判断绘制是否完成；超时会报告阶段和帧号。
 
-`make linux-app` 将样式和图标装入 `.venv/share/tuxdive/`。`make linux-desktop` 在 `${XDG_DATA_HOME:-~/.local/share}` 下安装 `applications/io.github.tuxdive.Desktop.desktop` 和 `icons/hicolor/{scalable,symbolic}/apps/` 中同名的彩色及 `-symbolic` 图标。移除这三个文件即可撤销桌面入口，不影响设置和历史。旧版 `tuxdive.desktop` 不会被自动删除。
+`make linux-app` 会将样式和图标安装到 `.venv/share/tuxdive/`。可选的 `make linux-desktop` 会在 `${XDG_DATA_HOME:-~/.local/share}` 下安装 `applications/io.github.tuxdive.Desktop.desktop`，以及 `icons/hicolor/{scalable,symbolic}/apps/` 中同名的彩色图标和 `-symbolic` 图标。删除这三个文件即可撤销桌面启动器，不影响设置和历史。旧版 `tuxdive.desktop` 不会自动删除。
 
-布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。任务框复用 GTK 的 [TextView](https://docs.gtk.org/gtk4/class.TextView.html) 和 [ScrolledWindow](https://docs.gtk.org/gtk4/class.ScrolledWindow.html)，取代只能显示一行的 Entry，无需另装编辑器。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。启动器使用原创的 T、D 组合标志，另绘 16 像素单色版。侧栏使用五枚原创线性图标，由 GTK 按主题和选中状态着色。参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)和[界面图标规范](https://developer.gnome.org/hig/guidelines/ui-icons.html)。
+布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。任务框使用 GTK 的 [TextView](https://docs.gtk.org/gtk4/class.TextView.html) 和 [ScrolledWindow](https://docs.gtk.org/gtk4/class.ScrolledWindow.html)，替代只能显示一行的 Entry，无需另装编辑器。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。启动器采用原创的 T、D 组合标志，并另绘 16 像素单色版。侧栏使用五枚原创线性图标，由 GTK 根据主题和选中状态着色。设计参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)和[界面图标规范](https://developer.gnome.org/hig/guidelines/ui-icons.html)。
 
 ### 侧栏页面
 
-- **Task**: pick dry-run, guide, background or the offline demo; width and optional target app/pid; live log; share and per-action confirmation prompts; stop by button, Esc or the session stop shortcut.
-- **历史记录**：最近 100 条任务保存在 `${XDG_DATA_HOME:-~/.local/share}/tuxdive/history.json`。展开一条记录可查看完整任务、目标应用和最近保存的最多 5 条回复或错误，文字可选中复制。查看不会启动任务，**载入** 只回填表单。若会覆盖已编辑但未提交的任务文字，会先询问；替换、删除单条和清空全部均默认取消。删除和清空只在成功写入本机历史后更新列表。若新记录保存失败，会保留在当前窗口并停用刷新；检查磁盘空间与目录权限后，在关闭窗口前点击 **重试保存**。使用 GTK 原生 [Expander](https://docs.gtk.org/gtk4/class.Expander.html)，只在展开时创建结果控件。
-- **语音与备注**：将光标放到要补充的位置，或选中要替换的文字，再点麦克风听写 8 秒。识别仅在本机进行，不会自动开始任务。取消、失败或没识别到语音时保留原文。听写后按 `Ctrl+Z` 可撤销这次编辑，使用 GTK [TextBuffer 的用户操作分组](https://docs.gtk.org/gtk4/method.TextBuffer.begin_user_action.html)，不另存草稿副本。此页还可下载或移除本地 Whisper 模型，开启 `spd-say` 回复朗读，或管理应用备注（`freefall notes`）。
-- **设置**：查看模型角色、费用与隐私说明、急停及快捷键，或恢复默认设置。配置保存在 `${XDG_CONFIG_HOME:-~/.config}/tuxdive/settings.json`。共享目标在离开输入框时保存，其他选项在修改时保存。设置或历史写入失败时，工作区顶部会显示尚未保存的项目。**重试保存** 只重试失败的项目；仍有内容未保存时，关闭窗口默认取消退出。
-- **Diagnostics**: checks local binaries and runs `freefall.desktop status` (loopback `/v1/models` only).
+- **任务**：选择仅预演、操作指导、后台操作或离线演示；设置宽度和可选的目标应用/PID；查看实时记录；处理共享与逐项确认提示；通过按钮、`Esc` 或会话急停快捷键停止。
+- **历史记录**：最近 100 条任务保存在 `${XDG_DATA_HOME:-~/.local/share}/tuxdive/history.json`。展开记录可查看完整任务、目标应用，以及最近保存的最多 5 条回复或错误；文字可选中复制。查看记录不会启动任务，**载入** 只会回填表单。若载入会覆盖已编辑但未提交的任务文字，界面会先询问。替换、删除单条记录和清空全部记录均默认取消。删除操作仅在成功写入本机历史后更新列表。若新记录保存失败，会保留在当前窗口并停用刷新；请检查磁盘空间和目录权限，并在关闭窗口前点击 **重试保存**。此页使用 GTK 原生 [Expander](https://docs.gtk.org/gtk4/class.Expander.html)，仅在展开时创建结果控件。
+- **语音与备注**：将光标放在要补充文字的位置，或选中要替换的文字，再点击麦克风听写 8 秒。语音识别仅在本机运行，不会自动开始任务。取消、失败或没有识别出语音时，原文保持不变。听写后按 `Ctrl+Z` 可撤销整次编辑；这里使用 GTK [TextBuffer 用户操作分组](https://docs.gtk.org/gtk4/method.TextBuffer.begin_user_action.html)，不另存草稿副本。此页还可下载或移除本地 Whisper 模型、启用 `spd-say` 回复朗读，或管理应用备注（`freefall notes`）。
+- **设置**：查看模型角色、费用与隐私说明、急停和快捷键，或恢复默认设置。配置保存在 `${XDG_CONFIG_HOME:-~/.config}/tuxdive/settings.json`。共享目标在离开输入框时保存，其他选项在修改时保存。设置或历史写入失败时，工作区顶部会显示未保存项目。**重试保存** 只重试失败项目；仍有内容未保存时，关闭窗口默认取消退出。
+- **诊断**：检查本地二进制程序，并运行 `freefall.desktop status`（只查询回环地址的 `/v1/models`）。
 
-## Modes and safety
+## 运行模式与安全
 
-- `dry-run` is the default and never injects input.
-- `guide` only explains steps.
-- `background` targets one named app or `pid:N` and requires the system stop shortcut; input goes through the client safety gates.
-- `demo` uses the built-in fake screen and scripted demo planner.
-- **Drive is refused** until full-screen sharing consent, takeover/held-input release and double-ended owner checks are accepted on real hardware. The app does not offer it.
+- **离线演示（`demo`）**：使用内置模拟屏幕和脚本化演示规划器，不共享真实屏幕、不调用模型，也不对桌面输入。
+- **仅预演（`dry-run`）**：默认模式；不会注入键盘或鼠标输入。回执表示命令返回结果，不代表真实桌面操作已执行。
+- **操作指导（`guide`）**：只解释操作步骤，不执行操作。
+- **后台操作（`background`）**：只针对一个指定应用或 `pid:N`，并要求系统急停快捷键可用；输入仍须通过客户端安全门。它不同于离线演示，也不同于仅预演。
+- **Drive**：在真实硬件上完整验证全屏共享授权、接管/释放按住输入和两端所有者检查之前，系统会拒绝 Drive；GTK 应用目前不提供此模式。
 
-Real screen sharing goes through the GNOME ScreenCast portal on Wayland; refusal or revocation stops the run, and XWayland black frames are not treated as success. Model output and logs are never accepted as consent answers.
+Wayland 上的真实屏幕共享通过 GNOME ScreenCast portal 进行；用户拒绝或撤销授权都会停止任务。XWayland 黑帧不会被当作成功共享。模型输出和运行日志都不能代替用户对授权提示的确认。
 
 ## Experimental structured observation
 
@@ -202,21 +204,21 @@ The Linux client now has an event-coalesced AT-SPI observation fast path: a targ
 
 This benchmark is not a product execution mode yet. The normal path remains: one user sentence → the unchanged Freefall planner/decider/safety/executor chain → Linux client action. Structured observation remains an input-side optimization and does not introduce a new Brain or command protocol.
 
-## Linux `open` command
+## Linux `open` 命令
 
-`open "Name"` resolves a desktop entry (`$XDG_DATA_HOME/applications`, `~/.local/share/flatpak/exports/share/applications`, `/var/lib/flatpak/exports/share/applications`, `$XDG_DATA_DIRS/applications`) or a folder name/path (`~/Downloads`, `home`, `desktop`, …), or validates an `http://`, `https://`, `mailto:` link (draft only) and launches through `gio launch`/`gtk-launch`/`xdg-open` without a shell. Other schemes, userinfo, malformed escapes and control characters are refused. In private mode only the target app is allowed. The brain's decision-chain source (prompt, planner and decider loop, session hints) is kept identical to upstream Freefall; the Linux client only implements the `open` command it can receive.
+`open "Name"` 可解析桌面条目（`$XDG_DATA_HOME/applications`、`~/.local/share/flatpak/exports/share/applications`、`/var/lib/flatpak/exports/share/applications`、`$XDG_DATA_DIRS/applications`），或文件夹名称/路径（如 `~/Downloads`、`home`、`desktop`）；也可校验 `http://`、`https://`、`mailto:` 链接（仅生成预案）。启动通过 `gio launch`、`gtk-launch` 或 `xdg-open` 完成，不经 shell。其他 scheme、userinfo、格式错误的转义序列和控制字符都会被拒绝。Private 模式下只允许目标应用。Brain 的决策链源代码（提示词、规划器和决策器循环、会话提示）与上游 Freefall 保持一致；Linux 客户端只实现其收到的 `open` 命令。
 
-## Local speech
+## 本地语音
 
 ```bash
 uv pip install --python .venv/bin/python -e '.[dev,voice,local-stt]'
 .venv/bin/freefall speech-model install whisper:small
 ```
 
-Models are verified and stored under `~/.freefall/models`. Dictation and transcription stay local; TTS uses the system `spd-say`. Live duplex voice conversation is not wired into the GTK front end yet.
+模型会经过验证并存放在 `~/.freefall/models`。听写和转录均在本机完成；语音合成使用系统的 `spd-say`。GTK 前端尚未接入实时双向语音对话。
 
-## Verified and unverified
+## 已验证与尚未验证
 
-Verified locally: Rust `freefall-client-core` and `freefall-linux` unit tests, Python Orchestra/provider/desktop/prompt tests, `ruff`, `tuxdive --self-test` (offline demo end to end through bridge and UI), `freefall.desktop status` against the local gateway's model list.
+已在本机验证：Rust `freefall-client-core` 和 `freefall-linux` 单元测试、Python Orchestra/provider/desktop/prompt 测试、`ruff`、`tuxdive --self-test`（通过桥接和界面的端到端离线演示），以及针对本地网关模型列表的 `freefall.desktop status`。
 
-Not yet verified on real hardware: real Orchestra model turns, real Portal share/confirmation/stop flows through the GTK app, real microphone dictation and Whisper output, `spd-say` playback, and real `open` launches on a live desktop. Still missing versus the macOS app: live voice conversation, on-screen drawing overlay, image clipboard (`copy X Y W H`), updater UI, shortcut recorder and model/key management UI.
+尚未在真实硬件上验证：真实 Orchestra 模型回合；GTK 应用中的真实 Portal 共享、确认和停止流程；真实麦克风听写及 Whisper 输出；`spd-say` 播放；以及在实际桌面启动 `open` 的效果。相较 macOS 应用仍缺少：实时语音对话、屏幕绘图覆盖层、图像剪贴板（`copy X Y W H`）、更新器界面、快捷键录制器，以及模型/密钥管理界面。
