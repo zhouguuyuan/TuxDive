@@ -15,6 +15,14 @@
 .tuxdive .status { color: @muted; padding: 0 12px; font-size: 13px; }
 .tuxdive .status.busy { color: @accent; }
 .tuxdive .status.failed { color: @warning; }
+.tuxdive .save-notice {
+  background: alpha(@warning,.08);
+  color: @warning;
+  border-bottom: 1px solid alpha(@warning,.22);
+  padding: 7px 16px;
+  font-size: 13px;
+}
+.tuxdive .save-notice button { color: @warning; font-weight: 600; }
 .tuxdive .sidebar { background: @rail; border-right: 1px solid @edge; padding: 20px 12px 14px; }
 .tuxdive .sidebar button {
   color: @muted;

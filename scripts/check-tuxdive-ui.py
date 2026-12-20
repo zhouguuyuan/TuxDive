@@ -118,11 +118,27 @@ def history_safety(ui, window):
     job.meta = {"task": "待保存任务", "mode": "demo", "target": ""}
     window.job = job
     window.receive(job, "end", "已结束")
-    assert window.unsaved.get_visible() and not window.refresh.get_sensitive()
+    assert window.unsaved_history and not window.refresh.get_sensitive()
     assert ui["load_history"]() == history and window.history[0]["task"] == "待保存任务"
+    # 两种文件同时写入失败，先恢复配置，历史仍须保留提示和待保存内容。
+    config_tmp = ui["config_dir"]() / "settings.json.tmp"
+    config_tmp.mkdir()
+    window.width.set_value(1120)
+    await_paint(GLib, window, "保存提示", window.save_notice)
+    assert window.save_message.get_text().startswith("设置和历史记录未保存")
+    assert ui["load_settings"]()["width"] != 1120
+    window.stop_speaking = Mock()
+    window.close()
+    dialog().get_default_widget().emit("clicked")
+    assert window.get_visible() and window.save_notice.get_visible()
+    config_tmp.rmdir()
+    window.retry_save.emit("clicked")
+    assert ui["load_settings"]()["width"] == 1120
+    assert window.save_message.get_text().startswith("历史记录未保存")
+    assert not window.refresh.get_sensitive()
     path.rmdir()
-    window.retry_history.emit("clicked")
-    assert not window.unsaved.get_visible() and window.refresh.get_sensitive()
+    window.retry_save.emit("clicked")
+    assert not window.save_notice.get_visible() and window.refresh.get_sensitive()
     assert ui["load_history"]() == window.history
     # 新任务不匹配失败筛选，点击首个可见结果只能删除其自身。
     assert not window.history_box.get_row_at_index(0).get_child_visible()
@@ -194,8 +210,11 @@ def check(directory=None):
         await_paint(GLib, window, "任务输入错误", window.input_error)
         assert window.invalid_entry is window.task_entry and window.get_focus().is_ancestor(window.task_entry)
         assert not window.buffer.get_char_count()
+        window.target.grab_focus()
         window.target.set_text("上次的应用")
-        assert window.input_error.get_visible()
+        assert ui["load_settings"]()["target"] == "" and window.input_error.get_visible()
+        window.task_entry.grab_focus()
+        assert ui["load_settings"]()["target"] == "上次的应用"
         window.demo.emit("clicked")
         window.launch.assert_not_called()
         assert not window.input_error.get_visible() and window.invalid_entry is None

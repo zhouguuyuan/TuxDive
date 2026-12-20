@@ -95,7 +95,7 @@ def load_settings():
 
 
 def save_settings(data):
-    save_json(config_dir() / "settings.json", data)
+    return save_json(config_dir() / "settings.json", data)
 
 
 HISTORY_LIMIT = 100
@@ -418,8 +418,20 @@ class Window(Gtk.ApplicationWindow):
         self.sidebar = style(column(6), "sidebar")
         self.sidebar.set_size_request(196, -1)
         self.root.append(self.sidebar)
+        content = column(0)
+        self.root.append(content)
+        self.unsaved_history = self.unsaved_settings = False
+        self.save_notice = style(row(10), "save-notice")
+        self.save_notice.set_visible(False)
+        self.save_notice.append(icon("dialog-warning", 18))
+        self.save_message = label("", "save-message")
+        self.save_message.set_hexpand(True)
+        self.save_notice.append(self.save_message)
+        self.retry_save = button("重试保存", self.retry_writes, None, "flat")
+        self.save_notice.append(self.retry_save)
+        content.append(self.save_notice)
         self.stack = Gtk.Stack(hexpand=True, vexpand=True, hhomogeneous=False, vhomogeneous=False)
-        self.root.append(self.stack)
+        content.append(self.stack)
         self.nav = {}
         self.wrap_rows = []
         for key, name, build in (
@@ -450,7 +462,7 @@ class Window(Gtk.ApplicationWindow):
         self.stack.connect("notify::visible-child-name", self.sync_nav)
         self.compact = self.short = self.narrow = False
         self.connect("realize", lambda w: w.get_surface().connect("layout", self.resize_nav))
-        self.apply_settings()
+        self.apply_settings(self.settings)
         self.loading = False
         self.render_history()
         self.present()
@@ -528,6 +540,9 @@ class Window(Gtk.ApplicationWindow):
         self.target = Gtk.Entry(hexpand=True)
         self.target.update_property([Gtk.AccessibleProperty.LABEL], ["共享目标"])
         self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "computer-symbolic")
+        target_focus = Gtk.EventControllerFocus()
+        target_focus.connect("leave", self.changed)
+        self.target.add_controller(target_focus)
         self.demo_scope = style(row(7), "demo-scope")
         self.demo_scope.set_hexpand(True)
         self.demo_scope.append(icon("video-display", 16))
@@ -694,12 +709,6 @@ class Window(Gtk.ApplicationWindow):
         actions.append(self.clear_all)
         bar.append(actions)
         box.append(bar)
-        self.unsaved = row()
-        self.unsaved.set_visible(False)
-        self.unsaved.append(label("新记录尚未写入磁盘，关闭窗口后会丢失。请检查权限和空间。", "input-error"))
-        self.retry_history = button("重试保存", lambda _: self.persist_history(self.history), None, "secondary")
-        self.unsaved.append(self.retry_history)
-        box.append(self.unsaved)
         self.history_box = style(Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE), "entries")
         self.history_box.set_valign(Gtk.Align.START)
         self.history_box.set_placeholder(empty_state("system-search", "没有匹配的记录", "换个关键词或取消筛选。"))
@@ -815,12 +824,12 @@ class Window(Gtk.ApplicationWindow):
         self.resolution.set_label(f"{self.width.get_value_as_int()} px")
         self.changed()
 
-    def apply_settings(self):
-        self.select_mode(self.settings["mode"])
-        self.target.set_text(self.settings["target"])
-        self.width.set_value(self.settings["width"])
-        self.speech.set_selected(SPEECH.index(self.settings["speech"]))
-        self.speak.set_active(self.settings["speak"])
+    def apply_settings(self, settings):
+        self.select_mode(settings["mode"])
+        self.target.set_text(settings["target"])
+        self.width.set_value(settings["width"])
+        self.speech.set_selected(SPEECH.index(settings["speech"]))
+        self.speak.set_active(settings["speak"])
         self.describe()
 
     def current_settings(self):
@@ -832,22 +841,44 @@ class Window(Gtk.ApplicationWindow):
             "speak": self.speak.get_active(),
         }
 
-    def changed(self, *_):
+    def changed(self, *_, force=False):
         if self.loading or self.test:
             return
-        self.settings = self.current_settings()
-        save_settings(self.settings)
+        current = self.current_settings()
+        # 只把写入成功的值当成基线，避免焦点切换和退出反复写同一份配置。
+        if current == self.settings and not force and not self.unsaved_settings:
+            return
+        self.unsaved_settings = not save_settings(current)
+        if not self.unsaved_settings:
+            self.settings = current
+        self.update_save_notice()
+
+    def update_save_notice(self):
+        pending = []
+        if self.unsaved_settings:
+            pending.append("设置")
+        if self.unsaved_history:
+            pending.append("历史记录")
+        self.save_notice.set_visible(bool(pending))
+        if pending:
+            self.save_message.set_text("和".join(pending) + "未保存。请检查目录权限和磁盘空间，关闭前重试。")
+
+    def retry_writes(self, _):
+        if self.unsaved_settings:
+            self.changed()
+        if self.unsaved_history:
+            self.persist_history(self.history)
 
     def select_mode(self, mode):
         self.mode.set_selected(MODES.index(mode) if mode in MODES else 0)
 
     def reset_settings(self, _):
-        self.settings = dict(DEFAULT_SETTINGS)
         self.loading = True
-        self.apply_settings()
+        self.apply_settings(DEFAULT_SETTINGS)
         self.loading = False
-        save_settings(self.settings)
-        self.log("已恢复默认设置。")
+        self.changed(force=True)
+        if not self.unsaved_settings:
+            self.log("已恢复默认设置。")
 
     def render_history(self):
         # 首次启动和后台任务结束时不为隐藏的页面创建整页控件。
@@ -958,10 +989,9 @@ class Window(Gtk.ApplicationWindow):
             dialog.connect("response", lambda d, _: d.destroy())
             dialog.present()
             return
-        self.unsaved.set_visible(not saved)
+        self.unsaved_history = not saved
         self.refresh.set_sensitive(saved)
-        if not saved and self.stack.get_visible_child_name() != "history":
-            self.log("历史记录保存失败，请在关闭窗口前到历史页重试保存。", event="error")
+        self.update_save_notice()
         if items is not self.history:
             self.history = items
             self.render_history()
@@ -1403,9 +1433,10 @@ class Window(Gtk.ApplicationWindow):
 
     def closing(self, *_):
         self.cancel()
-        self.stop_speaking()
-        if not self.loading and not self.test:
-            save_settings(self.current_settings())
+        self.changed()
+        if self.unsaved_settings or self.unsaved_history:
+            self.confirm("仍有内容未保存", "直接退出将丢失未保存的更改。取消后可重试保存。", self.destroy, "放弃并退出")
+            return True
         return False
 
 
