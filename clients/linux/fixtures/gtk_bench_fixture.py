@@ -61,7 +61,15 @@ def main():
     def change():
         nonlocal revision
         suffix = str(revision) if revision else ""
-        if os.path.exists(a.ready + ".change" + suffix):
+        trigger = a.ready + ".change" + suffix
+        if os.path.exists(trigger):
+            # 改名通知可能早于布局。只给基准提供同一版本的绘制边界，不延迟生产端的事件。
+            def painted(clock):
+                clock.disconnect(handler)
+                with open(trigger + ".painted", "x"):
+                    pass
+
+            handler = win.get_frame_clock().connect("after-paint", painted)
             grid.get_child_at(2, 0).set_label("Updated" + suffix)
             revision += 1
         return True

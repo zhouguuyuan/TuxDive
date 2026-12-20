@@ -148,17 +148,49 @@ impl NodeInfo {
     pub fn secure(&self) -> bool {
         self.role == ROLE_PASSWORD_TEXT || role(&self.role_name).1
     }
+    pub(crate) fn readable(&self, root: bool) -> bool {
+        !self.secure() && (root || has_state(&self.states, state::SHOWING))
+    }
     pub(crate) fn needs_text(&self, root: bool) -> bool {
-        (root || has_state(&self.states, state::SHOWING))
-            && !self.secure()
-            && matches!(role(&self.role_name).0, "field" | "terminal")
-            && self.has("Text")
+        self.readable(root) && matches!(role(&self.role_name).0, "field" | "terminal") && self.has("Text")
+    }
+    pub(crate) fn into_node(
+        self,
+        value: Option<String>,
+        root: bool,
+        target: TargetBinding,
+        region: [f64; 4],
+        frame: [u32; 2],
+    ) -> Option<AxNode> {
+        if !self.readable(root) {
+            return None;
+        }
+        Some(AxNode {
+            role: role(&self.role_name).0.into(),
+            value,
+            title: (!self.name.trim().is_empty()).then_some(self.name),
+            label: (!self.description.trim().is_empty()).then_some(self.description),
+            enabled: has_state(&self.states, state::ENABLED) || has_state(&self.states, state::SENSITIVE),
+            owner: Some(target),
+            rect: self.extents.map(|e| to_frame(e, region, frame)).unwrap_or_default(),
+            dialog: is_dialog(self.role, &self.role_name),
+            ..Default::default()
+        })
     }
     pub fn has(&self, iface: &str) -> bool {
         self.interfaces
             .iter()
             .any(|i| i == iface || i.rsplit('.').next() == Some(iface))
     }
+}
+
+/// 事件只用于定位需要重新读取的对象，不把信号正文当作控件数据。
+#[derive(Debug, Default, PartialEq)]
+pub enum Changes {
+    Clean,
+    Objects(Vec<String>),
+    #[default]
+    Full,
 }
 
 /// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
@@ -181,11 +213,15 @@ pub trait Source {
     }
     fn stop_watching(&mut self) {}
     /// 首次订阅、无法订阅或事件流中断时不得复用旧表。
-    fn unchanged(&mut self, _bus: &str) -> bool {
-        false
+    fn changes(&mut self, _bus: &str) -> Changes {
+        Changes::Full
     }
     fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
-    /// 仅接收已验证归属的同级子节点，按原顺序保留失败项的位置。
+    /// 仅核对祖先的状态与角色。无法单独核对时，退回完整遍历。
+    fn ancestors_readable(&mut self, _objects: &[ObjRef]) -> bool {
+        false
+    }
+    /// 仅接收已验证归属和祖先的非根节点，按原顺序保留失败项的位置。
     fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<(NodeInfo, Option<String>)>> {
         objects
             .iter()
@@ -215,6 +251,7 @@ pub trait Source {
     fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
 }
 
+pub(crate) const BATCH: usize = 8;
 pub const MAX_NODES: usize = 3000;
 pub const MAX_DEPTH: usize = 48;
 pub const MAX_TEXT: i32 = 500;
@@ -255,6 +292,8 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub obj: ObjRef,
+    pub child_count: Option<i32>,
+    pub parent: Option<usize>,
 }
 
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
@@ -311,42 +350,31 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize, info: NodeInfo, value: Option<String>) -> Option<AxNode> {
-        if depth > 0 && !has_state(&info.states, state::SHOWING) {
-            return None;
-        }
-        if info.secure() {
-            return None;
-        }
-        let norm = role(&info.role_name).0;
-        let rect = info
-            .extents
-            .map(|e| to_frame(e, self.region, self.frame))
-            .unwrap_or_default();
-        let mut a = AxNode {
-            role: norm.into(),
-            value,
-            title: (!info.name.trim().is_empty()).then_some(info.name),
-            label: (!info.description.trim().is_empty()).then_some(info.description),
-            enabled: has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE),
-            owner: Some(self.target),
-            rect,
-            dialog: is_dialog(info.role, &info.role_name),
-            ..Default::default()
-        };
+    fn node(
+        &mut self,
+        obj: &ObjRef,
+        depth: usize,
+        parent: Option<usize>,
+        info: NodeInfo,
+        value: Option<String>,
+    ) -> Option<AxNode> {
+        let child_count = info.child_count;
+        let mut a = info.into_node(value, depth == 0, self.target, self.region, self.frame)?;
+        let index = self.listed.len();
         self.listed.push(Listed {
+            parent,
             role: a.role.clone(),
             title: a.title.clone(),
             label: a.label.clone(),
-            rect,
+            rect: a.rect,
             obj: obj.clone(),
+            child_count,
         });
-        if info.child_count == Some(0) || depth == MAX_DEPTH || self.nodes == MAX_NODES {
+        if child_count == Some(0) || depth == MAX_DEPTH || self.nodes == MAX_NODES {
             return Some(a);
         }
         // 每个对象最多同时发送三个请求。先核对归属并扣除本批预算，
         // 再按原顺序递归；嵌套遍历不能透支已在途的节点。
-        const BATCH: usize = 8;
         let mut children = self.src.children(obj).unwrap_or_default().into_iter();
         while self.nodes < MAX_NODES {
             let limit = BATCH.min(MAX_NODES - self.nodes);
@@ -362,7 +390,7 @@ impl Walk<'_> {
             let results = self.src.read_children(&batch);
             for (child, result) in batch.iter().zip(results) {
                 if let Some((info, value)) = result
-                    && let Some(c) = self.node(child, depth + 1, info, value)
+                    && let Some(c) = self.node(child, depth + 1, Some(index), info, value)
                 {
                     a.children.push(c);
                 }
@@ -412,7 +440,7 @@ pub(crate) fn walk_apps(
         w.nodes += 1;
         if let Ok(info) = w.src.info(app) {
             let value = info.needs_text(true).then(|| w.src.text(app, MAX_TEXT)).flatten();
-            if let Some(a) = w.node(app, 0, info, value) {
+            if let Some(a) = w.node(app, 0, None, info, value) {
                 roots.push(a);
             }
         }
@@ -558,7 +586,7 @@ pub mod tests {
     /// A scripted AT-SPI bus: two applications, one of them the target.
     #[derive(Default)]
     pub struct FakeBus {
-        pub clean: bool,
+        pub pending: Changes,
         pub pids: HashMap<String, u32>,
         pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
         pub text_reads: Vec<ObjRef>,
@@ -739,10 +767,10 @@ pub mod tests {
 
     impl Source for FakeBus {
         fn change_pending(&self) -> Option<bool> {
-            Some(!self.clean)
+            Some(self.pending != Changes::Clean)
         }
-        fn unchanged(&mut self, _: &str) -> bool {
-            std::mem::replace(&mut self.clean, true)
+        fn changes(&mut self, _: &str) -> Changes {
+            std::mem::replace(&mut self.pending, Changes::Clean)
         }
         fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
             let root = "/org/a11y/atspi/accessible/root";
@@ -757,6 +785,13 @@ pub mod tests {
         }
         fn pid(&mut self, bus: &str) -> Option<u32> {
             self.pids.get(bus).copied()
+        }
+        fn ancestors_readable(&mut self, objects: &[ObjRef]) -> bool {
+            objects.iter().all(|o| {
+                self.nodes
+                    .get(o)
+                    .is_some_and(|n| n.0.readable(o.path == "/org/a11y/atspi/accessible/root"))
+            })
         }
         fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
             self.info_reads.push(o.clone());

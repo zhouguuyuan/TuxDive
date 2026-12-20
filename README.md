@@ -54,8 +54,9 @@ Press <kbd>Esc</kbd> in the workbench or click **Stop** to interrupt a task. On 
 
 ## Performance
 
-Our goal is to make Linux the fastest Freefall platform. Three changes target how quickly the client can observe a desktop update:
+Our goal is to make Linux the fastest Freefall platform. The client uses app-provided structure alongside authorized pixels:
 
+- **Read the controls that changed.** In Dry run or Guide, select one app by name or `pid:N`. AT-SPI notifications identify controls to reread, while Linux process and D-Bus ownership checks keep the observation tied to that app. Ambiguous changes trigger a full read. Across 20 button renames in a synthetic 43-element GTK form, median structured read time was **1.52 ms** versus **9.42 ms** for a batched full read. [Same-window measurements against full reads and upstream Freefall](docs/tuxdive-linux.md#incremental-private-window-reads)
 - **React to changes.** AT-SPI can signal that a control changed before the compositor delivers new pixels. The client checks for the new PipeWire frame rather than waiting for the next periodic capture. [Frame timing](docs/tuxdive-linux.md#wayland-frame-timing)
 - **Scale directly from source pixels.** For synthetic 3840 × 2160 Wayland frames resized to 1280 × 720, median resize and JPEG time fell from **46.90 ms to 16.98 ms** in a same-binary comparison on December 20, 2026. The JPEG bytes were identical. X11 uses the same scaling kernel on its RGB canvas. [Method, P95 and reproduction](docs/tuxdive-linux.md#shared-linux-scaling-path)
 - **Avoid encoding the same frame twice.** A JPEG can be reused only for the same PipeWire publication, window owner, crop and width limit. [Reuse conditions and costs](docs/tuxdive-linux.md#reusing-a-published-frame)

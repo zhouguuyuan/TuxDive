@@ -130,7 +130,18 @@ fn main() {
         }
     }
     let change_seen_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let frame_updates = frame_updates(ax, target, region, trigger, repeats.min(5));
+    let frame_count = repeats.min(5);
+    let frame_updates = frame_updates(ax, target, region, trigger.clone(), frame_count);
+    let observer = AtspiAx::new(DbusSource::connect().expect("无障碍总线不可用"), Box::new(ProcProbe));
+    let (changed_observe, changed_full) = changed_updates(
+        observer,
+        target,
+        region,
+        frame,
+        &trigger,
+        frame_count + 1,
+        repeats.min(20),
+    );
     println!(
         "{}",
         serde_json::json!({
@@ -138,8 +149,84 @@ fn main() {
             "listed_nodes": expected.1.len(), "elements": elements.len(),
             "full": timings(times), "hits": timings(hits),
             "change_seen_ms": change_seen_ms, "frame_updates_ms": frame_updates,
+            "changed_observe": timings(changed_observe), "changed_full": timings(changed_full),
         })
     );
+}
+
+#[cfg(target_os = "linux")]
+fn changed_updates(
+    mut ax: freefall_linux::ax::AtspiAx<freefall_linux::atspi_dbus::DbusSource>,
+    target: freefall_client_core::privacy::TargetBinding,
+    region: [f64; 4],
+    frame: [u32; 2],
+    trigger: &str,
+    first_revision: usize,
+    count: usize,
+) -> (Vec<f64>, Vec<f64>) {
+    use freefall_client_core::backend::Accessibility;
+    use freefall_client_core::privacy::element_table;
+    use freefall_linux::atspi::read_tree;
+    use freefall_linux::proc::ProcProbe;
+    use std::time::{Duration, Instant};
+
+    let initial = ax
+        .observe(target, region, frame)
+        .expect("初始观察失败")
+        .expect("初始观察未执行完整读取");
+    let initial_title = format!("Updated{}", first_revision - 1);
+    let initial_elements = element_table(&initial, target, frame).0;
+    assert!(
+        initial_elements
+            .iter()
+            .any(|e| e.title.as_deref() == Some(initial_title.as_str())),
+        "观察者初始树未包含预期标签"
+    );
+    assert!(
+        !initial_elements
+            .iter()
+            .any(|e| e.value.as_deref() == Some("bench-secret"))
+    );
+
+    let mut observed_ms = Vec::with_capacity(count);
+    let mut full_ms = Vec::with_capacity(count);
+    for revision in first_revision..first_revision + count {
+        let expected_title = format!("Updated{revision}");
+        let marker = format!("{trigger}{revision}.painted");
+        std::fs::File::create_new(format!("{trigger}{revision}")).expect("无法通知合成窗口");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !std::path::Path::new(&marker).exists() || !ax.frame_pending().expect("合成窗口事件订阅失效") {
+            assert!(Instant::now() < deadline, "未及时收到绘制和变更通知：{revision}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // 同一绘制版本交替先后次序，不把通知和布局时间算进读取时间。
+        let mut trees = [Vec::new(), Vec::new()];
+        for slot in [revision % 2, 1 - revision % 2] {
+            let started = Instant::now();
+            if slot == 0 {
+                trees[0] = ax
+                    .observe(target, region, frame)
+                    .expect("变化观察失败")
+                    .expect("未刷新变化树");
+                observed_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            } else {
+                trees[1] = read_tree(&mut ax.src, target, &ProcProbe, region, frame)
+                    .expect("变化后的独立完整读取失败")
+                    .0;
+                full_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        assert!(trees[0] == trees[1], "变化观察与完整读取的整棵树不一致：{revision}");
+        let elements = element_table(&trees[0], target, frame).0;
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.title.as_deref() == Some(expected_title.as_str())),
+            "未读到新标签：{revision}"
+        );
+        assert!(!elements.iter().any(|e| e.value.as_deref() == Some("bench-secret")));
+    }
+    (observed_ms, full_ms)
 }
 
 /// 合成截图和内存接收端，使用真实 GTK 事件、任务循环、归属检查和元素表序列化。

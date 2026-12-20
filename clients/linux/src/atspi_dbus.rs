@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
-use crate::atspi::{NodeInfo, ObjRef, Source, press_action_index};
+use crate::atspi::{Changes, NodeInfo, ObjRef, Source, press_action_index};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -34,16 +34,47 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
 }
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
-// 专用连接只接收目标的信号。消费线程不解析正文，事件风暴合并为一个失效位。
+// 只信任订阅目标的对象路径。属性事件只看属性名，不使用信号携带的新值。
+fn local_change(msg: &zbus::Message) -> Option<String> {
+    let header = msg.header();
+    if header.interface()?.as_str() != "org.a11y.atspi.Event.Object" {
+        return None;
+    }
+    match header.member()?.as_str() {
+        "BoundsChanged" | "VisibleDataChanged" => {}
+        "PropertyChange" => {
+            let body = msg.body();
+            let (key, _) = body.data().deserialize::<&str>().ok()?;
+            if !matches!(key, "accessible-name" | "accessible-description") {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    header.path().map(ToString::to_string)
+}
+
+fn record_change(changes: &mut Changes, path: Option<String>) {
+    let Some(path) = path else {
+        *changes = Changes::Full;
+        return;
+    };
+    match changes {
+        Changes::Full => {}
+        Changes::Clean => *changes = Changes::Objects(vec![path]),
+        Changes::Objects(paths) if paths.contains(&path) => {}
+        Changes::Objects(paths) if paths.len() < crate::atspi::BATCH => paths.push(path),
+        Changes::Objects(_) => *changes = Changes::Full,
+    }
+}
+
+// 每个目标仅保留一个批次。结构变化、未知事件和溢出一律要求重新遍历。
 struct Watch {
     bus: String,
     connection: Connection,
-    dirty: Arc<AtomicBool>,
+    dirty: Arc<Mutex<Changes>>,
     reader: std::thread::JoinHandle<()>,
 }
 
@@ -69,15 +100,16 @@ impl Watch {
                 &("Object:", Vec::<String>::new(), bus),
             )
             .map_err(e)?;
-        let dirty = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(Mutex::new(Changes::Clean));
         let flag = dirty.clone();
         let reader = std::thread::Builder::new()
             .name("atspi-events".into())
             .spawn(move || {
                 for result in events {
-                    flag.store(true, Ordering::Release);
-                    if result.is_err() {
-                        break;
+                    let Ok(msg) = result else { break };
+                    let mut pending = flag.lock().unwrap();
+                    if *pending != Changes::Full {
+                        record_change(&mut pending, local_change(&msg));
                     }
                 }
             })
@@ -177,22 +209,27 @@ impl DbusSource {
         T::try_from(v).map_err(e)
     }
 
-    async fn read_info(&self, o: &ObjRef) -> Result<NodeInfo, String> {
+    // 祖先核验和完整读取共用此步骤，不请求名称、描述或文本。
+    async fn read_guard(&self, o: &ObjRef) -> Result<NodeInfo, String> {
         let (b, p) = (o.bus.as_str(), o.path.as_str());
-        // 第一批只查询状态和两种角色标识。确认可见、非密码后才取属性。
         let (states, role, role_name) = join3(
             self.call_async::<_, Vec<u32>>(b, p, ACCESSIBLE, "GetState", &()),
             self.call_async(b, p, ACCESSIBLE, "GetRole", &()),
             self.call_async(b, p, ACCESSIBLE, "GetRoleName", &()),
         )
         .await;
-        let mut info = NodeInfo {
+        Ok(NodeInfo {
             states: states?,
             role: role?,
             role_name: role_name?,
             ..Default::default()
-        };
-        if info.secure() || (p != ROOT && !crate::atspi::has_state(&info.states, crate::atspi::state::SHOWING)) {
+        })
+    }
+
+    async fn read_info(&self, o: &ObjRef) -> Result<NodeInfo, String> {
+        let (b, p) = (o.bus.as_str(), o.path.as_str());
+        let mut info = self.read_guard(o).await?;
+        if !info.readable(p == ROOT) {
             return Ok(info);
         }
         let (interfaces, props) = join(
@@ -276,24 +313,27 @@ impl DbusSource {
 impl Source for DbusSource {
     fn change_pending(&self) -> Option<bool> {
         let watch = self.watch.as_ref()?;
-        (!watch.reader.is_finished()).then(|| watch.dirty.load(Ordering::Acquire))
+        (!watch.reader.is_finished()).then(|| *watch.dirty.lock().unwrap() != Changes::Clean)
     }
 
     fn stop_watching(&mut self) {
         self.watch = None;
     }
 
-    fn unchanged(&mut self, bus: &str) -> bool {
+    fn changes(&mut self, bus: &str) -> Changes {
         if let Some(w) = &self.watch
             && w.bus == bus
         {
-            return !w.reader.is_finished() && !w.dirty.swap(false, Ordering::AcqRel);
+            if w.reader.is_finished() {
+                return Changes::Full;
+            }
+            return std::mem::replace(&mut *w.dirty.lock().unwrap(), Changes::Clean);
         }
         if self.unsupported.as_deref() != Some(bus) {
             self.watch = Watch::start(&self.address, bus).ok();
             self.unsupported = self.watch.is_none().then(|| bus.to_owned());
         }
-        false
+        Changes::Full
     }
 
     fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
@@ -328,6 +368,16 @@ impl Source for DbusSource {
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
         zbus::block_on(self.read_info(o))
+    }
+
+    fn ancestors_readable(&mut self, objects: &[ObjRef]) -> bool {
+        zbus::block_on(join_all(objects.iter().map(|obj| async {
+            self.read_guard(obj)
+                .await
+                .is_ok_and(|info| info.readable(obj.path == ROOT))
+        })))
+        .into_iter()
+        .all(|ok| ok)
     }
 
     fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<(NodeInfo, Option<String>)>> {
@@ -403,5 +453,45 @@ impl Source for DbusSource {
         } else {
             Err("bad_command: the field refused the text".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_only_local_changes_and_never_downgrades_a_full_refresh() {
+        let event = |member: &str, detail: &str| {
+            let msg = zbus::Message::signal("/button", "org.a11y.atspi.Event.Object", member)
+                .unwrap()
+                .build(&(
+                    detail,
+                    0i32,
+                    0i32,
+                    Value::from("not a trusted value"),
+                    std::collections::HashMap::<String, Value>::new(),
+                ))
+                .unwrap();
+            local_change(&msg)
+        };
+        let mut changes = Changes::Clean;
+        record_change(&mut changes, event("PropertyChange", "accessible-name"));
+        record_change(&mut changes, event("BoundsChanged", ""));
+        assert_eq!(changes, Changes::Objects(vec!["/button".into()]));
+        for (member, detail) in [
+            ("ChildrenChanged", "add"),
+            ("StateChanged", "showing"),
+            ("PropertyChange", "accessible-role"),
+            ("TextChanged", "insert"),
+            ("Other", ""),
+        ] {
+            assert_eq!(event(member, detail), None);
+        }
+        for i in 0..crate::atspi::BATCH {
+            record_change(&mut changes, Some(format!("/node{i}")));
+        }
+        record_change(&mut changes, event("VisibleDataChanged", ""));
+        assert_eq!(changes, Changes::Full);
     }
 }
