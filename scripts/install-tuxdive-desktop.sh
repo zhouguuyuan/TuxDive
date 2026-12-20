@@ -20,8 +20,7 @@ cat >"$TMP" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=TuxDive
-Comment=Computer-use agent with local Orchestra planning and a GTK 4 front end
-Comment[zh_CN]=桌面任务预演、操作指导与应用助手
+Comment=Preview Linux desktop tasks and run actions in a selected app
 Exec="$APP"
 TryExec=$APP
 Icon=$ID

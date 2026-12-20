@@ -1,9 +1,9 @@
 #!/usr/bin/python3 -I
-"""TuxDive 的 GTK 4 前端。
+"""TuxDive GTK 4 desktop app.
 
-系统 GTK 与项目虚拟环境分开：本文件用系统 Python 运行，只通过子进程管道
-和 JSON 行与 .venv 里的 Brain、tuxdive-session 通信。模型文本只作为显示，
-授权回答只能来自共享/确认对话框里用户的点击。
+System GTK is separate from the project virtual environment. This file runs with system Python and communicates through subprocess pipes
+and JSON lines with Brain and tuxdive-session in .venv. Model text is display-only;
+authorization responses come only from the user clicking a share or confirmation dialog.
 """
 
 import collections
@@ -27,18 +27,17 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 BIN = Path(__file__).resolve().parent
 APP_ID = "io.github.tuxdive.Desktop"
-STOP_INFO = "系统急停键由桌面环境绑定，绑定成功后会显示在顶栏。"
-PHASES = {"status: Listening": "等待中", "status: Thinking": "思考中", "status: Working": "执行中"}
+STOP_INFO = "The desktop environment controls the emergency stop shortcut. It appears in the header when configured."
+PHASES = {"status: Listening": "Waiting", "status: Thinking": "Thinking", "status: Working": "Working"}
 SESSION_MESSAGES = {
-    "brain verified: it is the brain this launch started": "已验证本次启动的 Brain。",
-    "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer":
-        "无托管服务：Brain 的规划、安全检查和语音识别均在本机运行。",
+    "brain verified: it is the brain this launch started": "Verified the Brain started for this session.",
+    "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer": "No hosted services: Brain planning, safety checks, and speech recognition run locally.",
 }
 ART = BIN.parent / "share" / "tuxdive" if BIN.name == "bin" else BIN.parent / "clients/linux/packaging/tuxdive"
 PY = [str(BIN / "python"), "-I", "-m", "freefall.desktop"]
 FREEFALL = str(BIN / "freefall")
 MODES = ["dry-run", "guide", "background", "demo"]
-MODE_LABELS = ["仅预演", "操作指导", "后台操作", "离线演示"]
+MODE_LABELS = ["Dry run", "Guide", "Background", "Offline demo"]
 SPEECH = ["whisper:small", "whisper:turbo", "parakeet:v3", "canary:180m-flash"]
 DEFAULT_SETTINGS = {
     "mode": "dry-run",
@@ -99,11 +98,17 @@ def save_settings(data):
 
 
 HISTORY_LIMIT = 100
-FAILURE_STATES = ("失败", "有操作失败")
+FAILURE_STATES = ("Failed", "Actions failed")
+LEGACY_STATES = {"失败": "Failed", "有操作失败": "Actions failed", "已结束": "Finished", "已停止": "Stopped"}
+
+
+def history_status(item):
+    status = str(item.get("status", ""))
+    return LEGACY_STATES.get(status, status)
 
 
 def receipt_summary(ok, failed):
-    return f"{ok} 项成功，{failed} 项失败。"
+    return f"{ok} succeeded, {failed} failed."
 
 
 def history_counts(item):
@@ -116,7 +121,7 @@ def history_counts(item):
 
 def had_failures(item):
     counts = history_counts(item)
-    return item.get("status") in FAILURE_STATES or (counts is not None and counts[1] > 0)
+    return history_status(item) in FAILURE_STATES or (counts is not None and counts[1] > 0)
 
 
 def load_history():
@@ -206,20 +211,20 @@ class Job:
         GLib.idle_add(self.ui.receive, self, kind, message)
 
     def run(self, request):
-        status = "失败"
+        status = "Failed"
         try:
             if "argv" in request:
                 self.command(request)
             else:
                 self.session(request)
-            status = "已结束"
+            status = "Finished"
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as exc:
             tail = " | ".join(list(self.stderr_tail)[-3:])
-            self.post("error", f"{exc}（{tail}）" if tail else str(exc))
+            self.post("error", f"{exc} ({tail})" if tail else str(exc))
         finally:
             reap(self.client)
             reap(self.brain)
-            self.post("end", "已停止" if self.cancelled.is_set() else status)
+            self.post("end", "Stopped" if self.cancelled.is_set() else status)
 
     def command(self, request):
         self.client = spawn(request["argv"])
@@ -227,7 +232,7 @@ class Job:
             return
         out, err = self.client.communicate(timeout=request.get("timeout", 90))
         if self.client.returncode:
-            detail = (err or out).strip() or f"退出码 {self.client.returncode}"
+            detail = (err or out).strip() or f"Exit code {self.client.returncode}"
             raise RuntimeError(detail)
         self.post(request.get("kind", "log"), out.strip())
 
@@ -248,13 +253,13 @@ class Job:
         try:
             line = ready_line.get(timeout=15)
         except queue.Empty:
-            raise RuntimeError("Brain 启动超时，请检查 Orchestra 和终端错误") from None
+            raise RuntimeError("Brain startup timed out. Check Orchestra and terminal errors.") from None
         if not line:
-            raise RuntimeError("Brain 未启动，请检查 orchestra url 和终端错误")
+            raise RuntimeError("Brain did not start. Check the Orchestra URL and terminal errors.")
         threading.Thread(target=self._drain_stdout, args=(self.brain,), daemon=True).start()
         ready = json.loads(line)
         env["FREEFALL_OWNER_BRAIN"] = f"ws://127.0.0.1:{int(ready['port'])}/v1/session"
-        self.post("log", f"规划：{ready['planner']}　决策：{ready['decider']}")
+        self.post("log", f"Planner: {ready['planner']}   Decider: {ready['decider']}")
         self.client = spawn([str(BIN / "tuxdive-session")], env, drain=True, job=self)
         if self.cancelled.is_set():
             return
@@ -266,7 +271,7 @@ class Job:
             event = json.loads(line)
             self.post(event["kind"], event["text"])
         if self.client.wait():
-            raise RuntimeError("会话未正常完成")
+            raise RuntimeError("Session did not finish successfully")
 
     @staticmethod
     def _drain_stdout(proc):
@@ -342,20 +347,29 @@ def install_theme():
     def update(settings, *_):
         name = os.environ.get("GTK_THEME", settings.props.gtk_theme_name).lower()
         contrast = settings.find_property("gtk-interface-contrast")
-        if ("highcontrast" in name or "high-contrast" in name
-                or (contrast and settings.props.gtk_interface_contrast == Gtk.InterfaceContrast.MORE)):
+        if (
+            "highcontrast" in name
+            or "high-contrast" in name
+            or (contrast and settings.props.gtk_interface_contrast == Gtk.InterfaceContrast.MORE)
+        ):
             provider.load_from_data(b"")
             return
         dark = "dark" in name or settings.props.gtk_application_prefer_dark_theme
         if "GTK_THEME" not in os.environ and settings.find_property("gtk-interface-color-scheme"):
             dark = dark or settings.props.gtk_interface_color_scheme == Gtk.InterfaceColorScheme.DARK
         colors = {
-            "canvas": ("#fbfbfc", "#1b1b1e"), "rail": ("#f1f1f4", "#141416"),
-            "surface": ("#ffffff", "#242428"), "field": ("#f3f3f6", "#303035"),
-            "ink": ("#202025", "#f2f2f4"), "muted": ("#606069", "#aaaab4"),
-            "edge": ("#e0e0e5", "#343439"), "rim": ("#cdccd4", "#49494f"),
-            "accent": ("#6043bf", "#bcacff"), "action": ("#6849cc", "#b7a5ff"),
-            "on_action": ("#ffffff", "#20193c"), "warning": ("#b72d34", "#ff9999"),
+            "canvas": ("#fbfbfc", "#1b1b1e"),
+            "rail": ("#f1f1f4", "#141416"),
+            "surface": ("#ffffff", "#242428"),
+            "field": ("#f3f3f6", "#303035"),
+            "ink": ("#202025", "#f2f2f4"),
+            "muted": ("#606069", "#aaaab4"),
+            "edge": ("#e0e0e5", "#343439"),
+            "rim": ("#cdccd4", "#49494f"),
+            "accent": ("#6043bf", "#bcacff"),
+            "action": ("#6849cc", "#b7a5ff"),
+            "on_action": ("#ffffff", "#20193c"),
+            "warning": ("#b72d34", "#ff9999"),
         }
         palette = "".join(f"@define-color {key} {values[dark]};\n" for key, values in colors.items())
         provider.load_from_data((palette + css).encode())
@@ -363,7 +377,10 @@ def install_theme():
     settings = Gtk.Settings.get_default()
     update(settings)
     for prop in (
-        "gtk-theme-name", "gtk-application-prefer-dark-theme", "gtk-interface-color-scheme", "gtk-interface-contrast"
+        "gtk-theme-name",
+        "gtk-application-prefer-dark-theme",
+        "gtk-interface-color-scheme",
+        "gtk-interface-contrast",
     ):
         if settings.find_property(prop):
             settings.connect(f"notify::{prop}", update)
@@ -406,9 +423,9 @@ class Window(Gtk.ApplicationWindow):
         self.stop_hint = label("", "caption")
         self.stop_hint.set_max_width_chars(30)
         top.set_title_widget(self.stop_hint)
-        self.state = style(Gtk.Label(label="就绪", valign=Gtk.Align.CENTER), "status")
-        self.stop = button("停止", lambda _: self.cancel(), "media-playback-stop", "destructive-action")
-        self.stop.set_tooltip_text("停止当前任务 (Esc)")
+        self.state = style(Gtk.Label(label="Ready", valign=Gtk.Align.CENTER), "status")
+        self.stop = button("Stop", lambda _: self.cancel(), "media-playback-stop", "destructive-action")
+        self.stop.set_tooltip_text("Stop the current task (Esc)")
         self.stop.set_visible(False)
         top.pack_end(self.stop)
         top.pack_end(self.state)
@@ -427,7 +444,7 @@ class Window(Gtk.ApplicationWindow):
         self.save_message = label("", "save-message")
         self.save_message.set_hexpand(True)
         self.save_notice.append(self.save_message)
-        self.retry_save = button("重试保存", self.retry_writes, None, "flat")
+        self.retry_save = button("Retry save", self.retry_writes, None, "flat")
         self.save_notice.append(self.retry_save)
         content.append(self.save_notice)
         self.stack = Gtk.Stack(hexpand=True, vexpand=True, hhomogeneous=False, vhomogeneous=False)
@@ -435,11 +452,11 @@ class Window(Gtk.ApplicationWindow):
         self.nav = {}
         self.wrap_rows = []
         for key, name, build in (
-            ("task", "工作台", self.task_tab),
-            ("history", "历史记录", self.history_tab),
-            ("voice", "语音与备注", self.voice_tab),
-            ("diag", "环境诊断", self.diagnostics_tab),
-            ("settings", "设置", self.settings_tab),
+            ("task", "Workbench", self.task_tab),
+            ("history", "History", self.history_tab),
+            ("voice", "Voice & notes", self.voice_tab),
+            ("diag", "Diagnostics", self.diagnostics_tab),
+            ("settings", "Settings", self.settings_tab),
         ):
             if key == "diag":
                 self.sidebar.append(Gtk.Box(vexpand=True))
@@ -517,7 +534,7 @@ class Window(Gtk.ApplicationWindow):
         box = self.task_page = style(column(16), "page", "workbench")
         header = row()
         header.set_valign(Gtk.Align.END)
-        title = label("新任务", "heading")
+        title = label("New task", "heading")
         title.set_hexpand(True)
         header.append(title)
         box.append(header)
@@ -526,17 +543,23 @@ class Window(Gtk.ApplicationWindow):
         self.prepared_task = ""
         self.task_entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, right_margin=8)
         self.task_buffer = self.task_entry.get_buffer()
-        example_text = "描述任务，例如：解释当前窗口的选项"
+        example_text = "Describe a task, e.g. explain the options in the current window"
         self.task_entry.update_property(
-            [Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.PLACEHOLDER], ["任务内容", example_text]
+            [Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.PLACEHOLDER], ["Task", example_text]
         )
         self.task_scroll = Gtk.ScrolledWindow(
-            child=self.task_entry, hscrollbar_policy=Gtk.PolicyType.NEVER,
-            propagate_natural_height=True, max_content_height=144,
+            child=self.task_entry,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+            max_content_height=144,
         )
         editor = style(Gtk.Overlay(child=self.task_scroll, hexpand=True), "command")
         placeholder = Gtk.Label(
-            label=example_text, xalign=0, valign=Gtk.Align.START, ellipsize=Pango.EllipsizeMode.END, can_target=False,
+            label=example_text,
+            xalign=0,
+            valign=Gtk.Align.START,
+            ellipsize=Pango.EllipsizeMode.END,
+            can_target=False,
         )
         editor.add_overlay(placeholder)
         editor.set_measure_overlay(placeholder, True)
@@ -545,18 +568,20 @@ class Window(Gtk.ApplicationWindow):
         self.task_warning.set_visible(False)
         prompt.append(self.task_warning)
         self.mic = button("", self.dictate, "audio-input-microphone", "flat", "mic")
-        self.mic.set_tooltip_text("本地听写 8 秒，插入光标处或替换选中文字，不自动运行")
-        self.mic.update_property([Gtk.AccessibleProperty.LABEL], ["本地听写 8 秒"])
+        self.mic.set_tooltip_text(
+            "Dictate locally for 8 seconds. Insert at the cursor or replace selected text; does not run the task."
+        )
+        self.mic.update_property([Gtk.AccessibleProperty.LABEL], ["Dictate locally for 8 seconds"])
         prompt.append(self.mic)
         composer.append(prompt)
         composer.append(Gtk.Separator())
         controls = row(10)
         self.wrap_rows.append(controls)
         self.mode = Gtk.DropDown.new_from_strings(MODE_LABELS)
-        self.mode.update_property([Gtk.AccessibleProperty.LABEL], ["运行模式"])
+        self.mode.update_property([Gtk.AccessibleProperty.LABEL], ["Run mode"])
         self.mode.connect("notify::selected", self.describe)
         self.target = Gtk.Entry(hexpand=True)
-        self.target.update_property([Gtk.AccessibleProperty.LABEL], ["共享目标"])
+        self.target.update_property([Gtk.AccessibleProperty.LABEL], ["Share target"])
         self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "computer-symbolic")
         target_focus = Gtk.EventControllerFocus()
         target_focus.connect("leave", self.changed)
@@ -564,9 +589,9 @@ class Window(Gtk.ApplicationWindow):
         self.demo_scope = style(row(7), "demo-scope")
         self.demo_scope.set_hexpand(True)
         self.demo_scope.append(icon("video-display", 16))
-        self.demo_scope.append(style(Gtk.Label(label="模拟画面"), "caption"))
-        self.start = button("开始任务", self.begin, "media-playback-start", "primary")
-        self.start.set_tooltip_text("开始任务 (Ctrl+Enter)")
+        self.demo_scope.append(style(Gtk.Label(label="Simulated screen"), "caption"))
+        self.start = button("Start task", self.begin, "media-playback-start", "primary")
+        self.start.set_tooltip_text("Start task (Ctrl+Enter)")
         for item in (self.mode, self.target, self.demo_scope, self.start):
             controls.append(item)
         composer.append(controls)
@@ -582,13 +607,13 @@ class Window(Gtk.ApplicationWindow):
         self.hint.set_hexpand(True)
         info.append(self.hint)
         self.width = Gtk.SpinButton.new_with_range(320, 7680, 80)
-        self.width.update_property([Gtk.AccessibleProperty.LABEL], ["最大截图宽度（像素）"])
+        self.width.update_property([Gtk.AccessibleProperty.LABEL], ["Maximum screenshot width (pixels)"])
         width_box = column(8)
-        width_box.append(label("截图最大宽度（像素）", "section"))
+        width_box.append(label("Maximum screenshot width (pixels)", "section"))
         width_box.append(self.width)
-        width_box.append(label("可设为 320 至 7680，自动保存。", "caption"))
+        width_box.append(label("Set from 320 to 7680. Saved automatically.", "caption"))
         self.resolution = Gtk.MenuButton(popover=Gtk.Popover(child=width_box), valign=Gtk.Align.CENTER)
-        self.resolution.set_tooltip_text("调整最大截图宽度")
+        self.resolution.set_tooltip_text("Adjust maximum screenshot width")
         self.width.connect("value-changed", self.update_width)
         self.update_width()
         header.append(style(self.resolution, "resolution"))
@@ -609,32 +634,35 @@ class Window(Gtk.ApplicationWindow):
         self.task_buffer.connect("changed", task_changed)
         # 输入法候选还未写入缓冲区时，也不要让占位文字盖住正在拼写的内容。
         self.task_entry.connect(
-            "preedit-changed", lambda _, text: placeholder.set_visible(not text and not self.task_buffer.get_char_count())
+            "preedit-changed",
+            lambda _, text: placeholder.set_visible(not text and not self.task_buffer.get_char_count()),
         )
-        self.demo = button("填入离线示例", self.prepare_demo, None, "secondary")
-        self.demo.set_tooltip_text("只填入示例，点击开始后才会运行。")
+        self.demo = button("Load example", self.prepare_demo, None, "secondary")
+        self.demo.set_tooltip_text("Loads an example only. It runs only after you select Start task.")
         example.append(self.demo)
-        example.append(label("使用模拟画面，不共享屏幕，不调用模型。", "caption"))
+        example.append(label("Offline demo. No screen sharing or model calls.", "caption"))
         box.append(blank)
 
         logbar = style(row(9), "logbar")
-        heading = label("运行记录", "section")
+        heading = label("Activity", "section")
         heading.set_hexpand(True)
         self.wrap_rows.append(logbar)
         links = row(4)
         links.append(heading)
         logbar.append(links)
         self.log_links = {}
-        for kind, name in (("reply", "最近回复"), ("error", "最近错误")):
+        for kind, name in (("reply", "Latest reply"), ("error", "Latest error")):
             link = button(name, lambda _, key=kind: jump_to_event(key), None, "flat", "jump", kind)
-            link.set_tooltip_text(f"跳到运行记录中的{name}")
+            link.set_tooltip_text(f"Jump to {name} in activity")
             links.append(link)
             self.log_links[kind] = link
-        self.details = Gtk.CheckButton(label="技术细节", valign=Gtk.Align.CENTER)
-        self.details.set_tooltip_text("显示会话编号、原始状态和每条成功命令的回执。错误始终显示。")
+        self.details = Gtk.CheckButton(label="Technical details", valign=Gtk.Align.CENTER)
+        self.details.set_tooltip_text(
+            "Show session IDs, raw status, and receipts for successful commands. Errors are always shown."
+        )
         tools = row(9)
         tools.append(self.details)
-        self.clear_log = button("清空显示", lambda _: self.buffer.set_text(""), "edit-clear", "flat")
+        self.clear_log = button("Clear", lambda _: self.buffer.set_text(""), "edit-clear", "flat")
         tools.append(self.clear_log)
         logbar.append(tools)
         box.append(logbar)
@@ -700,7 +728,7 @@ class Window(Gtk.ApplicationWindow):
         box.append(log)
         self.shortcuts = row(7)
         self.shortcuts.set_halign(Gtk.Align.CENTER)
-        for key, action in (("Enter", "换行"), ("Ctrl + Enter", "开始任务"), ("Esc", "停止")):
+        for key, action in (("Enter", "New line"), ("Ctrl + Enter", "Start task"), ("Esc", "Stop")):
             self.shortcuts.append(label(key, "keycap"))
             self.shortcuts.append(label(action, "caption"))
         box.append(self.shortcuts)
@@ -710,131 +738,162 @@ class Window(Gtk.ApplicationWindow):
         if self.job:
             return
         self.select_mode("demo")
-        self.prepared_task = "演示一次桌面操作"
+        self.prepared_task = "Preview a desktop action\nDo not post anything."
         self.task_buffer.set_text(self.prepared_task)
         self.task_entry.grab_focus()
 
     def history_tab(self):
-        box = page("历史记录", f"仅在本机保留最近 {HISTORY_LIMIT} 条任务。展开查看结果，载入后不会自动运行。")
+        box = page(
+            "History",
+            f"The latest {HISTORY_LIMIT} tasks stay on this device. Expand a task to view its results. Loading a task does not run it.",
+        )
         bar = row()
-        self.history_search = Gtk.SearchEntry(hexpand=True, placeholder_text="搜索任务、应用或回复")
-        self.history_search.set_tooltip_text("搜索本机历史记录 (Ctrl+F)")
-        self.history_search.update_property([Gtk.AccessibleProperty.LABEL], ["搜索本机历史记录"])
+        self.history_search = Gtk.SearchEntry(hexpand=True, placeholder_text="Search tasks, apps, or replies")
+        self.history_search.set_tooltip_text("Search local history (Ctrl+F)")
+        self.history_search.update_property([Gtk.AccessibleProperty.LABEL], ["Search local history"])
         self.history_search.connect("search-changed", self.filter_history)
         self.history_search.connect("stop-search", lambda entry: entry.set_text(""))
         bar.append(self.history_search)
         self.wrap_rows.append(bar)
         actions = self.history_actions = row(6)
-        self.failures_only = style(Gtk.ToggleButton(label="仅看失败"), "failure-filter")
-        self.failures_only.set_tooltip_text("显示任务失败或收到失败回执的记录")
+        self.failures_only = style(Gtk.ToggleButton(label="Failed only"), "failure-filter")
+        self.failures_only.set_tooltip_text("Show tasks that failed or received failed receipts")
         self.failures_only.connect("toggled", self.filter_history)
         actions.append(self.failures_only)
-        self.refresh = button("刷新", lambda _: self.refresh_history(), "view-refresh", "flat")
+        self.refresh = button("Refresh", lambda _: self.refresh_history(), "view-refresh", "flat")
         actions.append(self.refresh)
-        self.clear_all = button("清空历史", self.clear_history, "user-trash", "flat", "remove")
+        self.clear_all = button("Clear history", self.clear_history, "user-trash", "flat", "remove")
         actions.append(self.clear_all)
         bar.append(actions)
         box.append(bar)
         self.history_box = style(Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE), "entries")
         self.history_box.set_valign(Gtk.Align.START)
-        self.history_box.set_placeholder(empty_state("system-search", "没有匹配的记录", "换个关键词或取消筛选。"))
-        self.history_empty = empty_state("document-open-recent", "还没有历史记录", "运行过的任务会保存在这里。")
+        self.history_box.set_placeholder(
+            empty_state("system-search", "No matching records", "Try another search or clear the filter.")
+        )
+        self.history_empty = empty_state("document-open-recent", "No history yet", "Completed tasks will appear here.")
         box.append(self.history_empty)
         box.append(self.history_box)
         return box
 
     def voice_tab(self):
-        box = page("语音与备注", "录音仅在本机识别。听写结果插入任务框的光标处或替换选中文字，不自动运行。")
+        box = page(
+            "Voice & notes",
+            "Audio is transcribed locally. Dictation is inserted at the task cursor or replaces selected text; it never runs automatically.",
+        )
         self.voice_controls = box
         voice = style(column(12), "panel")
-        voice.append(section("本地听写", "audio-input-microphone"))
+        voice.append(section("Local dictation", "audio-input-microphone"))
         speech_row = row()
         self.speech = Gtk.DropDown.new_from_strings(SPEECH)
         self.speech.connect("notify::selected", self.changed)
         speech_row.append(self.speech)
-        speech_row.append(button("听写 8 秒", self.dictate, "audio-input-microphone", "primary"))
-        speech_row.append(button("检查状态", self.speech_status, "view-refresh", "flat"))
+        speech_row.append(button("Dictate 8 sec", self.dictate, "audio-input-microphone", "primary"))
+        speech_row.append(button("Check status", self.speech_status, "view-refresh", "flat"))
         voice.append(speech_row)
         model_row = row()
-        model_row.append(button("下载模型", self.install_speech, "folder-download"))
-        model_row.append(button("删除模型", self.remove_speech, "user-trash", "flat", "remove"))
+        model_row.append(button("Download model", self.install_speech, "folder-download"))
+        model_row.append(button("Delete model", self.remove_speech, "user-trash", "flat", "remove"))
         voice.append(model_row)
-        self.speech_label = label("尚未检查模型状态。模型目录：~/.freefall/models", "caption")
+        self.speech_label = label("Model status has not been checked. Model directory: ~/.freefall/models", "caption")
         voice.append(self.speech_label)
         voice.append(Gtk.Separator())
         self.speak = Gtk.Switch(valign=Gtk.Align.CENTER)
         self.speak.connect("notify::active", self.changed)
         speak_row = row()
-        speak_text = label("朗读助手回复（本机 spd-say，停止任务时一并取消）")
+        speak_text = label("Read assistant replies aloud (local spd-say; stops with the task)")
         speak_text.set_hexpand(True)
         speak_row.append(speak_text)
-        self.speak.update_property([Gtk.AccessibleProperty.LABEL], ["朗读助手回复"])
+        self.speak.update_property([Gtk.AccessibleProperty.LABEL], ["Read assistant replies aloud"])
         speak_row.append(self.speak)
         voice.append(speak_row)
         box.append(voice)
         notes = style(column(12), "panel")
-        notes.append(section("应用备注", "document-edit"))
+        notes.append(section("App notes", "document-edit"))
         notes_row = row()
-        self.app_name = Gtk.Entry(placeholder_text="应用名", width_chars=10)
-        self.note = Gtk.Entry(placeholder_text="该应用内的指令", hexpand=True)
+        self.app_name = Gtk.Entry(placeholder_text="App name", width_chars=10)
+        self.note = Gtk.Entry(placeholder_text="Instructions for this app", hexpand=True)
         notes_row.append(self.app_name)
         notes_row.append(self.note)
-        notes_row.append(button("添加备注", self.add_note, "list-add", "secondary"))
+        notes_row.append(button("Add note", self.add_note, "list-add", "secondary"))
         notes.append(notes_row)
         buttons = row()
-        buttons.append(button("查看全部", self.list_notes, "view-list", "flat"))
-        buttons.append(button("删除该应用备注", self.remove_note, None, "flat", "remove"))
-        buttons.append(button("清空全部备注", self.clear_notes, None, "flat", "remove"))
+        buttons.append(button("View all", self.list_notes, "view-list", "flat"))
+        buttons.append(button("Delete app notes", self.remove_note, None, "flat", "remove"))
+        buttons.append(button("Clear all notes", self.clear_notes, None, "flat", "remove"))
         notes.append(buttons)
         self.wrap_rows.extend((speech_row, notes_row, buttons))
         self.notes_view = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         self.notes_buffer = self.notes_view.get_buffer()
-        self.notes_buffer.set_text("点击“查看全部”读取已保存的备注。")
+        self.notes_buffer.set_text("Select View all to load saved notes.")
         notes.append(scrolled(self.notes_view))
         box.append(notes)
         return box
 
     def settings_tab(self):
-        box = page("设置", "模式、截图宽度、语音模型和朗读开关会自动保存到本机。")
+        box = page(
+            "Settings", "Mode, screenshot width, speech model, and read-aloud preference are saved on this device."
+        )
         models = style(column(12), "panel")
-        models.append(section("模型与决策", "preferences-system"))
-        for role, name in (("任务规划", "orchestra:super → agentos-superior"),
-                           ("快速决策", "structured:orchestra:sub → agentos-subordinate")):
+        models.append(section("Models and decisions", "preferences-system"))
+        for role, name in (
+            ("Task planning", "orchestra:super → agentos-superior"),
+            ("Fast decisions", "structured:orchestra:sub → agentos-subordinate"),
+        ):
             line = row(18)
             line.append(Gtk.Label(label=role))
             line.append(label(name))
             models.append(line)
-        models.append(label("Orchestra 网关仅允许 127.0.0.1，可通过 TUXDIVE_ORCHESTRA_URL 指定。"
-                            "界面不保存 API Key，不会自动切换模型。", "caption"))
+        models.append(
+            label(
+                "The Orchestra gateway only allows 127.0.0.1 and can be set with TUXDIVE_ORCHESTRA_URL."
+                "The app does not store API keys or switch models automatically.",
+                "caption",
+            )
+        )
         box.append(models)
         privacy = style(column(10), "panel")
-        privacy.append(section("数据与授权", "security-high"))
+        privacy.append(section("Data and permissions", "security-high"))
         for note in (
-            "任务启动后，任务文本与共享画面可能经本机网关转发到远程模型并产生费用。",
-            "听写录音不上传。设置、历史与应用备注保存在本机用户目录。",
-            "Wayland 屏幕共享需经系统授权。拒绝或撤销后会停止，不会切换到其他捕获方式。",
-            "默认仅预演。后台操作仅限指定应用，必须启用系统急停。Drive 接管与按键释放尚未验收，暂不开放。",
+            "After a task starts, its text and shared screen may be forwarded through the local gateway to a remote model and incur charges.",
+            "Dictation audio is not uploaded. Settings, history, and app notes are stored in your local user directory.",
+            "Wayland screen sharing requires system permission. If denied or revoked, sharing stops; TuxDive will not switch capture methods.",
+            "Dry run is the default. Background actions are limited to the selected app and require the system emergency stop. Drive takeover and key release are not yet validated and remain unavailable.",
         ):
             privacy.append(label(note))
         privacy.append(Gtk.Separator())
-        privacy.append(section("急停与快捷键", "preferences-desktop-keyboard"))
+        privacy.append(section("Emergency stop and shortcuts", "preferences-desktop-keyboard"))
         self.shortcut_label = label(STOP_INFO)
         privacy.append(self.shortcut_label)
-        privacy.append(label("任务框内按 Enter 换行，Ctrl + Enter 开始任务。窗口内按 Esc 停止当前会话。"))
+        privacy.append(
+            label(
+                "Press Enter for a new line or Ctrl + Enter to start a task. Press Esc in the window to stop the current session."
+            )
+        )
         box.append(privacy)
-        self.reset = button("恢复默认设置", self.reset_settings, "edit-undo")
+        self.reset = button("Reset settings", self.reset_settings, "edit-undo")
         self.reset.set_halign(Gtk.Align.START)
         box.append(self.reset)
         return box
 
     def diagnostics_tab(self):
-        box = page("环境诊断", "检查本机依赖和 Orchestra 连接，不会采集屏幕或麦克风。")
-        bar = section("检查结果", "utilities-system-monitor")
-        self.check = button("运行诊断", self.diagnose, "view-refresh", "primary")
+        box = page(
+            "Diagnostics",
+            "Check local dependencies and the Orchestra connection. No screen or microphone data is collected.",
+        )
+        bar = section("Check results", "utilities-system-monitor")
+        self.check = button("Run diagnostics", self.diagnose, "view-refresh", "primary")
         bar.append(self.check)
         box.append(bar)
         output = style(Gtk.Stack(vexpand=True, height_request=190), "panel")
-        output.add_named(empty_state("utilities-system-monitor", "尚未运行诊断", "运行后可在这里查看每项依赖的状态。"), "empty")
+        output.add_named(
+            empty_state(
+                "utilities-system-monitor",
+                "Diagnostics have not run",
+                "Run diagnostics to see the status of each dependency.",
+            ),
+            "empty",
+        )
         self.diag_view = style(
             Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR), "log"
         )
@@ -882,12 +941,15 @@ class Window(Gtk.ApplicationWindow):
     def update_save_notice(self):
         pending = []
         if self.unsaved_settings:
-            pending.append("设置")
+            pending.append("Settings")
         if self.unsaved_history:
-            pending.append("历史记录")
+            pending.append("History")
         self.save_notice.set_visible(bool(pending))
         if pending:
-            self.save_message.set_text("和".join(pending) + "未保存。请检查目录权限和磁盘空间，关闭前重试。")
+            self.save_message.set_text(
+                " and ".join(pending)
+                + " not saved. Check directory permissions and disk space, then retry before closing."
+            )
 
     def retry_writes(self, _):
         if self.unsaved_settings:
@@ -904,7 +966,7 @@ class Window(Gtk.ApplicationWindow):
         self.loading = False
         self.changed(force=True)
         if not self.unsaved_settings:
-            self.log("已恢复默认设置。")
+            self.log("Settings reset to defaults.")
 
     def render_history(self):
         # 首次启动和后台任务结束时不为隐藏的页面创建整页控件。
@@ -932,10 +994,10 @@ class Window(Gtk.ApplicationWindow):
             name = MODE_LABELS[MODES.index(mode)] if mode in MODES else mode
             info = row(12)
             info.append(label(f"{when}    {name}".strip(), "caption"))
-            status = str(item.get("status", ""))
+            status = history_status(item)
             if (counts := history_counts(item)) and counts[1]:
-                failed = f"{counts[1]} 项操作失败"
-                status = failed if status in ("", "有操作失败") else f"{status}，{failed}"
+                failed = f"{counts[1]} failed"
+                status = failed if status in ("", "Actions failed") else f"{status}; {failed}"
             state = label(status, "caption")
             if had_failures(item):
                 state.add_css_class("failure")
@@ -944,8 +1006,8 @@ class Window(Gtk.ApplicationWindow):
             expander = Gtk.Expander(label_widget=details, hexpand=True)
             expander.connect("notify::expanded", self.history_details, item)
             line.append(expander)
-            load = button("载入", lambda _b, i=index: self.load_history_item(i), "go-jump", "secondary")
-            delete = button("删除", lambda _b, i=index: self.delete_history_item(i), "user-trash", "flat", "remove")
+            load = button("Load", lambda _b, i=index: self.load_history_item(i), "go-jump", "secondary")
+            delete = button("Delete", lambda _b, i=index: self.delete_history_item(i), "user-trash", "flat", "remove")
             for action in (load, delete):
                 action.set_valign(Gtk.Align.START)
                 line.append(action)
@@ -960,7 +1022,9 @@ class Window(Gtk.ApplicationWindow):
         query, failures = self.history_filters()
         filtered = bool(query) or failures
         self.clear_all.set_sensitive(bool(self.history) and not filtered)
-        self.clear_all.set_tooltip_text("先清除搜索和筛选，再清空全部历史" if filtered else "清空全部本机历史")
+        self.clear_all.set_tooltip_text(
+            "Clear the search and filter before clearing all history" if filtered else "Clear all local history"
+        )
 
         def matches(record):
             # GTK 只改变行的可见性，索引始终对应原始历史，不重建控件或丢失展开状态。
@@ -988,10 +1052,10 @@ class Window(Gtk.ApplicationWindow):
         counts = history_counts(item)
         result = style(column(7), "history-result")
         for heading, text in (
-            ("任务", item["task"]),
-            ("目标应用", item.get("target")),
-            ("命令回执", receipt_summary(*counts) if counts else None),
-            ("最近的回复与错误", "\n\n".join(lines) or "这次任务没有保存回复或错误信息。"),
+            ("Task", item["task"]),
+            ("Target app", item.get("target")),
+            ("Command receipts", receipt_summary(*counts) if counts else None),
+            ("Latest replies and errors", "\n\n".join(lines) or "No replies or errors were saved for this task."),
         ):
             if isinstance(text, str) and text:
                 result.append(label(heading, "caption"))
@@ -1009,8 +1073,11 @@ class Window(Gtk.ApplicationWindow):
         saved = save_history(items)
         if removing and not saved:
             dialog = Gtk.MessageDialog(
-                transient_for=self, modal=True, buttons=Gtk.ButtonsType.CLOSE, text="未能删除历史记录",
-                secondary_text="记录已保留。请检查历史目录的写入权限和可用空间后重试。",
+                transient_for=self,
+                modal=True,
+                buttons=Gtk.ButtonsType.CLOSE,
+                text="Could not delete history",
+                secondary_text="The record was kept. Check history directory permissions and available disk space, then try again.",
             )
             dialog.connect("response", lambda d, _: d.destroy())
             dialog.present()
@@ -1038,7 +1105,12 @@ class Window(Gtk.ApplicationWindow):
 
         draft = self.task_buffer.props.text
         if draft.strip() and draft not in (self.prepared_task, item["task"]):
-            self.confirm("替换未提交的任务？", "载入将替换工作台里的任务内容，不会自动运行。", load, "替换并载入")
+            self.confirm(
+                "Replace the unsent task?",
+                "Loading replaces the task in Workbench but does not run it.",
+                load,
+                "Replace and load",
+            )
         else:
             load()
 
@@ -1047,15 +1119,20 @@ class Window(Gtk.ApplicationWindow):
 
         def delete():
             if index < len(self.history) and self.history[index] is item:
-                self.persist_history(self.history[:index] + self.history[index + 1:], removing=True)
+                self.persist_history(self.history[:index] + self.history[index + 1 :], removing=True)
 
         task = " ".join(item["task"].split())
         preview = task if len(task) <= 70 else task[:70] + "…"
-        self.confirm("删除这条历史记录？", f"{preview}\n\n任务和保存的回复将一并删除，不可恢复。", delete, "删除")
+        self.confirm(
+            "Delete this history record?",
+            f"{preview}\n\nThe task and saved replies will be deleted. This cannot be undone.",
+            delete,
+            "Delete",
+        )
 
-    def confirm(self, title, text, action, accept="确定"):
+    def confirm(self, title, text, action, accept="Confirm"):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, text=title, secondary_text=text)
-        dialog.add_button("取消", Gtk.ResponseType.NO)
+        dialog.add_button("Cancel", Gtk.ResponseType.NO)
         dialog.add_button(accept, Gtk.ResponseType.YES)
         dialog.set_default_response(Gtk.ResponseType.NO)
 
@@ -1071,8 +1148,10 @@ class Window(Gtk.ApplicationWindow):
         if not self.history or any(self.history_filters()):
             return
         self.confirm(
-            "清空全部历史记录？", "只删除本机保存的运行记录，不可恢复。",
-            lambda: self.persist_history([], removing=True), "清空全部",
+            "Clear all history?",
+            "Only locally stored task records are deleted. This cannot be undone.",
+            lambda: self.persist_history([], removing=True),
+            "Clear all",
         )
 
     # ------------------------------------------------------------------ actions
@@ -1085,20 +1164,22 @@ class Window(Gtk.ApplicationWindow):
         self.resolution.set_visible(mode != "demo")
         self.target.set_sensitive(not self.job and mode != "demo")
         self.target.set_placeholder_text(
-            "必填：应用名或 pid:N" if mode == "background" else "应用名或 pid:N，留空共享屏幕"
+            "Required: app name or pid:N"
+            if mode == "background"
+            else "App name or pid:N; leave blank to share the screen"
         )
         if mode != "background" and self.invalid_entry is self.target:
             self.set_input_error(None)
         self.changed()
         note = {
-            "dry-run": "仅预演，不操作桌面。",
-            "guide": "只提供指导，不操作桌面。",
-            "background": "将对指定应用执行真实无障碍操作，需启用系统急停。",
+            "dry-run": "No input will be sent.",
+            "guide": "Guidance only. No input will be sent.",
+            "background": "Acts in the selected app. Requires a system stop shortcut.",
         }.get(mode)
         self.hint.set_text(
-            note + "任务和画面可能经 Orchestra 发往远程模型并产生费用。"
+            f"{note} Orchestra may send tasks and shared frames to a remote model and incur charges."
             if note
-            else "使用内置脚本和模拟画面，不采集屏幕、不调用模型。"
+            else "This demo uses a simulated screen and does not call a model."
         )
 
     def toggle_details(self, button):
@@ -1116,7 +1197,7 @@ class Window(Gtk.ApplicationWindow):
                 self.buffer.move_mark(mark, end)
             else:
                 self.buffer.create_mark(event, end, True)
-            heading = {"reply": "助手回复", "error": "错误详情"}[event]
+            heading = {"reply": "Assistant reply", "error": "Error details"}[event]
             self.buffer.insert_with_tags(end, heading + "\n", self.event_heading)
             tag = self.event_body
         line = (text if display is None else display) + "\n"
@@ -1143,7 +1224,7 @@ class Window(Gtk.ApplicationWindow):
             self.log(text, self.detail_tag)
         elif re.match(r"c_[0-9]+ ok=false(?: |$)", text):
             job.failed_count += 1
-            self.log(text, display="操作失败：" + text, event="error")
+            self.log(text, display="Action failed: " + text, event="error")
         elif text in SESSION_MESSAGES:
             self.log(text, self.context_tag, display=SESSION_MESSAGES[text])
         else:
@@ -1164,11 +1245,13 @@ class Window(Gtk.ApplicationWindow):
         self.task_warning.set_visible(field is self.task_entry)
         if field is None:
             return
-        message = "请先填写任务。" if field is self.task_entry else "后台操作需要指定应用名或 pid:N。"
+        message = (
+            "Enter a task first." if field is self.task_entry else "Background mode requires an app name or pid:N."
+        )
         self.input_error.set_text(message)
         if field is self.target:
             self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "dialog-warning-symbolic")
-        field.update_state([Gtk.AccessibleState.INVALID], [Gtk.AccessibleInvalidState.TRUE])
+        field.update_state([Gtk.AccessibleState.INVALID], [int(Gtk.AccessibleInvalidState.TRUE)])
         field.update_property([Gtk.AccessibleProperty.DESCRIPTION], [message])
         field.grab_focus()
 
@@ -1181,8 +1264,8 @@ class Window(Gtk.ApplicationWindow):
             self.set_input_error(self.target if task else self.task_entry)
             return
         self.prepared_task = draft
-        scope = target or ("模拟画面" if mode == "demo" else "屏幕")
-        self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {scope}　{task}")
+        scope = target or ("Simulated screen" if mode == "demo" else "Screen")
+        self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {scope}\n{task}")
         self.launch(
             dict(
                 mode="dry-run" if mode == "demo" else mode,
@@ -1198,7 +1281,7 @@ class Window(Gtk.ApplicationWindow):
         # 禁用输入框会折叠选区，先保留光标与选区另一端的字符位置。
         buf = self.task_buffer
         anchor = buf.get_iter_at_mark(buf.get_selection_bound()).get_offset()
-        self.log("本地听写：录音 8 秒，识别结果仅填入任务框。")
+        self.log("Local dictation: recording for 8 seconds. The transcript is added to the task field only.")
         self.launch(
             {"argv": [*PY, "dictate", SPEECH[self.speech.get_selected()]], "kind": "voice"},
             meta={"dictation": (buf.props.cursor_position, anchor)},
@@ -1219,7 +1302,7 @@ class Window(Gtk.ApplicationWindow):
             buf.end_user_action()
         else:
             buf.select_range(cursor, anchor)
-            self.log("未识别到语音，任务内容未更改。请靠近麦克风重试。")
+            self.log("No speech was recognized; the task was not changed. Move closer to the microphone and try again.")
         self.stack.set_visible_child_name("task")
         self.task_entry.grab_focus()
         self.task_entry.scroll_mark_onscreen(buf.get_insert())
@@ -1229,7 +1312,9 @@ class Window(Gtk.ApplicationWindow):
 
     def install_speech(self, _):
         spec = SPEECH[self.speech.get_selected()]
-        self.log(f"下载语音模型 {spec}（只从官方发布地址下载并校验 SHA-256）……")
+        self.log(
+            f"Downloading speech model {spec} (downloaded only from official release URLs and verified with SHA-256)…"
+        )
         self.launch(
             {"argv": [FREEFALL, "speech-model", "install", spec], "kind": "log", "timeout": 1800},
             meta={"refresh": "speech"},
@@ -1238,8 +1323,8 @@ class Window(Gtk.ApplicationWindow):
     def remove_speech(self, _):
         spec = SPEECH[self.speech.get_selected()]
         self.confirm(
-            f"删除语音模型 {spec}？",
-            "模型文件会从本机删除，下次听写前需要重新下载。",
+            f"Delete speech model {spec}?",
+            "The model files will be removed from this device. Download them again before dictating.",
             lambda: self.launch(
                 {"argv": [FREEFALL, "speech-model", "remove", spec], "kind": "log"},
                 meta={"refresh": "speech"},
@@ -1267,7 +1352,9 @@ class Window(Gtk.ApplicationWindow):
         self.notes("list")
 
     def clear_notes(self, _):
-        self.confirm("清空全部应用备注？", "所有应用备注会被删除，不可恢复。", lambda: self.notes("clear"))
+        self.confirm(
+            "Clear all app notes?", "All app notes will be deleted. This cannot be undone.", lambda: self.notes("clear")
+        )
 
     def diagnose(self, _):
         self.launch({"argv": [*PY, "status"], "kind": "diag", "timeout": 20})
@@ -1279,7 +1366,7 @@ class Window(Gtk.ApplicationWindow):
         self.job.meta = meta
         self.controls_sensitive(False)
         self.stop.set_visible(True)
-        self.state.set_text("运行中")
+        self.state.set_text("Running")
         self.state.remove_css_class("failed")
         self.state.add_css_class("busy")
         threading.Thread(target=self.job.run, args=(request,), daemon=True).start()
@@ -1288,8 +1375,19 @@ class Window(Gtk.ApplicationWindow):
         # 从输入框用快捷键启动时，先移交焦点再禁用编辑，避免 GtkText 丢失焦点退出事件。
         if not on and self.stack.get_visible_child_name() == "task":
             self.logview.grab_focus()
-        for control in (self.start, self.mode, self.mic, self.demo, self.resolution, self.task_entry,
-                        self.history_box, self.history_actions, self.voice_controls, self.reset, self.check):
+        for control in (
+            self.start,
+            self.mode,
+            self.mic,
+            self.demo,
+            self.resolution,
+            self.task_entry,
+            self.history_box,
+            self.history_actions,
+            self.voice_controls,
+            self.reset,
+            self.check,
+        ):
             control.set_sensitive(on)
         self.target.set_sensitive(on and MODES[self.mode.get_selected()] != "demo")
 
@@ -1304,9 +1402,9 @@ class Window(Gtk.ApplicationWindow):
                 self.dialog = None
             has_receipts = job.ok_count or job.failed_count
             if has_receipts:
-                self.log("命令回执：" + receipt_summary(job.ok_count, job.failed_count))
-            if text == "已结束" and job.failed_count:
-                text = "有操作失败"
+                self.log("Command receipts: " + receipt_summary(job.ok_count, job.failed_count))
+            if text == "Finished" and job.failed_count:
+                text = "Actions failed"
             if meta := job.meta:
                 if "task" in meta and not self.test:
                     entry = dict(
@@ -1319,13 +1417,13 @@ class Window(Gtk.ApplicationWindow):
                     )
                     if has_receipts:
                         entry.update(ok_count=job.ok_count, failed_count=job.failed_count)
-                    self.persist_history([entry, *self.history[:HISTORY_LIMIT - 1]])
+                    self.persist_history([entry, *self.history[: HISTORY_LIMIT - 1]])
             refresh = (job.meta or {}).get("refresh")
             self.job = None
             if refresh == "speech":
                 GLib.idle_add(self.speech_status)
             self.controls_sensitive(True)
-            if meta and "dictation" in meta and text == "已结束" and not job.cancelled.is_set():
+            if meta and "dictation" in meta and text == "Finished" and not job.cancelled.is_set():
                 self.finish_dictation(meta["dictation"], meta["transcript"])
             self.stop.set_visible(False)
             self.state.set_text(text)
@@ -1338,7 +1436,7 @@ class Window(Gtk.ApplicationWindow):
             self.log(text)
             if self.test:
                 app = self.get_application()
-                app.passed = text == "已结束" and self.verified and self.saw_reply
+                app.passed = text == "Finished" and self.verified and self.saw_reply
                 app.quit()
         elif job.cancelled.is_set():
             return
@@ -1350,19 +1448,21 @@ class Window(Gtk.ApplicationWindow):
             lines = []
             for line in text.splitlines():
                 if line.endswith(" ready"):
-                    lines.append(line[: -len(" ready")] + "：已安装，就绪")
+                    lines.append(line[: -len(" ready")] + ": installed and ready")
                 elif line.endswith(" missing"):
-                    lines.append(line[: -len(" missing")] + "：未安装")
+                    lines.append(line[: -len(" missing")] + ": not installed")
                 else:
                     lines.append(line)
-            self.speech_label.set_text("语音模型状态：\n" + "\n".join(lines))
+            self.speech_label.set_text("Speech model status:\n" + "\n".join(lines))
         elif kind == "notes":
             self.show_notes(text)
         elif kind == "diag":
             self.show_diagnostics(text)
         elif kind == "stop":
             self.stop_hint.set_text(text)
-            self.shortcut_label.set_text(text + "（由桌面环境绑定；窗口内 Esc 也可停止会话）")
+            self.shortcut_label.set_text(
+                text + " (set by the desktop environment; Esc also stops the session in this window)"
+            )
             self.log(text)
         elif kind == "error" or text.startswith("error"):
             job.replies.append(text)
@@ -1375,10 +1475,12 @@ class Window(Gtk.ApplicationWindow):
             self.log(text)
 
     def ask(self, job, kind, text):
-        label = "允许本次共享" if kind == "share" else "仅批准此操作"
-        prompt = ("任务与共享画面可能转发至外部模型。\n" if kind == "share" else "") + text
-        dialog = Gtk.MessageDialog(transient_for=self, modal=True, text=label + "？", secondary_text=prompt)
-        dialog.add_button("拒绝", Gtk.ResponseType.NO)
+        label = "Allow this share" if kind == "share" else "Approve this action only"
+        prompt = (
+            "Task text and the shared screen may be forwarded to an external model.\n" if kind == "share" else ""
+        ) + text
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, text=label + "?", secondary_text=prompt)
+        dialog.add_button("Deny", Gtk.ResponseType.NO)
         dialog.add_button(label, Gtk.ResponseType.YES)
         dialog.set_default_response(Gtk.ResponseType.NO)
 
@@ -1400,26 +1502,28 @@ class Window(Gtk.ApplicationWindow):
             return
         lines = []
         if not data.get("ok", False):
-            lines.append(f"错误：{data.get('error') or '未知错误'}")
+            lines.append(f"Error: {data.get('error') or 'Unknown error'}")
         apps = data.get("apps") or {}
         if not apps:
-            lines.append("还没有应用备注。")
+            lines.append("No app notes yet.")
         for app, notes in sorted(apps.items()):
-            lines.append(f"{app}：")
+            lines.append(f"{app}:")
             for note in notes:
                 lines.append(f"  - {note}")
         if data.get("enabled") is False:
-            lines.append("注意：配置中 app_notes 已关闭，这些备注不会发送给模型。")
+            lines.append(
+                "Note: app_notes is disabled in the configuration, so these notes will not be sent to the model."
+            )
         self.notes_buffer.set_text("\n".join(lines))
 
     def show_diagnostics(self, text):
         checks = []
         for name in ("tuxdive-session", "freefall-portal", "freefall", "orchestra"):
             path = shutil.which(name) if name == "orchestra" else (str(BIN / name) if (BIN / name).exists() else None)
-            checks.append(f"{name}: {path or '未找到'}")
-        checks.append(f"spd-say: {shutil.which('spd-say') or '未找到'}")
-        checks.append(f"xdg-open: {shutil.which('xdg-open') or '未找到'}")
-        checks.append(f"gio: {shutil.which('gio') or '未找到'}")
+            checks.append(f"{name}: {path or 'Not found'}")
+        checks.append(f"spd-say: {shutil.which('spd-say') or 'Not found'}")
+        checks.append(f"xdg-open: {shutil.which('xdg-open') or 'Not found'}")
+        checks.append(f"gio: {shutil.which('gio') or 'Not found'}")
         try:
             info = json.dumps(json.loads(text), ensure_ascii=False, indent=1)
         except ValueError:
@@ -1467,12 +1571,21 @@ class Window(Gtk.ApplicationWindow):
         if keyval == Gdk.KEY_Escape and self.job:
             self.cancel()
             return True
-        if (self.stack.get_visible_child_name() == "history" and self.history_search.get_sensitive()
-                and keyval == Gdk.KEY_f and state & Gdk.ModifierType.CONTROL_MASK):
+        if (
+            self.stack.get_visible_child_name() == "history"
+            and self.history_search.get_sensitive()
+            and keyval == Gdk.KEY_f
+            and state & Gdk.ModifierType.CONTROL_MASK
+        ):
             self.history_search.grab_focus()
             return True
-        if (self.stack.get_visible_child_name() == "task" and not self.job and not self.dialog
-                and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK):
+        if (
+            self.stack.get_visible_child_name() == "task"
+            and not self.job
+            and not self.dialog
+            and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)
+            and state & Gdk.ModifierType.CONTROL_MASK
+        ):
             self.begin(None)
             return True
         return False
@@ -1481,7 +1594,7 @@ class Window(Gtk.ApplicationWindow):
         self.stop_speaking()
         if self.job:
             self.job.cancel()
-            self.state.set_text("正在停止")
+            self.state.set_text("Stopping")
 
     def expire(self):
         if self.job:
@@ -1492,7 +1605,12 @@ class Window(Gtk.ApplicationWindow):
         self.cancel()
         self.changed()
         if self.unsaved_settings or self.unsaved_history:
-            self.confirm("仍有内容未保存", "直接退出将丢失未保存的更改。取消后可重试保存。", self.destroy, "放弃并退出")
+            self.confirm(
+                "Unsaved changes",
+                "Quitting now will lose unsaved changes. Cancel to retry saving.",
+                self.destroy,
+                "Discard and quit",
+            )
             return True
         return False
 

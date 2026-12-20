@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""在独立的 XDG 目录中操作真实 GTK 控件，不调用模型、录音或屏幕共享。"""
+"""Exercise real GTK controls in isolated XDG directories without calling models, recording audio, or sharing the screen."""
 
 import argparse
 import os
@@ -31,14 +31,14 @@ def await_paint(GLib, window, name, content, ready=lambda: True, seconds=5):
     clock.disconnect(signal)
     if not painted:
         raise TimeoutError(
-            f"{name} 未完成绘制：帧 {frame} → {clock.get_frame_counter()}，"
-            f"控件 {content.get_width()}×{content.get_height()}。请保持测试窗口可见。"
+            f"{name} did not finish painting: frame {frame} → {clock.get_frame_counter()}, "
+            f"widget {content.get_width()}×{content.get_height()}. Keep the test window visible."
         )
     GLib.source_remove(timeout)
 
 
 def preview(ui, window, directory):
-    """只渲染隔离窗口；不读取显示器或其他窗口。"""
+    """Render only the isolated window; do not read the display or other windows."""
     Gtk, GLib = ui["Gtk"], ui["GLib"]
     directory.mkdir()
 
@@ -49,25 +49,26 @@ def preview(ui, window, directory):
         image.snapshot(shot, window.get_width(), window.get_height())
         node = shot.to_node()
         if node is None:
-            raise RuntimeError(f"{name} 已分配尺寸但 GTK 没有返回渲染节点")
+            raise RuntimeError(f"{name} has an allocated size, but GTK returned no render node")
         path = directory / f"{name}.png"
         if not window.get_renderer().render_texture(node, None).save_to_png(str(path)):
-            raise OSError(f"无法写入 {path}")
+            raise OSError(f"Could not write {path}")
         print(path)
 
     capture("task", window.task_entry)
     assert window.demo.get_mapped() and not window.stop.get_visible()
     window.demo.emit("clicked")
     if window.current_settings()["mode"] != "demo" or window.job:
-        raise RuntimeError("未进入离线演示，已取消预览")
-    task = window.task_buffer.props.text + "\n只预演，不提交任何内容。"
-    window.task_buffer.set_text(task)
+        raise RuntimeError("Offline demo did not start; preview cancelled")
+    task = window.task_buffer.props.text
+    assert task == "Preview a desktop action\nDo not post anything."
+    window.task_entry.reset_im_context()
     window.start.emit("clicked")
     assert window.stop.get_visible()
     capture("result", window.logview, lambda: window.job is None, seconds=30)
     assert not window.stop.get_visible()
-    if not window.verified or not window.saw_reply or window.state.get_text() != "已结束":
-        raise RuntimeError("离线会话未通过验证，请检查 result.png 中的运行记录")
+    if not window.verified or not window.saw_reply or window.state.get_text() != "Finished":
+        raise RuntimeError("Offline session validation failed. Check the activity in result.png.")
     window.nav["history"].emit("clicked")
     expander = window.history_box.get_row_at_index(0).get_child().get_first_child()
     expander.set_expanded(True)
@@ -84,7 +85,7 @@ def preview(ui, window, directory):
         window.nav[name].emit("clicked")
         capture(name, content)
     window.nav["task"].emit("clicked")
-    await_paint(GLib, window, "返回工作台", window.logview)
+    await_paint(GLib, window, "Return to Workbench", window.logview)
     window.set_default_size(650, 610)
     capture("compact", window.logview, lambda: window.compact and window.sidebar.get_width() < 100)
 
@@ -93,8 +94,8 @@ def history_safety(ui, window):
     Gtk, GLib = ui["Gtk"], ui["GLib"]
 
     def dialog():
-        current, = [w for w in Gtk.Window.get_toplevels() if w.get_transient_for() == window and w.get_visible()]
-        await_paint(GLib, current, "历史确认", current)
+        (current,) = [w for w in Gtk.Window.get_toplevels() if w.get_transient_for() == window and w.get_visible()]
+        await_paint(GLib, current, "History confirmation", current)
         return current
 
     draft = "未提交的草稿\n\n  保留缩进和 <b>原文</b>"
@@ -117,22 +118,22 @@ def history_safety(ui, window):
     delete.emit("clicked")
     dialog().emit("response", Gtk.ResponseType.YES)
     failure = dialog()
-    assert failure.props.text == "未能删除历史记录"
+    assert failure.props.text == "Could not delete history"
     failure.close()
     assert first == window.history_box.get_row_at_index(0)
     assert window.history == history == ui["load_history"]()
     job = ui["Job"](window)
     job.meta = {"task": "待保存任务", "mode": "demo", "target": ""}
     window.job = job
-    window.receive(job, "end", "已结束")
+    window.receive(job, "end", "Finished")
     assert window.unsaved_history and not window.refresh.get_sensitive()
     assert ui["load_history"]() == history and window.history[0]["task"] == "待保存任务"
     # 两种文件同时写入失败，先恢复配置，历史仍须保留提示和待保存内容。
     config_tmp = ui["config_dir"]() / "settings.json.tmp"
     config_tmp.mkdir()
     window.width.set_value(1120)
-    await_paint(GLib, window, "保存提示", window.save_notice)
-    assert window.save_message.get_text().startswith("设置和历史记录未保存")
+    await_paint(GLib, window, "Save notice", window.save_notice)
+    assert window.save_message.get_text().startswith("Settings and History not saved")
     assert ui["load_settings"]()["width"] != 1120
     window.stop_speaking = Mock()
     window.close()
@@ -141,7 +142,7 @@ def history_safety(ui, window):
     config_tmp.rmdir()
     window.retry_save.emit("clicked")
     assert ui["load_settings"]()["width"] == 1120
-    assert window.save_message.get_text().startswith("历史记录未保存")
+    assert window.save_message.get_text().startswith("History not saved")
     assert not window.refresh.get_sensitive()
     path.rmdir()
     window.retry_save.emit("clicked")
@@ -188,7 +189,7 @@ def dictation_safety(ui, window):
         assert buf.props.text == initial
         if cancel:
             job.cancel()
-        window.receive(job, "end", "已停止" if cancel else "已结束")
+        window.receive(job, "end", "Stopped" if cancel else "Finished")
         window.launch.assert_not_called()
         assert window.history == original_history and window.job is None
 
@@ -216,7 +217,7 @@ def check(directory=None):
     script = Path(__file__).resolve()
     entry = script.parents[1] / ".venv/bin/tuxdive" if directory else script.with_name("tuxdive.py")
     if not entry.is_file():
-        raise FileNotFoundError(f"找不到 {entry}，请先执行 make linux-app")
+        raise FileNotFoundError(f"Could not find {entry}; run make linux-app first")
     ui = runpy.run_path(str(entry), run_name="tuxdive_check")
     Gtk, Gdk, GLib = ui["Gtk"], ui["Gdk"], ui["GLib"]
     app = Gtk.Application()
@@ -237,23 +238,23 @@ def check(directory=None):
     window.launch = Mock()
 
     try:
-        await_paint(GLib, window, "工作台", window.task_entry)
+        await_paint(GLib, window, "Workbench", window.task_entry)
         window.nav["history"].emit("clicked")
         assert window.history_empty.get_visible() and not window.clear_log.get_sensitive()
         assert window.current_settings() == ui["DEFAULT_SETTINGS"]
-        assert "费用" in window.hint.get_text()
+        assert "charges" in window.hint.get_text()
         for name, item in window.nav.items():
             item.emit("clicked")
             assert window.stack.get_visible_child_name() == name and item.get_active()
         assert not window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
         window.nav["task"].emit("clicked")
         window.set_default_size(650, 610)
-        await_paint(GLib, window, "窄窗", window.sidebar, lambda: window.sidebar.get_width() < 100)
+        await_paint(GLib, window, "Narrow window", window.sidebar, lambda: window.sidebar.get_width() < 100)
         assert window.compact and window.sidebar.get_width() < 100
         view = window.stack.get_visible_child()
         assert view.get_hadjustment().get_upper() <= view.get_hadjustment().get_page_size()
         window.resolution.popup()
-        await_paint(GLib, window, "宽度弹窗", window.width)
+        await_paint(GLib, window, "Width popover", window.width)
         window.width.set_value(960)
         window.resolution.popdown()
         assert window.resolution.get_label() == "960 px" and ui["load_settings"]()["width"] == 960
@@ -262,11 +263,11 @@ def check(directory=None):
         assert not editor.get_accepts_tab() and not window.on_key(None, Gdk.KEY_Return, 0, 0)
         initial = editor.get_height()
         editor.emit("insert-at-cursor", "第一行\n第二行\n第三行")
-        await_paint(GLib, window, "多行输入", editor, lambda: editor.get_height() > initial)
+        await_paint(GLib, window, "Multiline input", editor, lambda: editor.get_height() > initial)
         assert window.task_buffer.get_line_count() == 3 and not window.demo.get_mapped()
         window.task_buffer.set_text("长句" * 240)
         vertical = editor.get_vadjustment()
-        await_paint(GLib, window, "长句自动折行", editor, lambda: vertical.get_upper() > vertical.get_page_size())
+        await_paint(GLib, window, "Long text wrapping", editor, lambda: vertical.get_upper() > vertical.get_page_size())
         assert window.task_scroll.get_height() <= window.task_scroll.get_max_content_height()
         for widget in (editor, view):
             horizontal = widget.get_hadjustment()
@@ -274,7 +275,7 @@ def check(directory=None):
         assert window.start.get_mapped() and window.hint.get_mapped()
         window.task_buffer.set_text("  \n ")
         assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
-        await_paint(GLib, window, "任务输入错误", window.input_error)
+        await_paint(GLib, window, "Task input error", window.input_error)
         assert window.invalid_entry is editor and window.get_focus() is editor and window.task_warning.get_visible()
         editor.emit("insert-at-cursor", "  ")
         assert window.input_error.get_visible() and window.demo.get_mapped()
@@ -287,8 +288,10 @@ def check(directory=None):
         window.demo.emit("clicked")
         window.launch.assert_not_called()
         assert not window.input_error.get_visible() and window.invalid_entry is None
-        assert window.demo_scope.get_visible() and not window.target.get_visible() and not window.resolution.get_visible()
-        assert not window.target.get_sensitive() and "不调用模型" in window.hint.get_text()
+        assert (
+            window.demo_scope.get_visible() and not window.target.get_visible() and not window.resolution.get_visible()
+        )
+        assert not window.target.get_sensitive() and "does not call a model" in window.hint.get_text()
         text = window.task_buffer.props.text + "\n\n  <b>原文</b>\nyes\nc_123 ok=false"
         window.task_buffer.set_text(text)
         assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
@@ -303,7 +306,7 @@ def check(directory=None):
         window.target.set_text("")
         previous_log = window.buffer.get_char_count()
         window.start.emit("clicked")
-        await_paint(GLib, window, "后台目标错误", window.input_error)
+        await_paint(GLib, window, "Background target error", window.input_error)
         assert window.invalid_entry is window.target and window.get_focus().is_ancestor(window.target)
         assert window.buffer.get_char_count() == previous_log > 0
         window.target.set_text(" ")
@@ -316,10 +319,13 @@ def check(directory=None):
         assert not window.buffer.get_char_count()
         sample = {"task": "示例任务", "target": "示例应用", "mode": "guide", "reply": ["<b>原文</b>", "第二条"]}
         window.history = [sample] + [{"task": f"旧任务 {i}"} for i in range(1, ui["HISTORY_LIMIT"])]
-        window.history[1].update(status="失败")
+        window.history[1].update(status="失败")  # Legacy Chinese status must still match Failed only.
         window.history[2].update(status="已停止", ok_count=2, failed_count=1)
-        window.history[3].update(status="已停止", ok_count=0, failed_count=True)
-        assert ui["history_counts"](window.history[1]) is None
+        window.history[3].update(status="已结束", ok_count=0, failed_count=True)
+        assert ui["history_status"](window.history[2]) == "Stopped"
+        assert ui["history_status"](window.history[3]) == "Finished"
+        assert ui["had_failures"]({"status": "有操作失败"})
+        assert ui["history_counts"](window.history[1]) is None and ui["had_failures"](window.history[1])
         assert ui["history_counts"](window.history[3]) is None
         window.render_history()
         assert window.history_box.get_row_at_index(0) is None
@@ -327,6 +333,8 @@ def check(directory=None):
         assert window.on_key(None, Gdk.KEY_f, 0, Gdk.ModifierType.CONTROL_MASK)
         first = window.history_box.get_row_at_index(0)
         second = window.history_box.get_row_at_index(1)
+        legacy_status = second.get_child().get_first_child().get_label_widget().get_last_child().get_last_child()
+        assert legacy_status.get_text() == "Failed"
         line = first.get_child()
         expander = line.get_first_child()
         assert expander.get_child() is None
@@ -334,7 +342,10 @@ def check(directory=None):
         result = expander.get_child().get_last_child()
         assert result.get_text() == "<b>原文</b>\n\n第二条" and result.get_selectable()
         for term, show_first, show_second in (
-            (" 第二条 ", True, False), ("示例应用", True, False), ("旧任务 1", False, True), ("未命中", False, False)
+            (" 第二条 ", True, False),
+            ("示例应用", True, False),
+            ("旧任务 1", False, True),
+            ("未命中", False, False),
         ):
             window.history_search.set_text(term)
             window.history_search.emit("search-changed")
@@ -361,7 +372,7 @@ def check(directory=None):
         assert expander.get_child() is None
         assert window.stack.get_visible_child_name() == "history" and window.task_buffer.props.text == request["text"]
         window.history_search.set_text("旧任务 1")
-        await_paint(GLib, window, "历史筛选", second, lambda: not first.get_child_visible())
+        await_paint(GLib, window, "History filter", second, lambda: not first.get_child_visible())
         second.get_child().get_first_child().get_next_sibling().emit("clicked")
         assert window.task_buffer.props.text == "旧任务 1"
         window.nav["history"].emit("clicked")
@@ -385,11 +396,11 @@ def check(directory=None):
             return window.buffer.get_text(*window.buffer.get_bounds(), False)
 
         window.receive(job, "log", "status: Thinking")
-        assert window.state.get_text() == "思考中" and not window.saw_reply
+        assert window.state.get_text() == "Thinking" and not window.saw_reply
         window.receive(job, "log", "say: <b>yes</b>\nc_123 ok=false")
         assert "<b>yes</b>" in visible_log() and window.saw_reply
         assert job.failed_count == 0 and window.buffer.get_mark("error") is None
-        window.receive(job, "log", "say: 最近一次回复\n错误详情\n<b>原样显示</b>")
+        window.receive(job, "log", "say: 最近一次回复\nError details\n<b>原样显示</b>")
         window.receive(job, "log", "hosted services: Example")
         window.receive(job, "log", "c_000000000001 ok=true ")
         window.receive(job, "log", "c_000000000002 ok=false target_unavailable")
@@ -407,9 +418,9 @@ def check(directory=None):
         window.dialog.get_default_widget().emit("clicked")
         job.send.assert_called_once_with("no")
         window.receive(job, "stop", "测试快捷键")
-        window.receive(job, "end", "已结束")
-        assert "1 项成功，1 项失败" in visible_log()
-        assert window.state.get_text() == window.history[0]["status"] == "有操作失败"
+        window.receive(job, "end", "Finished")
+        assert "1 succeeded, 1 failed" in visible_log()
+        assert window.state.get_text() == window.history[0]["status"] == "Actions failed"
         saved = ui["load_history"]()
         assert saved == window.history and len(saved) == ui["HISTORY_LIMIT"]
         assert saved[1] == sample and saved[-1]["task"] == f"旧任务 {ui['HISTORY_LIMIT'] - 2}"
@@ -418,15 +429,15 @@ def check(directory=None):
         def at_bottom():
             return adj.get_upper() - adj.get_page_size() - adj.get_value() < 2
 
-        await_paint(GLib, window, "显示日志", window.logview, at_bottom)
+        await_paint(GLib, window, "Show activity", window.logview, at_bottom)
         for index in range(50):
             window.log(f"记录 {index}")
-        await_paint(GLib, window, "追加记录", window.logview, at_bottom)
+        await_paint(GLib, window, "Append activity", window.logview, at_bottom)
         assert adj.get_upper() - adj.get_page_size() > 100
         assert adj.get_upper() - adj.get_page_size() - adj.get_value() < 2
         adj.set_value(55)
         window.log("追加一行")
-        await_paint(GLib, window, "保留阅读位置", window.logview)
+        await_paint(GLib, window, "Keep reading position", window.logview)
         assert abs(adj.get_value() - 55) < 2
 
         def jump(kind, prefix):
@@ -438,8 +449,8 @@ def check(directory=None):
             link.emit("clicked")
             await_paint(GLib, window, kind, link, lambda: abs(window.logview.get_visible_rect().y - y) < 2)
 
-        jump("error", "错误详情\n操作失败：c_000000000002")
-        jump("reply", "助手回复\n最近一次回复\n错误详情\n<b>原样显示</b>")
+        jump("error", "Error details\nAction failed: c_000000000002")
+        jump("reply", "Assistant reply\n最近一次回复\nError details\n<b>原样显示</b>")
         window.clear_log.emit("clicked")
         assert not window.details.get_visible() and not visible_log()
         for kind, link in window.log_links.items():
@@ -452,9 +463,9 @@ def check(directory=None):
         latest.set_expanded(True)
         assert "<b>yes</b>" in latest.get_child().get_last_child().get_text()
         assert ui["history_counts"](saved[0]) == (1, 1) and "target_unavailable" not in str(saved[0])
-        assert any(child.get_text() == "1 项成功，1 项失败。" for child in latest.get_child())
+        assert any(child.get_text() == "1 succeeded, 1 failed." for child in latest.get_child())
         window.failures_only.emit("clicked")
-        await_paint(GLib, window, "窄窗失败筛选", latest)
+        await_paint(GLib, window, "Narrow failed-only filter", latest)
         view = window.stack.get_visible_child()
         assert view.get_hadjustment().get_upper() <= view.get_hadjustment().get_page_size()
         history_safety(ui, window)
@@ -465,10 +476,15 @@ def check(directory=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--preview", type=Path, metavar="新目录", help="运行安装版离线演示并导出工作台、结果和历史页")
+    parser.add_argument(
+        "--preview",
+        type=Path,
+        metavar="DIRECTORY",
+        help="Run the installed offline demo and export the Workbench, result, and History pages",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         os.environ.update(XDG_CONFIG_HOME=temp + "/config", XDG_DATA_HOME=temp + "/data")
         check(args.preview)
     if not args.preview:
-        print("GTK 工作台、导航、离线示例、历史、设置与授权检查通过。")
+        print("GTK Workbench, navigation, offline demo, history, settings, and permission checks passed.")

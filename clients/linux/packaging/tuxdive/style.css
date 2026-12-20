@@ -1,5 +1,5 @@
 .tuxdive {
-  font-family: "Adwaita Sans", "Cantarell", "Noto Sans CJK SC", sans-serif;
+  font-family: "Adwaita Sans", "Ubuntu Sans", "Ubuntu", "Cantarell", sans-serif;
   font-size: 14px;
   color: @ink;
   background: @canvas;
@@ -36,12 +36,16 @@
   font-weight: 500;
 }
 .tuxdive .sidebar button:hover { color: @ink; background: alpha(@ink,.05); }
-.tuxdive .sidebar button:checked { color: @ink; background: alpha(@ink,.085); font-weight: 700; }
+.tuxdive .sidebar button:checked {
+  color: @accent;
+  background: alpha(@accent,.115);
+  font-weight: 600;
+}
 .tuxdive .sidebar button:checked image { color: @accent; }
 .tuxdive .page { margin: 32px 40px 24px; }
 .tuxdive .heading { font-size: 25px; font-weight: 700; letter-spacing: -0.5px; }
 .tuxdive .workbench { margin-left: 56px; margin-right: 56px; }
-.tuxdive .workbench .heading { font-size: 30px; margin-bottom: 4px; }
+.tuxdive .workbench .heading { font-size: 32px; letter-spacing: -1px; margin-bottom: 4px; }
 .tuxdive .section { font-size: 16px; font-weight: 700; }
 .tuxdive .muted, .tuxdive .section-icon, .tuxdive .shield { color: @muted; }
 .tuxdive .caption, .tuxdive .inline-note { color: @muted; font-size: 13px; }
@@ -113,7 +117,7 @@
 .tuxdive .logbar button.jump.error { color: @warning; }
 .tuxdive .page textview, .tuxdive .page textview text { color: @ink; background: transparent; }
 .tuxdive .page textview text selection { background: @action; color: @on_action; }
-.tuxdive .log { font-family: "Ubuntu Mono", "Noto Sans Mono CJK SC", monospace; font-size: 14px; }
+.tuxdive .log { font-family: "Ubuntu Mono", "DejaVu Sans Mono", monospace; font-size: 14px; }
 .tuxdive .blank > image { color: @muted; margin-bottom: 6px; }
 .tuxdive .blank .section { font-size: 15px; }
 .tuxdive .page button.failure-filter:not(.flat):checked {

@@ -93,10 +93,10 @@ fn run() -> Result<(), String> {
         return Err("invalid task or width".into());
     }
     if mode == Mode::Drive {
-        return Err("Drive 尚未通过用户接管与按键释放验收".into());
+        return Err("Drive is disabled until takeover and key release are verified".into());
     }
     if request.demo && (mode != Mode::DryRun || request.private.is_some()) {
-        return Err("演示仅支持模拟画面和 dry-run".into());
+        return Err("The offline demo requires a simulated screen and dry run mode".into());
     }
     if mode == Mode::Background && request.private.is_none() {
         return Err("Background requires a private target".into());
@@ -134,23 +134,26 @@ fn run() -> Result<(), String> {
             |s| emit("log", &s),
         );
     }
-    emit("log", "正在连接桌面，请处理系统共享和快捷键提示…");
+    emit(
+        "log",
+        "Connecting to your desktop. Review the sharing and shortcut prompts…",
+    );
     let real = real_backends(mode, a.private.as_deref())?;
     let stop = match real.stop_shortcut {
-        Some(key) => format!("系统急停：{key}"),
-        None => "系统快捷键不可用，请使用窗口的停止按钮".into(),
+        Some(key) => format!("Stop shortcut: {key}"),
+        None => "System shortcut unavailable. Use Stop in TuxDive.".into(),
     };
     let monitor = require_monitor(mode, real.monitor).map_err(|e| with_cause(e, real.monitor_error))?;
     let scope = match &a.private {
-        Some(app) => format!("仅共享应用 {app} 的窗口和可访问元素"),
-        None => "共享所选屏幕".into(),
+        Some(app) => format!("Share only windows and accessible elements from {app}"),
+        None => "Share the selected screen".into(),
     };
     let action = if mode == Mode::Background {
-        "将执行真实的后台操作"
+        "This will perform real actions in the background."
     } else {
-        "不会注入输入"
+        "No input will be sent."
     };
-    let disclosure = format!("{scope}，{action}。{stop}");
+    let disclosure = format!("{scope}. {action} {stop}");
     emit("stop", &stop);
     let ctrl = Rc::new(Control {
         answers,

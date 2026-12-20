@@ -1,33 +1,40 @@
-# 维护 TuxDive 项目网站
+# Maintaining the TuxDive website
 
-[线上站点](https://zhouguuyuan.github.io/TuxDive/) · [项目首页](../README.md) · [Linux 指南](tuxdive-linux.md)
+[Live site](https://zhouguuyuan.github.io/TuxDive/) · [Project README](../README.md) · [Linux guide](tuxdive-linux.md)
 
-源码在 `linux-python-adaptation` 的 `docs/site/`。Pages 只发布 `gh-pages` 根目录，不要把存有上游安装器和旧版发布说明的整个 `docs/` 设为发布源。网页无需构建工具或第三方脚本。
+The source lives in `docs/site/` on `linux-python-adaptation`. GitHub Pages publishes only the root of `gh-pages`. Never publish the entire `docs/` tree: it also contains upstream installers, articles and release notes. The site has no build step, third-party scripts or remote fonts.
 
-## 本地预览
+## Preview and test
 
-在仓库根目录运行 `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs/site`，打开 <http://127.0.0.1:8000/>。窄屏和桌面都应能切换三张截图、打开原图、跳转安装步骤、复制完整命令和展开共享说明。用 Tab 聚焦截图选择器，方向键切换。用 Ctrl+C 停止本地服务器。
+From the repository root, run `python3 -m http.server 8000 --bind 127.0.0.1 --directory docs/site` and open <http://127.0.0.1:8000/>. Press Ctrl+C to stop the server.
 
-更新截图时，先按 [Linux 指南](tuxdive-linux.md#gtk-任务工作台)安装工作台，再用临时配置导出离线演示。以下命令只生成预览，不替换线上资源：
+- Check at phone and desktop widths. No text or controls should run off the page.
+- Tab to the screenshot selector and use the arrow keys to switch between Workbench, Run log and History. Open an image, then press Escape to close it. With JavaScript disabled, the link should open the original PNG.
+- Follow **Build from source**, copy the commands, compare them with the README and expand the sharing and stop instructions.
+
+## Refresh the screenshots
+
+[Install the workbench](tuxdive-linux.md#build-and-run) first. This runs an isolated offline demo and exports only the application window, not the desktop:
 
 ```bash
 preview=$(mktemp -d)
-GTK_THEME=Adwaita:dark /usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview "$preview/gtk"
+GTK_IM_MODULE=gtk-im-context-simple GTK_THEME=Adwaita:dark \
+  /usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview "$preview/gtk"
 ```
 
-确认导出的 `task.png`、`result.png`、`history.png` 仅含演示内容，再将这三张图复制到 `docs/site/`。README 和网页共用原图。图标来源是 [GTK 启动器 SVG](../clients/linux/packaging/tuxdive/tuxdive.svg)。性能文案应链接到可复测的条件，不把单项基准写成整机或跨平台结论。
+Inspect `task.png`, `result.png` and `history.png` for clipping and private content before copying just those files to `docs/site/`. The README and website share the images. The icon comes from the [GTK launcher SVG](../clients/linux/packaging/tuxdive/tuxdive.svg). Link performance claims to their test conditions and distinguish component measurements from end-to-end results.
 
-## 发布与回退
+## Publish or roll back
 
-确认 `origin` 是自己的 TuxDive 仓库。将已验证的源码提交并推送到 `linux-python-adaptation` 后，在该分支的仓库根目录执行：
+Check that `origin` points to your TuxDive repository. Commit and push the tested changes to `linux-python-adaptation`, then from that branch run:
 
 ```bash
 git subtree split --prefix=docs/site -b site-preview
 git ls-tree -r --name-only site-preview
 ```
 
-确认列表只含 `.nojekyll`、HTML、CSS、图标和公开截图。用 `git push origin site-preview:gh-pages` 发布，检查 GitHub Pages 构建和线上链接。之后本地的 `site-preview` 可保留供下次增量发布；若推送被拒绝，先检查远端差异，不要强推。回退时从上一版恢复受影响的站点文件，提交后按相同步骤重新发布。
+The tree should contain only `.nojekyll`, HTML, CSS, the icon and public screenshots. Publish with `git push origin site-preview:gh-pages`. Check the Pages build and fetch the live site and its assets over HTTPS. Keep `site-preview` for subsequent updates. If a push is rejected, inspect the remote changes instead of force-pushing. To roll back, restore the affected files from the previous release, commit and publish again.
 
-## 参考
+## Design references
 
-[Rnote](https://github.com/flxzt/rnote)（GPL-3.0）用真实窗口说明操作，适合桌面应用；这里只参考组织方式，未复制代码或素材。沿用原生 HTML 和 CSS，不引入 [GitHub Pages 的 Jekyll 工具链](https://github.com/github/pages-gem)（MIT）：当前只有一个页面，无需模板生成或 Ruby 依赖。
+[Rnote](https://github.com/flxzt/rnote) (GPL-3.0) illustrates how to document a desktop application using real windows. No code or assets were copied. The gallery uses native radio buttons and a dialog rather than [PhotoSwipe](https://github.com/dimsemenov/PhotoSwipe) (MIT): three screenshots need no gallery dependency. System fonts keep the page usable offline without distributing an extra font such as [Mona Sans](https://github.com/github/mona-sans) (OFL-1.1). Plain HTML also avoids a [Jekyll toolchain](https://github.com/github/pages-gem) (MIT) for a single page.

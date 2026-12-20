@@ -26,7 +26,7 @@ async def brain(demo):
 
     token = take_owner_token()
     if not token:
-        raise RuntimeError("需要从 TuxDive 启动")
+        raise RuntimeError("Start the session from TuxDive")
     exit_with_app()
     if not demo:
         os.environ["TUXDIVE_ORCHESTRA_URL"] = gateway().removesuffix("/v1")
@@ -87,7 +87,7 @@ async def dictate(spec):
     from .audio.stt import make_stt
 
     if not is_local(spec):
-        raise ValueError("仅允许已安装的本地语音模型")
+        raise ValueError("Choose an installed local speech model")
     if why := problem(spec):
         raise RuntimeError(why)
     stt = make_stt(spec, Config(stt=spec))
@@ -110,6 +110,6 @@ if __name__ == "__main__":
             case ["status"]:
                 print(json.dumps(status(), ensure_ascii=False, indent=1))
             case _:
-                raise ValueError("需要 brain、demo、status 或 dictate MODEL")
+                raise ValueError("Expected brain, demo, status or dictate MODEL")
     except Exception as exc:
         sys.exit(str(exc) or type(exc).__name__)

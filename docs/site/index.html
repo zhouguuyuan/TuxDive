@@ -1,103 +1,132 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TuxDive · 专为 Linux 优化的桌面任务助手</title>
-  <meta name="description" content="在 GTK 4 工作台预演桌面任务。了解 TuxDive 如何借助 AT-SPI 和 PipeWire 更早发现窗口变化，查看真实界面、性能实测和安装方法。">
+  <meta name="theme-color" content="#121218">
+  <title>TuxDive — A desktop agent for Linux</title>
+  <meta name="description" content="Preview desktop tasks in a native GTK 4 workbench. Explore TuxDive’s Linux capture path, inspect the measurements and build it from source.">
   <link rel="canonical" href="https://zhouguuyuan.github.io/TuxDive/">
-  <meta property="og:title" content="TuxDive · Linux 桌面任务助手">
-  <meta property="og:description" content="看一次完整的离线演示，了解 Linux 上的窗口感知和画面编码优化。">
+  <meta property="og:title" content="TuxDive — A desktop agent for Linux">
+  <meta property="og:description" content="A native GTK 4 workbench with event-driven window updates and low-latency PipeWire capture.">
   <meta property="og:image" content="https://zhouguuyuan.github.io/TuxDive/result.png">
   <link rel="icon" href="tuxdive.png">
   <link rel="stylesheet" href="site.css">
 </head>
 <body>
   <header class="wrap">
-    <a class="brand" href="./"><img src="tuxdive.png" width="42" height="42" alt="">TuxDive</a>
-    <nav aria-label="项目导航">
-      <a href="#speed">性能实测</a>
-      <a href="#install">安装</a>
-      <a href="https://github.com/zhouguuyuan/TuxDive">GitHub</a>
+    <a class="brand" href="./"><img src="tuxdive.png" width="44" height="44" alt="">TuxDive</a>
+    <nav aria-label="Project">
+      <a href="#performance">Performance</a>
+      <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/docs/tuxdive-linux.md">Guide</a>
+      <a href="https://github.com/zhouguuyuan/TuxDive">GitHub <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg></a>
     </nav>
   </header>
   <main>
-    <section class="hero wrap">
-      <div class="intro">
-        <h1>专为 Linux 优化的<br>桌面任务助手</h1>
-        <p>借助 Linux 原生窗口事件，更快感知界面变化。在 GTK 4 工作台写下任务，默认只预演，不会替你点击或输入。</p>
-        <div class="links">
-          <a class="primary" href="#install">从源码启动</a>
-          <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/docs/tuxdive-linux.md">使用指南</a>
-        </div>
-        <small>开发预览，适用于 Linux x86_64</small>
+    <section class="hero" aria-labelledby="title">
+      <div class="intro wrap">
+        <h1 id="title">A desktop agent built for Linux.</h1>
+        <p>Choose a window and describe your task. Preview actions in a native GTK workbench without changing your desktop.</p>
+        <a class="primary" href="#install"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="m3 5 5 5-5 5m7 0h7"/></svg>Build from source</a>
       </div>
-      <fieldset class="tour">
-        <legend class="sr">查看 GTK 工作台的真实截图，点击图片可查看原图</legend>
-        <input class="sr" type="radio" name="view" id="task" checked><label for="task">写任务</label>
-        <input class="sr" type="radio" name="view" id="result"><label for="result">看回执</label>
-        <input class="sr" type="radio" name="view" id="history"><label for="history">查历史</label>
-        <figure>
-          <a href="task.png"><img src="task.png" alt="打开工作台原图：多行任务框、模式选择、共享目标和离线示例" width="1000" height="740"></a>
-          <figcaption>选择「填入离线示例」，无需共享屏幕就能试用。</figcaption>
-        </figure>
-        <figure>
-          <a href="result.png"><img src="result.png" alt="打开运行记录原图：离线演示的回复和五条成功回执" width="1000" height="740"></a>
-          <figcaption>演示中的五条模拟命令均已返回，没有对桌面执行操作。</figcaption>
-        </figure>
-        <figure>
-          <a href="history.png"><img src="history.png" alt="打开历史记录原图：搜索、失败筛选和展开的任务回复" width="1000" height="740"></a>
-          <figcaption>从本机最近 100 条记录中找回任务，载入后不会自动运行。</figcaption>
-        </figure>
-      </fieldset>
-    </section>
-    <section class="band" id="speed">
-      <div class="wrap split">
-        <div>
-          <h2>让助手更早看见<br>窗口的变化</h2>
-          <p>TuxDive 沿用 Freefall 的规划、决策和安全检查，把提速的重点放在 Linux 桌面上：从窗口变化到下一张画面送出，哪里可以少等、少做一次转换？</p>
-        </div>
-        <div>
-          <h3>窗口变了，不必等下一轮定时采集</h3>
-          <p>指定应用后，AT-SPI 可以通知客户端某个控件已更新。如果通知比画面先到，客户端会短暂等待 PipeWire 的新帧；画面迟到时还可以补发。停止请求始终优先。</p>
-          <h3>缩小画面时，跳过全尺寸中间图</h3>
-          <p>把 1920 × 1080 的合成帧缩到 960 × 540 再编码为 JPEG，原路径中位耗时为 19.88 毫秒，直接缩放编码为 <strong>10.48 毫秒</strong>。原尺寸编码没有稳定的尾延迟改善。</p>
-          <p>这是 2026 年 12 月 19 日的 Linux 内存帧测试，不含取帧、网络、模型或操作时间。我们的目标是比其他平台版本更快，尚未做同条件的跨平台端到端对照。</p>
-          <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/docs/tuxdive-linux.md#wayland从共享帧到-jpeg">查看测试条件、P95 和复测命令</a>
-        </div>
+      <div class="stage">
+        <svg class="ribbon" aria-hidden="true" viewBox="0 0 1600 920" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="edge" x1="0" y1=".8" x2="1" y2=".2">
+              <stop stop-color="#50488f"/><stop offset=".16" stop-color="#c7bdff"/><stop offset=".5" stop-color="#484074"/><stop offset=".86" stop-color="#ddd6ff"/><stop offset="1" stop-color="#66619d"/>
+            </linearGradient>
+            <linearGradient id="fold" x2=".14" y2="1">
+              <stop stop-color="#7063be" stop-opacity=".65"/><stop offset=".29" stop-color="#25213f"/><stop offset=".71" stop-color="#433682"/><stop offset="1" stop-color="#a599e5" stop-opacity=".12"/>
+            </linearGradient>
+            <path id="arc" d="M-200 592C270 950 294 48 860 377S1480 166 1820 174"/>
+            <g id="strand"><use href="#arc"/><use href="#arc" y="7"/><use href="#arc" y="14"/><use href="#arc" y="21"/></g>
+          </defs>
+          <path fill="url(#fold)" d="M-200 592C270 950 294 48 860 377S1480 166 1820 174v290C1420 410 1120 840 720 596S160 956-200 830Z"/>
+          <g fill="none" stroke="url(#edge)">
+            <use href="#arc" stroke-width="2"/>
+            <use href="#strand" y="7" opacity=".59"/><use href="#strand" y="35" opacity=".41"/><use href="#strand" y="63" opacity=".26"/><use href="#strand" y="91" opacity=".16"/><use href="#strand" y="119" opacity=".09"/>
+          </g>
+        </svg>
+        <fieldset class="tour">
+          <legend class="sr">Select a workbench screenshot</legend>
+          <input class="sr" type="radio" name="view" id="task" checked><label for="task">Workbench</label>
+          <input class="sr" type="radio" name="view" id="result"><label for="result">Run log</label>
+          <input class="sr" type="radio" name="view" id="history"><label for="history">History</label>
+          <figure>
+            <a href="task.png"><img src="task.png" alt="Enlarge the GTK workbench with a task editor, dry run mode and a sharing target" width="1000" height="740" fetchpriority="high"></a>
+            <figcaption>Choose <b>Load example</b> to try a task without a model or a real screen.</figcaption>
+          </figure>
+          <figure>
+            <a href="result.png"><img src="result.png" alt="Enlarge the offline run log showing a reply and five successful command receipts" width="1000" height="740"></a>
+            <figcaption>Five simulated commands returned successfully. Nothing was posted.</figcaption>
+          </figure>
+          <figure>
+            <a href="history.png"><img src="history.png" alt="Enlarge a saved task with its original text, command counts and reply" width="1000" height="740"></a>
+            <figcaption>Search the last 100 tasks on this machine. Loading a task never runs it.</figcaption>
+          </figure>
+        </fieldset>
       </div>
     </section>
-    <section class="wrap split" id="install">
+    <section id="performance" class="wrap split">
       <div>
-        <h2>先跑一次离线演示</h2>
-        <p>在 Linux 图形桌面上构建。需要 Python 3.11+、支持 Rust 2024 的稳定版 Rust 和 Cargo、GTK 4、PyGObject 及 PipeWire 开发库。首次构建需联网。</p>
-        <a href="https://github.com/zhouguuyuan/TuxDive#从源码启动">查看 Ubuntu 依赖安装命令</a>
+        <h2>Less time waiting for the next frame.</h2>
+        <p>TuxDive keeps Freefall’s planning and safety checks. The Linux client focuses on the delay between a window changing and the agent seeing it.</p>
+      </div>
+      <div>
+        <h3>Follow changes in the selected app</h3>
+        <p>AT-SPI can signal a change before the compositor delivers the pixels. TuxDive checks for a fresh PipeWire frame and can send a follow-up if the update arrives late. Stop requests take priority.</p>
+        <h3>Skip the full-size intermediate image</h3>
+        <p>Resizing a synthetic 1920 × 1080 frame to 960 × 540 and encoding it as JPEG took <strong>10.48 ms</strong> at the median, down from 19.88 ms. Full-size encoding showed no consistent improvement in tail latency.</p>
+        <p class="note">Linux benchmark, December 19, 2026. This measures processing in memory, not capture, inference or execution. Beating other platforms end to end is the goal, not a result we’ve measured.</p>
+        <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/docs/tuxdive-linux.md#wayland-jpeg-encoding">Read the benchmark and reproduce it</a>
+      </div>
+    </section>
+    <section id="install" class="wrap split">
+      <div>
+        <h2>Start with an offline demo.</h2>
+        <p>This source preview is for Linux x86_64. You’ll need a graphical session, Python 3.11+, stable Rust with Cargo, GTK 4, PyGObject and PipeWire development headers.</p>
+        <a href="https://github.com/zhouguuyuan/TuxDive#build-on-linux">Install the Ubuntu dependencies</a>
       </div>
       <div>
         <div class="terminal">
-          <button type="button" hidden>复制命令</button>
+          <button type="button" hidden>Copy commands</button>
           <pre><code>git clone https://github.com/zhouguuyuan/TuxDive.git
 cd TuxDive
 make linux-app
 .venv/bin/tuxdive</code></pre>
         </div>
-        <p>启动后点「填入离线示例」，看到「模拟画面」后按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd>。演示只运行内置脚本，不需要模型或真实屏幕。</p>
+        <p>The first build needs internet access. Once the workbench opens, select <strong>Load example</strong>. Check for <strong>Simulated screen</strong>, then press <kbd>Ctrl</kbd> + <kbd>Enter</kbd>.</p>
         <details>
-          <summary>仅预演也会发送画面吗？</summary>
-          <p>会。「仅预演」限制的是操作，不是数据传输。除离线演示外，工作台需要本机 Orchestra 网关。任务和共享画面可能经网关发往远程模型并产生费用。请先确认接收服务和共享范围。</p>
+          <summary>Does a dry run share my screen?</summary>
+          <p>It can. A dry run prevents input, not data transfer. Only the offline demo uses a simulated screen. Other modes require a local Orchestra gateway that can forward tasks and shared frames to paid remote models. Check the recipients and sharing scope first.</p>
         </details>
         <details>
-          <summary>如何限制和停止实际操作？</summary>
-          <p>「后台操作」仅限指定应用，要求系统急停可用。运行时可在工作台按 <kbd>Esc</kbd> 或点击「停止」。全桌面接管未开放，真实模型、共享授权和急停流程仍待实机验收。</p>
+          <summary>How do I stop an action?</summary>
+          <p>Press <kbd>Esc</kbd> in the workbench or click Stop. Background actions require one target app and a working system stop shortcut. Full desktop control is disabled. Live model, sharing and stop flows still need hardware verification.</p>
         </details>
       </div>
     </section>
   </main>
-  <footer class="wrap">
-    <span>TuxDive 基于 <a href="https://github.com/walidboulanouar/freefall">Freefall</a> 开发</span>
-    <a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/LICENSE">MIT 许可证</a>
-  </footer>
+  <footer class="wrap"><span>TuxDive is based on <a href="https://github.com/walidboulanouar/freefall">Freefall</a>.</span><a href="https://github.com/zhouguuyuan/TuxDive/blob/linux-python-adaptation/LICENSE">MIT license</a></footer>
+  <dialog aria-label="Workbench screenshot">
+    <form method="dialog"><button>Close</button></form>
+    <div class="zoom"><img alt=""></div>
+  </dialog>
   <script>
+    const viewer = document.querySelector('dialog');
+    const image = viewer.querySelector('img');
+    if (viewer.showModal) {
+      for (const link of document.querySelectorAll('figure a')) {
+        link.addEventListener('click', event => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          image.src = link.href;
+          image.alt = link.querySelector('img').alt.replace(/^Enlarge /, '');
+          viewer.showModal();
+        });
+      }
+      viewer.addEventListener('click', event => { if (event.target === viewer) viewer.close(); });
+    }
     const copy = document.querySelector('.terminal button');
     const code = document.querySelector('code');
     if (navigator.clipboard) {
@@ -106,13 +135,13 @@ make linux-app
       copy.onclick = async () => {
         try {
           await navigator.clipboard.writeText(code.textContent);
-          copy.textContent = '已复制';
+          copy.textContent = 'Copied';
         } catch {
           window.getSelection().selectAllChildren(code);
-          copy.textContent = '请手动复制';
+          copy.textContent = 'Copy manually';
         }
       };
-      copy.onblur = () => { copy.textContent = '复制命令'; };
+      copy.onblur = () => { copy.textContent = 'Copy commands'; };
     }
   </script>
 </body>

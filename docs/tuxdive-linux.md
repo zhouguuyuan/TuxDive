@@ -1,75 +1,75 @@
 # TuxDive on Linux
 
-TuxDive 专为 Linux 桌面优化。它保留 Freefall 的 Brain、通信协议、规划与决策分工和安全检查，利用 AT-SPI 事件、PipeWire 帧和原生窗口接口缩短等待时间。GTK 4 前端在本机回环地址启动经过身份验证的 Brain；离线演示不需要 Orchestra 网关。
+TuxDive is optimized for Linux desktops. It preserves Freefall's Brain, communication protocol, separation of planning and decision-making, and safety checks, while using AT-SPI events, PipeWire frames, and native window interfaces to reduce waiting time. The GTK 4 frontend starts an authenticated Brain on the local loopback address; the offline demo does not require an Orchestra gateway.
 
-[返回项目 README](../README.md)
+[Back to the project README](../README.md)
 
-## 组件分工
+## Component responsibilities
 
-- **Brain**：`freefall/`（沿用 Freefall 线协议；默认仅预演；使用所有者令牌 HMAC 证明、危险操作确认和急停开关）。
-- **规划器（Super）**：通过本地兼容 Anthropic API 的 Orchestra 网关调用 `orchestra:super` → `agentos-superior`。
-- **快速决策（Sub）**：`structured:orchestra:sub` → `agentos-subordinate`。
-- **客户端桥接**：Rust 程序 `tuxdive-session`，封装 `freefall-client-core` 与 `freefall-linux`。
-- **前端**：`scripts/tuxdive.py` 安装为 `.venv/bin/tuxdive`；使用系统 Python 的 GTK 4 与 PyGObject。
+- **Brain**: `freefall/` (uses the existing Freefall wire protocol; defaults to dry-run; uses owner-token HMAC proof, dangerous-operation confirmation, and an emergency-stop switch).
+- **Planner (Super)**: calls `orchestra:super` → `agentos-superior` through a local Orchestra gateway that implements the Anthropic-compatible API.
+- **Fast decisions (Sub)**: `structured:orchestra:sub` → `agentos-subordinate`.
+- **Client bridge**: Rust program `tuxdive-session`, wrapping `freefall-client-core` and `freefall-linux`.
+- **Frontend**: `scripts/tuxdive.py`, installed as `.venv/bin/tuxdive`; uses system Python's GTK 4 and PyGObject.
 
-网关地址从 `orchestra url` 或 `TUXDIVE_ORCHESTRA_URL` 获取，必须是 `http://127.0.0.1:PORT`。前端不会保存或发送 API 密钥。本地网关不代表推理也在本机完成：任务和共享画面可能转发给远程模型并产生费用。
+The gateway address comes from `orchestra url` or `TUXDIVE_ORCHESTRA_URL` and must be `http://127.0.0.1:PORT`. The frontend does not store or send API keys. A local gateway does not mean inference runs locally: tasks and shared frames may be forwarded to remote models and incur costs.
 
-## 构建与启动
+## Build and run
 
-依赖：Linux x86_64（已在 Ubuntu/GNOME 测试）、Rust、pkg-config、libclang、PipeWire 开发头文件（`build-essential pkg-config libclang-dev libpipewire-0.3-dev`），系统 Python 的 `python3-gi` 与 `gir1.2-gtk-4.0`。`make linux-app` 会自动创建项目 `.venv`（优先使用 `uv`，否则使用 `python3 -m venv`），并在其中安装 `.[dev]` 依赖。
-
-```bash
-make linux-app        # 构建并安装 freefall-portal、tuxdive-session、tuxdive
-.venv/bin/tuxdive     # 启动 GTK 前端
-.venv/bin/tuxdive --self-test   # 离线演示：Brain、桥接和界面；不调用模型、不共享屏幕
-make linux-desktop    # 可选：安装当前用户的 .desktop 启动器
-```
-
-离线构建机需先准备好依赖，再对 Cargo 构建命令使用 `CARGO_NET_OFFLINE=true cargo build --offline --locked ...`。
-
-若编译 `libspa-sys` 时出现 `ar: ... invalid choice: 'cq'`，用 `type -a ar` 检查是否有同名命令。确认 `/usr/bin/ar --version` 显示 GNU Binutils 后，可运行 `AR=/usr/bin/ar make linux-app`，无需修改系统 PATH。
+Dependencies: Linux x86_64 (tested on Ubuntu/GNOME), Rust, pkg-config, libclang, PipeWire development headers (`build-essential pkg-config libclang-dev libpipewire-0.3-dev`), and the system Python packages `python3-gi` and `gir1.2-gtk-4.0`. `make linux-app` creates the project `.venv` automatically (preferring `uv`, otherwise using `python3 -m venv`) and installs the `.[dev]` dependencies there.
 
 ```bash
-.venv/bin/python -I -m freefall.desktop status   # 检查本地网关和语音配置；不发送数据
+make linux-app        # Build and install freefall-portal, tuxdive-session, and tuxdive
+.venv/bin/tuxdive     # Launch the GTK frontend
+.venv/bin/tuxdive --self-test   # Offline demo: Brain, bridge, and UI; no model calls or screen sharing
+make linux-desktop    # Optional: install a .desktop launcher for the current user
 ```
 
-## GTK 任务工作台
+On an offline build host, prepare dependencies first, then use `CARGO_NET_OFFLINE=true cargo build --offline --locked ...` for Cargo build commands.
 
-![TuxDive 深色工作台：任务输入、运行模式、共享目标与离线示例](site/task.png)
+If compiling `libspa-sys` reports `ar: ... invalid choice: 'cq'`, use `type -a ar` to check for a command with the same name. After confirming `/usr/bin/ar --version` reports GNU Binutils, run `AR=/usr/bin/ar make linux-app`; changing the system PATH is not required.
 
-首次使用时，点击 **填入离线示例**，再点击 **开始任务**。此离线演示只显示“模拟画面”，不会共享屏幕或调用模型。切换到真实模式后，界面会重新显示先前填写的目标；请核对操作目标和费用提示。点击“新任务”右侧的像素数可调整截图宽度。
+```bash
+.venv/bin/python -I -m freefall.desktop status   # Check the local gateway and voice configuration; sends no data
+```
 
-任务框中按 `Enter` 换行，按 `Tab` 移到下一个控件，按 `Ctrl+Enter` 开始任务。长行会自动折行，任务框随内容增高；达到上限后可在框内滚动。提交时会去除首尾空白，但保留段落间空行和缩进。运行期间按 `Esc` 或点击顶栏中的 **停止** 取消任务。窄窗或矮窗会将侧栏折叠为图标，悬停可查看名称。任务为空或后台操作缺少目标时，焦点会移到对应输入框；提示只显示在输入区，不会启动会话或写入运行记录。
+## GTK workbench
 
-运行记录默认显示回复、服务披露、错误和命令回执汇总。勾选 **技术细节** 可查看会话编号、状态和成功命令的逐条回执。向上滚动阅读时会暂停自动跟随，回到底部后恢复。回执只说明命令返回结果；仅预演成功不表示已对桌面执行操作。记录超过一屏时，可点击 **最近回复** 或 **最近错误** 跳转；没有对应事件时不显示按钮。定位范围从上次清空显示后开始。界面使用 GTK 原生 [TextMark](https://docs.gtk.org/gtk4/class.TextMark.html) 标记协议事件起点，并与 [TextTag](https://docs.gtk.org/gtk4/class.TextTag.html) 共用一个文本缓冲区。展开技术细节不会改变定位目标，也无需在助手正文中搜索错误关键字。
+![TuxDive dark workbench: task input, run mode, sharing target, and offline example](site/task.png)
 
-在图形桌面中运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py`，使用临时配置检查导航、设置、历史载入、快捷键、日志跟随和授权默认拒绝。运行 `.venv/bin/tuxdive --self-test` 可检查安装后的离线会话，且不会写入日常设置或历史。可在命令前设置 `GTK_THEME=Adwaita`、`GTK_THEME=Adwaita:dark` 或 `GTK_THEME=HighContrast` 来复测主题。
+On first use, click **Load example**, then **Start task**. The offline demo displays only a “Simulated screen”; it does not share the screen or call a model. When switching to a real mode, the UI shows the previously entered goal again; verify the target and cost notice. Click the pixel count to the right of “New task” to adjust screenshot width.
 
-历史页按 `Ctrl+F` 搜索本机任务、应用名或已保存回复；英文搜索不区分大小写。**仅看失败** 筛选会话失败或包含失败回执的任务，也可与关键词组合。展开记录可查看本次收到的成功、失败回执数；旧记录若无计数，只按已保存状态筛选，不推断为零失败。切换筛选会保留展开状态；搜索或筛选期间不能 **清空历史**。此处复用 GTK 的 [ListBox 筛选](https://docs.gtk.org/gtk4/method.ListBox.set_filter_func.html)，不复制或重排记录。没有任务运行时，搜索框中的 `Esc` 会清除搜索；任务运行时则优先停止任务。
+Press `Enter` in the task field to add a line break, `Tab` to move to the next control, or `Ctrl+Enter` to start the task. Long lines wrap automatically, and the task field grows with its content; after it reaches the limit, scroll inside the field. Leading and trailing whitespace is removed on submission, but blank lines between paragraphs and indentation are preserved. Press `Esc` or click **Stop** in the top bar to cancel a running task. In a narrow or short window, the sidebar collapses to icons; hover to see their names. If the task is empty or a background operation has no target, focus moves to the relevant input field. Prompts appear only in the input area; they do not start a session or write to the run history.
 
-要查看安装版的真实窗口，运行 `/usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview /tmp/tuxdive-preview`，并指定一个尚不存在的目录。此命令用临时配置和历史运行一次离线演示，生成 `task.png`、`result.png`、展开回复的 `history.png`，以及 `voice.png`、`settings.png`、`diag.png` 和窄窗 `compact.png`。打开语音页和诊断页不会启动录音或诊断。命令只渲染本次创建的 GTK 窗口，不截取桌面。请保持窗口可见；Wayland 可能暂停被遮挡窗口的绘制。脚本根据 [GDK 帧时钟](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) 和控件尺寸判断绘制是否完成；超时会报告阶段和帧号。
+The run history shows a summary of replies, service disclosures, errors, and command acknowledgements by default. Select **Technical details** to view session IDs, status, and individual acknowledgements for successful commands. Scrolling up pauses automatic following; return to the bottom to resume. An acknowledgement reports only the command's return result; a successful dry run does not mean an operation was performed on the desktop. When the history is longer than one screen, click **Recent reply** or **Recent error** to jump to the relevant event; the buttons are hidden when no such event exists. The search range starts after the display was last cleared. The UI uses native GTK [TextMark](https://docs.gtk.org/gtk4/class.TextMark.html) markers for protocol-event boundaries and shares one text buffer with [TextTag](https://docs.gtk.org/gtk4/class.TextTag.html). Expanding technical details does not change the jump target, and there is no need to search the assistant's response for error keywords.
 
-`make linux-app` 会将样式和图标安装到 `.venv/share/tuxdive/`。可选的 `make linux-desktop` 会在 `${XDG_DATA_HOME:-~/.local/share}` 下安装 `applications/io.github.tuxdive.Desktop.desktop`，以及 `icons/hicolor/{scalable,symbolic}/apps/` 中同名的彩色图标和 `-symbolic` 图标。删除这三个文件即可撤销桌面启动器，不影响设置和历史。旧版 `tuxdive.desktop` 不会自动删除。
+In a graphical desktop session, run `/usr/bin/python3 -I scripts/check-tuxdive-ui.py` to check navigation, settings, history loading, shortcuts, log following, and authorization default-deny behavior with temporary configuration. Run `.venv/bin/tuxdive --self-test` to check the installed offline session without writing normal settings or history. To retest themes, set `GTK_THEME=Adwaita`, `GTK_THEME=Adwaita:dark`, or `GTK_THEME=HighContrast` before the command.
 
-布局参考 [GNOME 侧栏指南](https://developer.gnome.org/hig/patterns/nav/sidebars.html)，使用 GTK 4 Stack 和分组按钮，不额外依赖 [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html)。任务框使用 GTK 的 [TextView](https://docs.gtk.org/gtk4/class.TextView.html) 和 [ScrolledWindow](https://docs.gtk.org/gtk4/class.ScrolledWindow.html)，替代只能显示一行的 Entry，无需另装编辑器。操作图标按名称引用[系统主题](https://github.com/GNOME/adwaita-icon-theme/)，不打包第三方图标。启动器采用原创的 T、D 组合标志，并另绘 16 像素单色版。侧栏使用五枚原创线性图标，由 GTK 根据主题和选中状态着色。设计参照 [GNOME 应用图标规范](https://developer.gnome.org/hig/guidelines/app-icons.html)和[界面图标规范](https://developer.gnome.org/hig/guidelines/ui-icons.html)。
+The History page searches local tasks, application names, or saved replies with `Ctrl+F`; English search is case-insensitive. The **Failed only** filter shows sessions that failed or contain failed acknowledgements, and can be combined with a keyword. Expand a record to see the counts of successful and failed acknowledgements received in that session. Older records without counts are filtered only by their saved status; the UI does not infer zero failures. Changing filters preserves expanded records. **Clear history** is unavailable while searching or filtering. This reuses GTK's native [ListBox filtering](https://docs.gtk.org/gtk4/method.ListBox.set_filter_func.html) without copying or reordering records. When no task is running, `Esc` in the search field clears the search; while a task is running, it stops the task instead.
 
-### 侧栏页面
+To inspect the installed version's real window, run `/usr/bin/python3 -I scripts/check-tuxdive-ui.py --preview /tmp/tuxdive-preview`, using a directory that does not already exist. The command runs one offline demo with temporary configuration and history and generates `task.png`, `result.png`, `history.png` with an expanded reply, plus `voice.png`, `settings.png`, `diag.png`, and the narrow-window `compact.png`. Opening the Voice & notes or Diagnostics page does not start recording or diagnostics. The command renders only the GTK window it creates; it does not capture the desktop. Keep the window visible; Wayland may pause drawing for obscured windows. The script uses the [GDK frame clock](https://docs.gtk.org/gdk4/signal.FrameClock.after-paint.html) and widget dimensions to determine when drawing is complete; timeouts report the stage and frame number.
 
-- **任务**：选择仅预演、操作指导、后台操作或离线演示；设置宽度和可选的目标应用/PID；查看实时记录；处理共享与逐项确认提示；通过按钮、`Esc` 或会话急停快捷键停止。
-- **历史记录**：最近 100 条任务保存在 `${XDG_DATA_HOME:-~/.local/share}/tuxdive/history.json`。展开记录可查看完整任务、目标应用，以及最近保存的最多 5 条回复或错误；文字可选中复制。查看记录不会启动任务，**载入** 只会回填表单。若载入会覆盖已编辑但未提交的任务文字，界面会先询问。替换、删除单条记录和清空全部记录均默认取消。删除操作仅在成功写入本机历史后更新列表。若新记录保存失败，会保留在当前窗口并停用刷新；请检查磁盘空间和目录权限，并在关闭窗口前点击 **重试保存**。此页使用 GTK 原生 [Expander](https://docs.gtk.org/gtk4/class.Expander.html)，仅在展开时创建结果控件。
-- **语音与备注**：将光标放在要补充文字的位置，或选中要替换的文字，再点击麦克风听写 8 秒。语音识别仅在本机运行，不会自动开始任务。取消、失败或没有识别出语音时，原文保持不变。听写后按 `Ctrl+Z` 可撤销整次编辑；这里使用 GTK [TextBuffer 用户操作分组](https://docs.gtk.org/gtk4/method.TextBuffer.begin_user_action.html)，不另存草稿副本。此页还可下载或移除本地 Whisper 模型、启用 `spd-say` 回复朗读，或管理应用备注（`freefall notes`）。
-- **设置**：查看模型角色、费用与隐私说明、急停和快捷键，或恢复默认设置。配置保存在 `${XDG_CONFIG_HOME:-~/.config}/tuxdive/settings.json`。共享目标在离开输入框时保存，其他选项在修改时保存。设置或历史写入失败时，工作区顶部会显示未保存项目。**重试保存** 只重试失败项目；仍有内容未保存时，关闭窗口默认取消退出。
-- **诊断**：检查本地二进制程序，并运行 `freefall.desktop status`（只查询回环地址的 `/v1/models`）。
+`make linux-app` installs styles and icons under `.venv/share/tuxdive/`. Optional `make linux-desktop` installs `applications/io.github.tuxdive.Desktop.desktop` under `${XDG_DATA_HOME:-~/.local/share}`, along with the matching color icon and `-symbolic` icon under `icons/hicolor/{scalable,symbolic}/apps/`. Delete those three files to remove the desktop launcher without affecting settings or history. The older `tuxdive.desktop` is not removed automatically.
 
-## 运行模式与安全
+The layout follows the [GNOME sidebar guidelines](https://developer.gnome.org/hig/patterns/nav/sidebars.html), using GTK 4 Stack and grouped buttons without an additional [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.NavigationSplitView.html) dependency. The task field uses GTK [TextView](https://docs.gtk.org/gtk4/class.TextView.html) and [ScrolledWindow](https://docs.gtk.org/gtk4/class.ScrolledWindow.html), rather than a single-line Entry, with no additional editor required. Action icons refer to the [system theme](https://github.com/GNOME/adwaita-icon-theme/) by name; no third-party icons are bundled. The launcher uses an original combined T and D mark, with a separately drawn 16-pixel monochrome version. The sidebar uses five original line icons, colored by GTK according to theme and selection state. The design follows the [GNOME app icon guidelines](https://developer.gnome.org/hig/guidelines/app-icons.html) and [UI icon guidelines](https://developer.gnome.org/hig/guidelines/ui-icons.html).
 
-- **离线演示（`demo`）**：使用内置模拟屏幕和脚本化演示规划器，不共享真实屏幕、不调用模型，也不对桌面输入。
-- **仅预演（`dry-run`）**：默认模式；不会注入键盘或鼠标输入。回执表示命令返回结果，不代表真实桌面操作已执行。
-- **操作指导（`guide`）**：只解释操作步骤，不执行操作。
-- **后台操作（`background`）**：只针对一个指定应用或 `pid:N`，并要求系统急停快捷键可用；输入仍须通过客户端安全门。它不同于离线演示，也不同于仅预演。
-- **Drive**：在真实硬件上完整验证全屏共享授权、接管/释放按住输入和两端所有者检查之前，系统会拒绝 Drive；GTK 应用目前不提供此模式。
+### Sidebar pages
 
-Wayland 上的真实屏幕共享通过 GNOME ScreenCast portal 进行；用户拒绝或撤销授权都会停止任务。XWayland 黑帧不会被当作成功共享。模型输出和运行日志都不能代替用户对授权提示的确认。
+- **Workbench**: Choose dry-run, guide, background operation, or offline demo; set width and an optional target application/PID; view live history; handle sharing and per-action confirmation prompts; stop using the button, `Esc`, or the session emergency-stop shortcut.
+- **History**: The most recent 100 tasks are stored in `${XDG_DATA_HOME:-~/.local/share}/tuxdive/history.json`. Expand a record to see the full task, target application, and up to the five most recently saved replies or errors; text can be selected and copied. Viewing a record does not start a task; **Load** only fills the form. If loading would overwrite edited but unsubmitted task text, the UI asks first. Replacing or deleting an individual record and clearing all records are canceled by default. A deletion updates the list only after the local history has been written successfully. If saving a new record fails, it remains in the current window and refresh is disabled; check disk space and directory permissions, then click **Retry save** before closing the window. This page uses native GTK [Expander](https://docs.gtk.org/gtk4/class.Expander.html) widgets and creates result controls only when expanded.
+- **Voice & notes**: Place the cursor where text should be inserted, or select text to replace, then click the microphone to dictate for 8 seconds. Speech recognition runs locally and does not automatically start a task. If canceled, if recognition fails, or if no speech is recognized, the original text remains unchanged. Press `Ctrl+Z` after dictation to undo the entire edit; this uses GTK [TextBuffer user-action grouping](https://docs.gtk.org/gtk4/method.TextBuffer.begin_user_action.html) without saving a separate draft copy. This page can also download or remove the local Whisper model, enable reply read-aloud through `spd-say`, or manage application notes (`freefall notes`).
+- **Settings**: View model roles, cost and privacy information, emergency stop and shortcuts, or restore defaults. Configuration is stored in `${XDG_CONFIG_HOME:-~/.config}/tuxdive/settings.json`. The sharing target is saved when focus leaves its field; other options are saved when changed. If a settings or history write fails, the workbench shows unsaved items at the top. **Retry save** retries only failed items; if anything remains unsaved, closing the window is canceled by default.
+- **Diagnostics**: Check local binaries and run `freefall.desktop status` (queries only `/v1/models` on the loopback address).
+
+## Modes and safety
+
+- **Offline demo (`demo`)**: Uses the built-in simulated screen and scripted demo planner. It does not share the real screen, call a model, or send desktop input.
+- **Dry run (`dry-run`)**: The default mode; does not inject keyboard or mouse input. Acknowledgements report command return results, not that an operation was performed on the real desktop.
+- **Guide (`guide`)**: Explains operation steps without performing them.
+- **Background (`background`)**: Targets one specified application or `pid:N` and requires the system emergency-stop shortcut to be available; input must still pass the client safety gate. This is distinct from both the offline demo and dry run.
+- **Drive**: The system rejects Drive until full-screen sharing authorization, held-input takeover/release, and owner checks at both ends have been verified on real hardware. The GTK app does not currently offer this mode.
+
+Real screen sharing on Wayland uses the GNOME ScreenCast portal; denying or revoking authorization stops the task. XWayland black frames are not treated as successful sharing. Neither model output nor run logs substitutes for the user's confirmation of an authorization prompt.
 
 ## Experimental structured observation
 
@@ -84,109 +84,109 @@ The observation-only benchmark uses the existing AT-SPI2 stack without changing 
 
 The Python AT-SPI benchmark only counts accessible nodes and roles. On a local synthetic GTK fixture (139 nodes, 53 actionable nodes, 20 snapshots), it measured median **64.3 ms** and p95 **85.9 ms**. The existing user-provided Wayland capture baseline was approximately **21.3 ms** grab plus **2.0 ms** JPEG encoding. Therefore a naive full AT-SPI tree walk is not automatically faster than capture; its advantage is lower payload and semantic targets, not necessarily lower per-snapshot latency.
 
-### Rust 客户端的 AT-SPI 实测
+### Rust client AT-SPI measurements
 
 ```bash
-clients/linux/scripts/bench_atspi.sh 31 13  # 采样次数、表单行数（各 1–100）
-TUXDIVE_BENCH_SLOW_PEER=1 clients/linux/scripts/bench_atspi.sh 31 13  # 另开一个暂停响应的合成窗口
+clients/linux/scripts/bench_atspi.sh 31 13  # Sample count, form rows (each 1–100)
+TUXDIVE_BENCH_SLOW_PEER=1 clients/linux/scripts/bench_atspi.sh 31 13  # Also launch a synthetic window that pauses responses
 ```
 
-需要 Linux 图形会话、Cargo、`dbus-run-session`、`gdbus`、`at-spi2-core` 和系统 Python 的 GTK 3 绑定（`python3-gi`、`gir1.2-gtk-3.0`）。运行时会在当前显示器短暂显示合成窗口，请勿操作。脚本使用独立会话和无障碍总线，只读合成窗口，不截图、不发输入、不调用模型。
+Requires a Linux graphical session, Cargo, `dbus-run-session`, `gdbus`, `at-spi2-core`, and the system Python GTK 3 bindings (`python3-gi`, `gir1.2-gtk-3.0`). The run briefly displays a synthetic window on the current monitor; do not interact with it. The script uses an isolated session and accessibility bus, reads only the synthetic window, and does not take screenshots, send input, or call a model.
 
-若已知目标进程，在 Private 目标栏填 `pid:N`（N 为实际 PID）。客户端先向 [D-Bus](https://dbus.freedesktop.org/doc/dbus-specification.html) 核实连接归属，再只向目标请求 [AT-SPI 名称](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Accessible.html)。按名称选择仍会检查所有候选，重名不会抢选。每次读树都重新核对连接 PID 和进程启动时间，不跨帧缓存身份。PID 查询和应用名查询各自最多并发 16 个。
+If the target process is known, enter `pid:N` (where N is the actual PID) in the Private target field. The client first verifies connection ownership through [D-Bus](https://dbus.freedesktop.org/doc/dbus-specification.html), then requests the [AT-SPI name](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Accessible.html) only from the target. Name-based selection still checks every candidate; duplicate names do not cause an arbitrary selection. Each tree read rechecks the connection PID and process start time; identity is not cached across frames. PID queries and application-name queries each have a concurrency limit of 16.
 
-- `pid_lookup`：只统计从注册表查询到按 PID 筛选并取得目标名称，不含启动、进程启动时间核验、Portal 授权和读树。开启 `TUXDIVE_BENCH_SLOW_PEER=1` 时，第二个合成应用暂停响应 5 秒；`all_names_control_ms` 是同一连接上对所有名称查询一次的耗时，不是旧版二进制的计时。脚本要求第二个应用已注册且全名称查询实际发生超时，否则对照失败。
-- `full`：release 版 `read_tree`，含进程归属验证、属性、坐标、文本和树构建，不含编译、窗口启动、预热和后续元素表序列化。每轮计时后比对整棵树和对象顺序，空树、缺失测试控件或结果漂移会报错。
-- `hits`：`AtspiAx::observe` 真正返回 `None` 的次数和耗时，未命中不计入，零命中显示 `null`。`change_seen_ms` 从通知合成窗口修改按钮到读取新标签，包含窗口轮询、事件递送和重新读取；不是单次 D-Bus 耗时。
-- `frame_updates_ms`：首帧后连续触发最多 5 次标签修改，每次等内存接收端解析到对应新标签再触发下一次。计时包括合成窗口轮询、AT-SPI 通知、客户端任务循环、读树、序列化和内存消息传输。使用固定测试 JPEG，不测真实截图、WebSocket、模型或动作耗时。第一项看首次变化，其余项看连续变化下的限频；不是用户指令端到端延迟。
-- 保留 [zbus 的同一连接](https://docs.rs/zbus/5.13.2/zbus/blocking/connection/struct.Connection.html#method.inner)，用 [futures-util](https://docs.rs/futures-util/0.3.34/futures_util/future/fn.join_all.html)（MIT 或 Apache-2.0）按序收集每批最多 8 个同级节点。两者已在工作区锁定。先验证归属，再读状态和角色，密码节点不取文本、不下钻。不使用 [Cache.GetItems](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Cache.html)，因为它会在可见性与密码过滤前返回整棵应用树的名称、描述等属性，且仍缺坐标。
+- `pid_lookup`: Measures only registry lookup through PID filtering and target-name retrieval; excludes startup, process start-time verification, portal authorization, and tree reading. With `TUXDIVE_BENCH_SLOW_PEER=1`, the second synthetic application pauses for 5 seconds; `all_names_control_ms` is the time for one all-name query on the same connection, not a timing from the old binary. The script requires the second application to be registered and the all-name query to actually time out; otherwise the comparison fails.
+- `full`: Release-build `read_tree`, including process ownership validation, attributes, coordinates, text, and tree construction; excludes compilation, window startup, warm-up, and subsequent element-table serialization. After each timed run, the full tree and object order are compared; an empty tree, missing test control, or result drift is an error.
+- `hits`: Count and time cases where `AtspiAx::observe` actually returns `None`; misses are not counted, and zero hits are shown as `null`. `change_seen_ms` measures from notifying the synthetic window of a button change to reading the new label; it includes window polling, event delivery, and rereading, not a single D-Bus call.
+- `frame_updates_ms`: After the first frame, trigger up to 5 consecutive label changes, waiting after each until the in-memory receiver parses the corresponding new label before triggering the next. Timing includes synthetic-window polling, AT-SPI notifications, the client task loop, tree reading, serialization, and in-memory message transfer. Uses a fixed test JPEG; does not measure real screenshots, WebSocket, model, or action latency. The first value measures the initial change; the others measure rate limiting under consecutive changes. This is not end-to-end user-command latency.
+- Retain [zbus's single connection](https://docs.rs/zbus/5.13.2/zbus/blocking/connection/struct.Connection.html#method.inner), and use [futures-util](https://docs.rs/futures-util/0.3.34/futures_util/future/fn.join_all.html) (MIT or Apache-2.0) to collect each batch of up to 8 sibling nodes in order. Both are already locked in the workspace. Verify ownership first, then read state and role; do not retrieve text from or descend into password nodes. Do not use [Cache.GetItems](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Cache.html), because it returns names, descriptions, and other attributes for the entire application tree before visibility and password filtering, while still lacking coordinates.
 
-2026-12-18，13 行合成表单，51 个节点、43 个元素，每组 31 次。首次同窗顺序对照（旧版 → 新版）全量读取中位数 128.983 → 12.002 ms，P95 237.737 → 29.575 ms。新版从脚本独立复测为 19.550 / 145.348 ms（中位数 / P95），静态命中 31/31，命中中位数 0.700 ms，按钮更新在 72.666 ms 后可见。反向同窗对照（新版 → 旧版）全量读取中位数 12.202 → 42.486 ms，P95 38.953 → 166.539 ms。随后一次复测未读到合成文本，按失败处理，无有效速度数据。主机负载波动很大，不把单次对照的倍数当成稳定收益。以上不含截图、模型或执行耗时。以上历史数据中 `change_seen_ms` 由基准主动轮询测得，不是到达 Brain 的端到端延迟。
+On 2026-12-18, a synthetic 13-row form had 51 nodes and 43 elements; each group ran 31 times. In the first same-window sequential comparison (old → new), full-read median was 128.983 → 12.002 ms and p95 was 237.737 → 29.575 ms. An independent rerun of the new version measured 19.550 / 145.348 ms (median / p95), with 31/31 static hits, 0.700 ms median hit time, and the button update visible after 72.666 ms. In the reverse same-window comparison (new → old), full-read median was 12.202 → 42.486 ms and p95 was 38.953 → 166.539 ms. A subsequent rerun did not read the synthetic text and was treated as a failure, with no valid speed data. Host load varied widely; the ratio from a single comparison is not presented as a stable gain. These measurements exclude screenshots, models, and execution. In these historical results, `change_seen_ms` was measured by active polling in the benchmark, not end-to-end latency to the Brain.
 
-### 私有窗口提前刷新
+### Early refresh for Private windows
 
-Linux Private 模式在单个目标应用的 [AT-SPI 事件](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Event.Object.html) 到来时标记变化。任务运行中，首次变化不受限频延迟，处理消息并检查流式帧是否就绪后，仍走原有 `capture_once` 流程。仅在目标事件订阅有效且不处于限频期时，把空闲消息检查间隔从最多 100 ms 缩短到 25 ms。这增加了本地唤醒次数，不会每次检查都截图或读取总线。有变化待发时，现有 `pump` 最多等到允许刷新的时刻，仍先处理停止消息。空闲后最多可连续快速刷新 3 次，两次之间至少间隔 50 ms（从上次采集完成计）。持续变化每 250 ms 补一个名额，长期平均不超过 4 次/秒，短时流量会增加。限频依据变化的时间，不猜测变化是由用户、动作还是动画引起。采集被拒绝后等一秒再试。复用已有的超时接收接口和基准的 [Rust 内存通道](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv_timeout)，无需引入 [winit 事件循环](https://docs.rs/winit/latest/winit/event_loop/enum.ControlFlow.html)。
+Linux Private mode marks changes when [AT-SPI events](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Event.Object.html) arrive from a single target application. During a task, the first change is not rate-limited. After handling the message and checking whether a streaming frame is ready, the existing `capture_once` flow still runs. Only while the target event subscription is active and outside a rate-limit period, the idle message-check interval is shortened from at most 100 ms to 25 ms. This increases local wakeups; it does not take a screenshot or read the bus on every check. When a change is pending, the existing `pump` waits at most until refresh is allowed and still handles stop messages first. After idle, up to 3 rapid refreshes can occur consecutively, at least 50 ms apart (measured from completion of the previous capture). Continuous changes replenish one allowance every 250 ms, keeping the long-term average at no more than 4 times per second while allowing short bursts. Rate limiting uses change time and does not guess whether a change came from the user, an action, or an animation. After a capture is rejected, the client waits one second before retrying. This reuses the existing timeout-receive interface and the benchmark's [Rust in-memory channel](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv_timeout), without adding a [winit event loop](https://docs.rs/winit/latest/winit/event_loop/enum.ControlFlow.html).
 
-无变化、全屏、多应用根、无可用事件流或不支持该通知的后端仍保留约一秒刷新。目标查询和动作前复核都实时读取，不消费帧通知。控制模式即使无变化也不复用观察缓存。事件不授权采集或输入，仍需原有共享授权、窗口归属校验和急停检查；不改 Brain、模型调度或协议。
+With no changes, full-screen mode, multiple application roots, no available event stream, or a backend that does not support this notification, refresh remains approximately once per second. Target queries and pre-action checks read live state and do not consume frame notifications. Control mode does not reuse observation cache even when nothing changes. Events do not authorize capture or input; existing sharing authorization, window ownership validation, and emergency-stop checks remain required. The Brain, model scheduling, and protocol are unchanged.
 
-2026-12-19，同机 13 行 GTK 合成表单，`frame_updates_ms` 每组 5 次。中间版本每次先等 250 ms、按 100 ms 轮询，首次 312.4 ms，其余 309.5–314.6 ms。改为首次变化不节流、连续变化按剩余时间等待后，首次 119.0 ms，其余 264.4–272.5 ms。最终把可刷新时的空闲等待缩到 25 ms，首次 **37.7 ms**，其余 261.7–262.8 ms。以上是三次独立运行，不是上游原版与最终版的对照。
+On 2026-12-19, a synthetic 13-row GTK form on the same machine ran `frame_updates_ms` 5 times per group. An intermediate version waited 250 ms before each attempt and polled every 100 ms: the first update took 312.4 ms, and subsequent updates took 309.5–314.6 ms. After removing the initial throttle and waiting only for the remaining interval on consecutive changes, the first update took 119.0 ms and subsequent updates took 264.4–272.5 ms. Finally, reducing idle wait to 25 ms when refresh is allowed brought the first update to **37.7 ms** and subsequent updates to 261.7–262.8 ms. These are three independent runs, not a comparison between upstream original and final versions.
 
-同日加上无响应窗口，首次更新 **42.5 ms**，后续 4 次 259.6–263.0 ms。全名称对照一次耗时 1500.5 ms；指定 PID 查询 31 次，中位数 / P95 为 **0.459 / 0.630 ms**。全量读树 31 次为 **11.822 / 16.299 ms**；静态缓存命中 31/31，为 **0.259 / 0.452 ms**。单独测得 `change_seen_ms` 为 35.6 ms。各项分开采样，不能相加推算整条指令的耗时。
+On the same date, with an unresponsive window, the first update took **42.5 ms** and the next 4 took 259.6–263.0 ms. One all-name comparison took 1500.5 ms; 31 specified-PID queries had a median / p95 of **0.459 / 0.630 ms**. The 31 full tree reads measured **11.822 / 16.299 ms**; static cache hits were 31/31 at **0.259 / 0.452 ms**. A separate `change_seen_ms` measurement was 35.6 ms. Each item was sampled separately and must not be added to estimate whole-command latency.
 
-同日换成短时连发后，单窗口 5 次分别为 35.6、65.5、66.2、172.9、225.5 ms。双窗口有一次未读到合成文本，保留失败；增加树与表阶段计数后未复现，尚不能确定原因。为避免干扰用户，合成窗口现在向桌面请求不获取焦点。最终双窗口 5 次为 **47.5、82.7、74.2、115.4、242.4 ms**，合计约 562 ms，之前约 1088 ms。样本仅展示短时响应与限频，不代表持续帧率或每次动作的执行时间。
+On the same date, after switching to rapid consecutive updates, the 5 single-window times were 35.6, 65.5, 66.2, 172.9, and 225.5 ms. One of the two-window runs did not read the synthetic text; the failure is retained. It did not recur after adding tree and table stage counters, and the cause is still unknown. To avoid disturbing users, the synthetic window now asks the desktop not to focus it. The final two-window run measured **47.5, 82.7, 74.2, 115.4, and 242.4 ms**, about 562 ms total versus about 1088 ms previously. These samples illustrate short-term response and rate limiting; they do not represent sustained frame rate or execution time per action.
 
-限频参考 [governor 的突发额度](https://docs.rs/governor/latest/governor/struct.Quota.html)（MIT）。客户端只有一个同步采集循环，直接用已有单调时钟计算允许刷新时间，不额外引入调度器或依赖。上游执行后的 `_settle` 仍以动作之后的像素变化为准；更早收到元素表不等同于已经确认动作成功。
+The rate limit follows [governor's burst quota](https://docs.rs/governor/latest/governor/struct.Quota.html) (MIT). The client has one synchronous capture loop and uses its existing monotonic clock to calculate the next allowed refresh time; it adds no scheduler or dependency. The upstream `_settle` after execution still relies on pixel changes after an action; receiving an element table earlier does not confirm that the action succeeded.
 
-### Wayland：结构化事件早于画面
+### Wayland frame timing
 
-AT-SPI 通知可能比合成器先到。若立即重发旧图，读树又消费了唯一的变化通知，新画面就可能等到下一秒才发出。现在只有 Private 目标有待处理通知、且 PipeWire 仍提供上次采集的同一缓冲帧时，才给合成器最多 32 ms。期间通过 `pump` 每次最多等待 4 ms，停止和任务结束消息优先。若仍未等到，先送出这一帧及对应元素表；接下来 250 ms 内若检测到新帧，可按原限频补发一次，不依赖第二个通知。按需截图不等待。这里的时间限制针对调度等待，不包含读取、编码、传输或系统调度延迟。
+An AT-SPI notification may arrive before the compositor. If the client immediately resends the old image and tree reading consumes the only change notification, the new frame may not be sent until the next second. Now, only when a Private target has a pending notification and PipeWire still provides the same buffer frame as the previous capture, the client gives the compositor up to 32 ms. During this wait, `pump` waits at most 4 ms per iteration, with stop and task-end messages taking priority. If the new frame is still not ready, the client sends that frame and its corresponding element table; if a new frame is detected within the next 250 ms, it may send one additional update under the existing rate limit, without relying on a second notification. On-demand captures do not wait. These time limits apply to scheduling waits and exclude reading, encoding, transfer, and system scheduling delays.
 
-复用 Rust 标准库的 [Weak::ptr_eq](https://doc.rust-lang.org/std/sync/struct.Weak.html#method.ptr_eq) 比较两次读取是否来自同一次 `Arc` 发布，不需要保留旧像素或新建线程。即使内容相同，新发布也有新标识；是否真的发生画面变化仍由上游比较 JPEG 决定。
+Reuse Rust standard library [Weak::ptr_eq](https://doc.rust-lang.org/std/sync/struct.Weak.html#method.ptr_eq) to compare whether two reads came from the same `Arc` publication, without retaining old pixels or creating a thread. A new publication gets a new identity even when its contents are identical; the upstream JPEG comparison still determines whether the image actually changed.
 
-在 `clients/` 运行 `cargo test --locked -j1 -p freefall-client-core --lib runner::tests::stream_frame_follows_an_early_accessibility_event -- --exact`。2026-12-19，虚拟时钟下，唯一一次通知在 0 ms、新缓冲帧在 16 ms 就绪：旧版在 0 ms 采到旧帧，1000 ms 才采到新帧；修复后首次采集为 **16 ms**。若 80 ms 才就绪，则 32 ms 首发、82 ms 补发；若任务在 8 ms 或 16 ms 结束，则不采集。该测试运行真实客户端调度和采集流程，使用模拟后端和传输，不是实际 Wayland 或自然语言任务的端到端测速。
+From `clients/`, run `cargo test --locked -j1 -p freefall-client-core --lib runner::tests::stream_frame_follows_an_early_accessibility_event -- --exact`. On 2026-12-19, under a virtual clock, the only notification arrived at 0 ms and a new buffer frame became ready at 16 ms: the old version captured the old frame at 0 ms and did not capture the new frame until 1000 ms; after the fix, the first capture was at **16 ms**. If the frame became ready at 80 ms, the first send was at 32 ms and the follow-up at 82 ms; if the task ended at 8 ms or 16 ms, no capture occurred. This test runs the real client scheduling and capture flow with mock backend and transport; it is not an end-to-end measurement of actual Wayland or a natural-language task.
 
-### Wayland 帧内存开销
+### Wayland frame memory cost
 
-PipeWire 仍在归还系统缓冲区前取得像素副本。随后发布只读的 [Arc 共享帧](https://doc.rust-lang.org/std/sync/struct.Arc.html)，查询尺寸不再复制像素，整帧不再另分配黑色画布并粘贴。裁剪、越界补黑、Portal 授权和目标检查保留。可在 `clients/` 目录运行：
+PipeWire still copies pixels before returning the system buffer. The client then publishes a read-only [Arc shared frame](https://doc.rust-lang.org/std/sync/struct.Arc.html); querying dimensions no longer copies pixels, and the full frame no longer allocates a separate black canvas and pastes into it. Cropping, out-of-bounds black fill, portal authorization, and target checks remain. From `clients/`, run:
 
 ```bash
 cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_frame_cost -- --ignored --exact --nocapture
 ```
 
-使用合成 BGRx 帧，对比旧 Private 读取方式（四份像素复制、转 RGB、画布粘贴）和共享帧路径，先比对输出，再交替测各 21 次。不连接真实桌面，不含系统取帧、锁竞争、缩放、JPEG、模型或网络。
+Using synthetic BGRx frames, this compares the old Private read path (four pixel copies, RGB conversion, and canvas paste) with the shared-frame path. It compares outputs first, then alternates 21 measurements per path. It does not connect to a real desktop and excludes system capture, lock contention, scaling, JPEG, models, and network.
 
-2026-12-19，release 合成帧从读取到 RGB 画布的耗时（中位数 / P95）：1280×720 从 6.65 / 8.57 ms 降至 1.67 / 1.96 ms；1920×1080 从 16.95 / 20.11 ms 降至 3.89 / 5.26 ms。以上不能直接从真实桌面抓取耗时中扣除。
+On 2026-12-19, release-build synthetic-frame time from read to RGB canvas (median / p95) fell from 6.65 / 8.57 ms to 1.67 / 1.96 ms at 1280×720, and from 16.95 / 20.11 ms to 3.89 / 5.26 ms at 1920×1080. These values cannot be subtracted directly from real desktop capture times.
 
-### Wayland：从共享帧到 JPEG
+### Wayland JPEG encoding
 
-桌面前端默认最大宽度为 1280。对紧密排列的整帧 BGRx/RGBx，原尺寸直接交给已锁定的 [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html)（`(MIT OR Apache-2.0) AND IJG`）；需要缩小两倍时，直接从四通道源帧计算 2×2 均值，忽略第四通道，保留原通道顺序、向下取整和奇数边缘舍弃规则。两种情况都省去全尺寸 RGB 临时缓冲区（1080p 为 5.93 MiB），不改变 JPEG 质量。裁剪、补黑、行填充及更大缩放倍数继续使用原画布。窗口流归属检查在编码前完成。
+The desktop frontend defaults to a maximum width of 1280. For tightly packed full-frame BGRx/RGBx, pass the original dimensions directly to the locked [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html) (`(MIT OR Apache-2.0) AND IJG`). When scaling down by two, calculate 2×2 averages directly from the four-channel source frame, ignore the fourth channel, and preserve channel order, floor rounding, and the rule that odd edges are discarded. Both cases avoid a full-resolution temporary RGB buffer (5.93 MiB at 1080p) without changing JPEG quality. Cropping, black padding, row padding, and larger scaling factors continue to use the original canvas. Window-stream ownership is checked before encoding.
 
-在 `clients/` 运行以下命令。首条检查两种格式、奇数尺寸、错位裁剪、补黑、行填充、短帧和归属；第二条先比对完整 JPEG 字节，再交替测两条路径各 21 次。
+From `clients/`, run the following commands. The first checks both formats, odd dimensions, misaligned cropping, black padding, row padding, short frames, and ownership. The second compares complete JPEG bytes first, then alternates 21 measurements per path.
 
 ```bash
 cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_jpeg_matches_canvas_for_packed_and_fallback_paths -- --exact
 cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_jpeg_cost -- --ignored --exact --nocapture
 ```
 
-2026-12-19，合成 BGRx，从内存帧到 JPEG 的中位数 / P95（ms），同一二进制中的画布对照与新路径。含缩放和编码，不含真实桌面取帧、网络、模型或执行。
+On 2026-12-19, synthetic BGRx, from in-memory frame to JPEG, median / p95 (ms), comparing the canvas path and new path in the same binary. Includes scaling and encoding; excludes real desktop capture, network, models, and execution.
 
-| 输入 → 输出 | 原画布 | 新路径 |
+| Input → output | Original canvas | New path |
 |---|---:|---:|
-| 1280×720 → 原尺寸 | 14.00 / 15.81 | 13.89 / 15.09 |
-| 1920×1080 → 原尺寸 | 33.28 / 52.86 | 32.78 / 52.94 |
+| 1280×720 → original size | 14.00 / 15.81 | 13.89 / 15.09 |
+| 1920×1080 → original size | 33.28 / 52.86 | 32.78 / 52.94 |
 | 1920×1080 → 960×540 | 19.88 / 21.76 | 10.48 / 12.79 |
 | 2560×1440 → 1280×720 | 33.66 / 39.54 | 17.79 / 21.02 |
 
-主要收益在两倍缩小。原尺寸主要节省内存，未观察到稳定的尾延迟改善。没有引入 [yuvutils-rs](https://github.com/awxkee/yuvutils-rs)（无需独立 YUV 转换）或 [fast_image_resize](https://github.com/Cykooz/fast_image_resize/)（需要严格复现原整数均值和边缘规则）。也未启用编码器可选的 `simd`：本机 AVX2 与原标量编码跨构建对照，质量 70、69 组尺寸 × 4 种布局，276 项中有 80 项 JPEG 字节不同；同批像素只改布局、保留标量编码时，276 项均与原 RGB 编码逐字节一致。
+The main gain is at 2× downscaling. Original-size encoding mainly saves memory; no stable tail-latency improvement was observed. We did not add [yuvutils-rs](https://github.com/awxkee/yuvutils-rs) (no separate YUV conversion is needed) or [fast_image_resize](https://github.com/Cykooz/fast_image_resize/) (it would need to reproduce the original integer averages and edge rules exactly). We also did not enable the encoder's optional `simd`: in an AVX2 versus original scalar encoding comparison on this machine, at quality 70 across 69 dimension × 4 layout combinations, 80 of 276 items differed in JPEG bytes. For the same batch of pixels with only the layout changed and scalar encoding retained, all 276 items matched the original RGB encoding byte-for-byte.
 
-### Wayland：重复读取同一次发布
+### Reusing a published frame
 
-同一个不可变的 `PublishedFrame` 通过 [OnceLock](https://doc.rust-lang.org/std/sync/struct.OnceLock.html) 只保存第一份成功编码的 JPEG。再次请求时，像素区域、宽度上限及窗口归属（含进程启动时间）都相同才复制该结果。条件变化则重新编码，不积累多个版本。每次 PipeWire 发布都创建新对象，即使像素完全相同也不复用；流关闭或被替换且最后一个读者退出时，JPEG 和源像素一起释放。旧帧标识仍是 [Weak](https://doc.rust-lang.org/std/sync/struct.Weak.html)，不保活任何画面。每次采集仍需取得有效流、核实窗口归属并通过发送前检查，帧序号、时间戳和元素表仍走原流程。
+A single immutable `PublishedFrame` stores only the first successfully encoded JPEG through [OnceLock](https://doc.rust-lang.org/std/sync/struct.OnceLock.html). On a repeated request, the client copies that result only if the pixel region, maximum width, and window ownership (including process start time) are unchanged. Otherwise, it re-encodes without accumulating multiple versions. Each PipeWire publication creates a new object and is not reused even when every pixel is identical. When the stream closes or is replaced and the last reader exits, the JPEG and source pixels are released together. The old frame identity remains a [Weak](https://doc.rust-lang.org/std/sync/struct.Weak.html), so it does not keep any frame alive. Each capture still obtains a valid stream, verifies window ownership, and passes the pre-send check; frame sequence numbers, timestamps, and the element table follow the existing flow.
 
-在 `clients/` 运行 `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_repeat_cost -- --ignored --exact --nocapture`。2026-12-19，1920×1080 合成 BGRx，每组先核对字节，再交替各测 21 次。宽度上限 1280 时，重新编码与同一发布重读的中位数 / P95 分别为 **9.486 / 10.002 ms** 和 **0.021 / 0.038 ms**；原尺寸为 **31.286 / 33.471 ms** 和 **0.140 / 0.187 ms**。额外保留的 JPEG 分别为 192690 和 1118271 字节，实际大小取决于内容。
+From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_repeat_cost -- --ignored --exact --nocapture`. On 2026-12-19, synthetic 1920×1080 BGRx; each group checked bytes first, then alternated 21 measurements. With a maximum width of 1280, median / p95 for re-encoding versus rereading the same publication were **9.486 / 10.002 ms** and **0.021 / 0.038 ms**, respectively; at original size they were **31.286 / 33.471 ms** and **0.140 / 0.187 ms**. The extra retained JPEGs were 192690 and 1118271 bytes, respectively; actual size depends on content.
 
-另测每次先释放缓存再首次编码。上限 1280 时，无缓存对照 9.755 / 10.950 ms，首次编码 9.592 / 12.526 ms；原尺寸为 30.214 / 31.100 ms 和 30.415 / 30.914 ms。首次编码没有稳定收益，且需要复制一次 JPEG。只测编码与复制，不代表实际命中率或端到端提速；若合成器持续发布新帧，即便窗口看似静止也不会命中。
+A separate measurement released the cache before each first encoding. At maximum width 1280, the uncached control measured 9.755 / 10.950 ms and first encoding measured 9.592 / 12.526 ms; at original size, the results were 30.214 / 31.100 ms and 30.415 / 30.914 ms. First encoding showed no stable gain and requires one JPEG copy. This measures encoding and copying only, not actual hit rate or end-to-end speedup; if the compositor keeps publishing new frames, there will be no hit even when the window appears still.
 
-### X11 与 Python Wayland 辅助程序：RGB 转换
+### X11 and Python Wayland helper: RGB conversion
 
-X11、`freefall-portal` 以及需要画布的 Wayland 路径仍会把 BGRx/RGBx 转成紧密排列的 RGB。在 x86_64 上用 [Rust 标准库运行时检测](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html) SSSE3。支持时每次从当前行的有效范围内读取 4 个像素，通过 `_mm_shuffle_epi8` 选出 12 个颜色字节，不读取行末填充。剩余 0–3 个像素、其他架构及不支持 SSSE3 的设备仍走标量转换。这里仅重排字节，不启用 JPEG 编码器的 SIMD 算术。没有引入 [rgb](https://github.com/kornelski/rust-rgb)：类型转换本身不能去掉第四通道。其他掩码、字节序及 24 位像素仍使用原转换。辅助程序输出依然是两个大端 32 位尺寸和 RGB 字节。
+X11, `freefall-portal`, and Wayland paths that need a canvas still convert BGRx/RGBx to tightly packed RGB. On x86_64, SSSE3 is detected using the [Rust standard library runtime detection](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html). When supported, each operation reads 4 pixels from the valid range of the current row and uses `_mm_shuffle_epi8` to select 12 color bytes, without reading row-end padding. The remaining 0–3 pixels, other architectures, and devices without SSSE3 use scalar conversion. This only reorders bytes; it does not enable SIMD arithmetic in the JPEG encoder. We did not add [rgb](https://github.com/kornelski/rust-rgb), because type conversion alone cannot remove the fourth channel. Other masks, byte orders, and 24-bit pixels continue to use the original conversion. The helper program still outputs two big-endian 32-bit dimensions followed by RGB bytes.
 
-在 `clients/` 运行 `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::packed_rgb_cost -- --ignored --exact --nocapture`。基准先比对完整 RGB，再交替各测 21 次；1919 像素行之间有 4 字节填充，最后一行没有填充。仅测内存转换，不含桌面读取、进程通信、缩放和编码。
+From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::packed_rgb_cost -- --ignored --exact --nocapture`. The benchmark first compares complete RGB output, then alternates 21 measurements per path; each 1919-pixel row has 4 bytes of padding, and the final row has none. Measures in-memory conversion only, excluding desktop reads, process communication, scaling, and encoding.
 
-2026-12-19，本机 Ryzen 7 7435H，原标量 `extend` → 运行时分派 `rows`，中位数 / P95（ms）：
+On 2026-12-19, this machine's Ryzen 7 7435H, original scalar `extend` → runtime-dispatched `rows`, median / p95 (ms):
 
-| 像素格式与尺寸 | 标量 | 新路径 |
+| Pixel format and size | Scalar | New path |
 |---|---:|---:|
 | BGRx 1920×1080 | 1.356 / 1.544 | 1.142 / 1.238 |
 | BGRx 1919×1080 | 1.436 / 1.613 | 1.204 / 1.352 |
 | RGBx 1920×1080 | 1.327 / 1.558 | 1.177 / 1.478 |
 | RGBx 1919×1080 | 1.258 / 1.844 | 1.147 / 1.616 |
 
-另一候选按行预先清零、逐像素写入，在此前的 1080p BGRx 对照中从 1.530 ms 增至 2.218 ms，未采用。改用加速后的画布复测 `portal_jpeg_cost`，上限 1280 时，1080p 画布 → 直接缩放编码的中位数为 16.514 → 8.887 ms，1440p 为 27.923 → 14.720 ms。原尺寸 720p 为 14.876 → 15.433 ms，1080p 为 33.878 → 32.762 ms，原尺寸仍无一致的延迟优势。
+Another candidate pre-zeroed each row and wrote pixels one at a time. In the earlier 1080p BGRx comparison, it increased time from 1.530 ms to 2.218 ms and was not adopted. Retesting `portal_jpeg_cost` with the accelerated canvas, median canvas → direct-scale encode time at max width 1280 was 16.514 → 8.887 ms at 1080p and 27.923 → 14.720 ms at 1440p. At original size, 720p was 14.876 → 15.433 ms and 1080p was 33.878 → 32.762 ms; original-size encoding still showed no consistent latency advantage.
 
-可在 `clients/` 用 `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests -- --ignored --test-threads=1 --nocapture` 串行复测上述四项手工基准。首次编码、重读、RGB 转换是有重叠或互斥的路径，不能累加收益。
+From `clients/`, the four manual benchmarks above can be rerun serially with `cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests -- --ignored --test-threads=1 --nocapture`. First encoding, repeated reads, and RGB conversion are overlapping or mutually exclusive paths; their gains cannot be added.
 
-### 浏览器对照
+### Browser comparison
 
 The CDP benchmark launches an isolated synthetic Chromium profile and uses only `127.0.0.1`. On 2026-12-17, with 30 repetitions, three warm-up rounds and 138 AX nodes / 13 form rows, the measured steady-state results were:
 
@@ -204,21 +204,21 @@ The Linux client now has an event-coalesced AT-SPI observation fast path: a targ
 
 This benchmark is not a product execution mode yet. The normal path remains: one user sentence → the unchanged Freefall planner/decider/safety/executor chain → Linux client action. Structured observation remains an input-side optimization and does not introduce a new Brain or command protocol.
 
-## Linux `open` 命令
+## Linux `open` command
 
-`open "Name"` 可解析桌面条目（`$XDG_DATA_HOME/applications`、`~/.local/share/flatpak/exports/share/applications`、`/var/lib/flatpak/exports/share/applications`、`$XDG_DATA_DIRS/applications`），或文件夹名称/路径（如 `~/Downloads`、`home`、`desktop`）；也可校验 `http://`、`https://`、`mailto:` 链接（仅生成预案）。启动通过 `gio launch`、`gtk-launch` 或 `xdg-open` 完成，不经 shell。其他 scheme、userinfo、格式错误的转义序列和控制字符都会被拒绝。Private 模式下只允许目标应用。Brain 的决策链源代码（提示词、规划器和决策器循环、会话提示）与上游 Freefall 保持一致；Linux 客户端只实现其收到的 `open` 命令。
+`open "Name"` can resolve desktop entries (`$XDG_DATA_HOME/applications`, `~/.local/share/flatpak/exports/share/applications`, `/var/lib/flatpak/exports/share/applications`, `$XDG_DATA_DIRS/applications`), folder names or paths (for example, `~/Downloads`, `home`, `desktop`), and validated `http://`, `https://`, and `mailto:` links (as plans only). Launching uses `gio launch`, `gtk-launch`, or `xdg-open`, never a shell. Other schemes, userinfo, malformed escape sequences, and control characters are rejected. Private mode allows only the target application. The Brain decision-chain source (prompts, planner and decider loops, session prompts) remains identical to upstream Freefall; the Linux client implements only the `open` command it receives.
 
-## 本地语音
+## Local speech
 
 ```bash
 uv pip install --python .venv/bin/python -e '.[dev,voice,local-stt]'
 .venv/bin/freefall speech-model install whisper:small
 ```
 
-模型会经过验证并存放在 `~/.freefall/models`。听写和转录均在本机完成；语音合成使用系统的 `spd-say`。GTK 前端尚未接入实时双向语音对话。
+The model is validated and stored in `~/.freefall/models`. Dictation and transcription run locally; speech synthesis uses the system's `spd-say`. The GTK frontend does not yet support live two-way voice conversations.
 
-## 已验证与尚未验证
+## Verification status
 
-已在本机验证：Rust `freefall-client-core` 和 `freefall-linux` 单元测试、Python Orchestra/provider/desktop/prompt 测试、`ruff`、`tuxdive --self-test`（通过桥接和界面的端到端离线演示），以及针对本地网关模型列表的 `freefall.desktop status`。
+Verified locally: Rust `freefall-client-core` and `freefall-linux` unit tests, Python Orchestra/provider/desktop/prompt tests, `ruff`, `tuxdive --self-test` (an end-to-end offline demo through the bridge and UI), and `freefall.desktop status` against the local gateway model list.
 
-尚未在真实硬件上验证：真实 Orchestra 模型回合；GTK 应用中的真实 Portal 共享、确认和停止流程；真实麦克风听写及 Whisper 输出；`spd-say` 播放；以及在实际桌面启动 `open` 的效果。相较 macOS 应用仍缺少：实时语音对话、屏幕绘图覆盖层、图像剪贴板（`copy X Y W H`）、更新器界面、快捷键录制器，以及模型/密钥管理界面。
+Not yet verified on real hardware: real Orchestra model turns; real Portal sharing, confirmation, and stop flows in the GTK app; real microphone dictation and Whisper output; `spd-say` playback; and the effect of launching `open` on an actual desktop. Still missing compared with the macOS app: live voice conversations, a screen drawing overlay, image clipboard (`copy X Y W H`), updater UI, shortcut recorder, and model/key management UI.
