@@ -53,6 +53,7 @@ pub struct Observer {
     next_id: u64,
     accessibility_enabled: bool,
     layer_event: Option<Value>,
+    paint_events: Vec<Value>,
 }
 
 impl Observer {
@@ -79,6 +80,7 @@ impl Observer {
             next_id: 0,
             accessibility_enabled: false,
             layer_event: None,
+            paint_events: Vec::new(),
         })
     }
 
@@ -94,18 +96,42 @@ impl Observer {
             match self.ws.read() {
                 Ok(Message::Text(text)) => {
                     let mut msg: Value = serde_json::from_str(&text).map_err(|_| "CDP malformed JSON")?;
-                    if msg["method"] == "LayerTree.layerTreeDidChange" {
-                        // Each notification replaces the entire tree, including when compositing stops.
-                        self.layer_event = Some(msg.pointer_mut("/params/layers").map(Value::take).unwrap_or_default());
-                        if reply.is_none() {
-                            break;
+                    match msg["method"].as_str() {
+                        Some("LayerTree.layerTreeDidChange") => {
+                            // Each notification replaces the entire tree, including when compositing stops.
+                            self.layer_event =
+                                Some(msg.pointer_mut("/params/layers").map(Value::take).unwrap_or_default());
+                            if reply.is_none() {
+                                break;
+                            }
                         }
-                    } else if reply.is_some() && msg["id"].as_u64() == reply {
-                        return Ok(Some(msg));
+                        Some("LayerTree.layerPainted") if self.paint_events.len() < 256 => {
+                            if let (Some(layer_id), Some(clip)) = (
+                                msg.pointer("/params/layerId").and_then(Value::as_str),
+                                msg.pointer("/params/clip").cloned(),
+                            ) {
+                                self.paint_events.push(json!({"layerId": layer_id, "clip": clip}));
+                            }
+                        }
+                        _ if reply.is_some() && msg["id"].as_u64() == reply => {
+                            return Ok(Some(msg));
+                        }
+                        _ => {}
                     }
                 }
-                Ok(Message::Close(_)) => return Err("CDP closed".into()),
+                Ok(Message::Close(_)) => {
+                    if reply.is_none() {
+                        break;
+                    }
+                    return Err("CDP closed".into());
+                }
                 Ok(_) => continue, // tungstenite answers pings on the next read or write
+                Err(e) if reply.is_none() => {
+                    // The post-response drain is optional; a target may close
+                    // without a close frame after the requested snapshot.
+                    let _ = e;
+                    break;
+                }
                 Err(tungstenite::Error::Io(e))
                     if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
                 {

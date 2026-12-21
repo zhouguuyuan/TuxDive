@@ -22,13 +22,17 @@ def main():
     with tempfile.TemporaryDirectory(dir=snap if snap.is_dir() else None) as tmp:
         root = Path(tmp)
         page = root / "fixture.html"
-        inner = '<body style="margin:0"><canvas width="123" height="45" style="display:block;will-change:transform"></canvas>'
+        inner = (
+            '<body style="margin:0"><canvas width="123" height="45" style="display:block;will-change:transform"></canvas>'
+            '<script>const c=document.querySelector("canvas"),x=c.getContext("2d");let n=0;'
+            'setInterval(()=>{x.fillStyle="#123456";x.fillRect(n++%20,2,8,8)},40);</script>'
+        )
         wrapper = f'<iframe srcdoc="{html.escape(inner)}"></iframe>'
         page.write_text(
             '<!doctype html><body style="margin:0"><canvas width="123" height="45" style="display:block;will-change:transform"></canvas>'
             f'<iframe srcdoc="{html.escape(wrapper)}"></iframe><input type="password" value="private-fixture-value">'
-            '<script>onload=()=>{document.title="fixture-ready"};let tick=0;'
-            'setInterval(()=>{document.body.style.paddingBottom=(++tick%5)+"px"},40);</script>',
+            '<script>onload=()=>{document.title="fixture-ready"};const c=document.querySelector("canvas"),x=c.getContext("2d");'
+            'let tick=0;setInterval(()=>{x.fillStyle="#654321";x.fillRect(tick++%20,2,8,8)},40);</script>',
             encoding="utf-8",
         )
         profile = root / "profile"
@@ -81,9 +85,12 @@ def main():
                 assert canvas["frameId"] == frames[canvas["documentIndex"]]["frameId"]
                 assert canvas["documentXYWH"] == [0, 0, 123, 45], canvas
             assert result["layerStatus"] == "available" and all(c["layerIds"] for c in canvases), canvases
+            assert isinstance(result["painted"], list)
             assert set(main_canvas["layerIds"]).isdisjoint(nested["layerIds"])
             print(
                 result["layerStatus"],
+                "painted clips:",
+                len(result["painted"]),
                 "documents:",
                 len(frames),
                 "canvas layer counts:",

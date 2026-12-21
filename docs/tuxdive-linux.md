@@ -402,7 +402,8 @@ The reader accepts only `ws://127.0.0.1:PORT/devtools/page/ID`. It checks the es
 
 - `documents` preserves every document in the selected target's snapshot, including wrappers without canvases. `parentDocumentIndex` and `ownerBackendNodeId` come from Chromium's `contentDocumentIndex` links. The reader does not attach to separate iframe targets.
 - `canvases` carries `documentIndex`, the resolved `frameId` when available, and `documentXYWH` in that document's coordinates, **not screen coordinates**. Only exact `backendNodeId` matches populate `layerIds`. Equal sizes or positions are not evidence of ownership.
-- `layers` contains compositor geometry, parent IDs and paint counters. `layerStatus: available` means a tree arrived, not that every canvas has a layer. `not-composited` means Chromium reported no tree; `no-event` means none arrived during the bounded read. Neither displaces pixel/OCR observation.
+- `layers` contains compositor geometry, parent IDs and paint counters. `painted` contains only `LayerTree.layerPainted` clips whose layer has an exact Canvas owner; each clip is in that layer's local coordinates, with the matching `documentIndex` and `backendNodeId`. It is an incremental hint, not a complete scene description.
+- `layerStatus: available` means a tree arrived, not that every canvas has a layer. `not-composited` means Chromium reported no tree; `no-event` means none arrived during the bounded read. Neither displaces pixel/OCR observation.
 
 Run `.venv/bin/python -I scripts/check_linux_canvas.py` with sandboxed Chromium installed. It launches a temporary profile and checks two equal-sized canvases at identical document-local coordinates, separated by a canvas-free iframe. It also checks PID rejection and that a synthetic password value and page URL stay out of the output.
 

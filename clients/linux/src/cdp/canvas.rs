@@ -81,7 +81,10 @@ impl Observer {
             self.receive(None, Instant::now() + self.timeout.min(Duration::from_millis(250)))?;
         }
         let dom = self.call("DOMSnapshot.captureSnapshot", json!({"computedStyles": []}))?;
-        map_canvas(&dom, self.layer_event)
+        // Give compositor notifications a short bounded drain window. This does
+        // not mutate the page or request a redraw; it only collects events already emitted.
+        self.receive(None, Instant::now() + Duration::from_millis(80))?;
+        map_canvas(&dom, self.layer_event, &self.paint_events)
     }
 }
 
@@ -107,7 +110,7 @@ struct Layer {
     invisible: bool,
 }
 
-fn map_canvas(dom: &Value, event: Option<Value>) -> Result<Value, String> {
+fn map_canvas(dom: &Value, event: Option<Value>, painted: &[Value]) -> Result<Value, String> {
     let (status, layers): (_, Vec<Layer>) = match event {
         None => ("no-event", vec![]),
         Some(Value::Null) => ("not-composited", vec![]),
@@ -190,7 +193,37 @@ fn map_canvas(dom: &Value, event: Option<Value>) -> Result<Value, String> {
             }
         }
     }
-    Ok(json!({"layerStatus":status, "documents":frames, "canvases":canvases, "layers":layers}))
+    // A paint clip is useful as an incremental hint only when its layer is an
+    // exact Canvas-owned layer. Never turn a same-sized or nearby paint into a
+    // semantic target.
+    let canvas_documents: HashMap<u64, usize> = canvases
+        .iter()
+        .filter_map(|canvas| {
+            Some((
+                canvas["backendNodeId"].as_u64()?,
+                canvas["documentIndex"].as_u64()? as usize,
+            ))
+        })
+        .collect();
+    let layer_owners: HashMap<&str, u64> = layers
+        .iter()
+        .filter_map(|layer| Some((layer.layer_id.as_str(), layer.backend_node_id?)))
+        .collect();
+    let painted = painted
+        .iter()
+        .filter_map(|event| {
+            let layer_id = event["layerId"].as_str()?;
+            let backend = *layer_owners.get(layer_id)?;
+            let document_index = *canvas_documents.get(&backend)?;
+            let clip = &event["clip"];
+            let rect = json!({
+                "x": clip["x"].as_f64()?, "y": clip["y"].as_f64()?,
+                "width": clip["width"].as_f64()?, "height": clip["height"].as_f64()?,
+            });
+            Some(json!({"layerId": layer_id, "backendNodeId": backend, "documentIndex": document_index, "clip": rect}))
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"layerStatus":status, "documents":frames, "canvases":canvases, "layers":layers, "painted":painted}))
 }
 
 #[cfg(test)]
@@ -217,7 +250,15 @@ mod tests {
     fn preserves_subframe_identity_and_matches_only_exact_owners() {
         let mut child = layer("3", 11);
         child["parentLayerId"] = json!("2");
-        let out = map_canvas(&dom(), Some(json!([layer("1", 12), layer("2", 11), child]))).unwrap();
+        let out = map_canvas(
+            &dom(),
+            Some(json!([layer("1", 12), layer("2", 11), child])),
+            &[
+                json!({"layerId":"2","clip":{"x":1.0,"y":2.0,"width":3.0,"height":4.0}}),
+                json!({"layerId":"1","clip":{"x":0.0,"y":0.0,"width":9.0,"height":9.0}}),
+            ],
+        )
+        .unwrap();
         assert_eq!(out["canvases"].as_array().unwrap().len(), 3);
         assert_eq!(out["canvases"][0]["layerIds"], json!(["2", "3"]));
         assert_eq!(out["canvases"][0]["documentIndex"], 0);
@@ -230,6 +271,9 @@ mod tests {
         assert_eq!(out["documents"][1]["ownerBackendNodeId"], 14);
         assert_eq!(out["canvases"][2]["documentXYWH"], json!([0.0, 0.0, 9.0, 9.0]));
         assert_eq!(out["layers"][2]["parentLayerId"], "2");
+        assert_eq!(out["painted"].as_array().unwrap().len(), 1);
+        assert_eq!(out["painted"][0]["backendNodeId"], 11);
+        assert_eq!(out["painted"][0]["clip"]["width"], 3.0);
         assert!(!out.to_string().contains("private-"));
     }
 
