@@ -97,11 +97,17 @@ impl Observer {
         };
         canvases
             .iter()
-            .flat_map(|canvas| canvas["layerIds"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
+            .flat_map(|canvas| {
+                let backend = canvas["backendNodeId"].as_u64();
+                let document = canvas["documentIndex"].as_u64();
+                canvas["layerIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |layer| Some((layer.as_str()?.to_owned(), backend?, document?)))
+            })
             .take(16)
-            .filter_map(|layer_id| {
+            .filter_map(|(layer_id, backend, document)| {
                 let snapshot = self.call("LayerTree.makeSnapshot", json!({"layerId": layer_id})).ok()?;
                 let snapshot_id = snapshot["snapshotId"].as_str()?.to_owned();
                 let log = self
@@ -111,7 +117,12 @@ impl Observer {
                 // unsupported command log. The raw log never leaves this process.
                 let _ = self.call("LayerTree.releaseSnapshot", json!({"snapshotId": snapshot_id}));
                 let counts = safe_command_counts(log?.as_array()?);
-                Some(json!({"layerId": layer_id, "commands": counts}))
+                Some(json!({
+                    "layerId": layer_id,
+                    "backendNodeId": backend,
+                    "documentIndex": document,
+                    "commands": counts,
+                }))
             })
             .collect()
     }
