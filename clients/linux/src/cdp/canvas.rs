@@ -1,0 +1,246 @@
+//! One explicitly selected page, no JS, page mutations, screenshots or input.
+use std::collections::HashMap;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::time::{Duration, Instant};
+
+use freefall_client_core::privacy::ProcessProbe;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::Observer;
+use crate::proc::ProcProbe;
+
+fn page_address(url: &str) -> Result<SocketAddrV4, String> {
+    let (port, page) = url
+        .strip_prefix("ws://127.0.0.1:")
+        .and_then(|rest| rest.split_once("/devtools/page/"))
+        .ok_or("expected ws://127.0.0.1:PORT/devtools/page/ID")?;
+    if page.is_empty() || page.len() > 128 || !page.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("invalid CDP page ID".into());
+    }
+    let port = port.parse::<u16>().ok().filter(|p| *p != 0).ok_or("invalid CDP port")?;
+    Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
+
+// Match the server half of this exact connection, not just a listening port.
+fn check_peer(pid: u32, port: u16, local: u16) -> Result<(), String> {
+    let ip = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let server = format!("{ip:08X}:{port:04X}");
+    let client = format!("{ip:08X}:{local:04X}");
+    let until = Instant::now() + Duration::from_millis(150);
+    let socket = loop {
+        let table = fs::read_to_string("/proc/net/tcp").map_err(|_| "cannot verify TCP peer")?;
+        let inode = table.lines().find_map(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            if fields.next()? == server && fields.next()? == client && fields.next()? == "01" {
+                fields.nth(5)?.parse::<u64>().ok().filter(|n| *n != 0)
+            } else {
+                None
+            }
+        });
+        if let Some(n) = inode {
+            break format!("socket:[{n}]");
+        }
+        // Before accept(), Linux may still report inode 0.
+        if Instant::now() >= until {
+            return Err("cannot verify accepted CDP connection".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let fds = fs::read_dir(format!("/proc/{pid}/fd")).map_err(|_| "cannot verify browser PID")?;
+    if !fds
+        .flatten()
+        .filter_map(|fd| fs::read_link(fd.path()).ok())
+        .any(|path| path.as_os_str() == socket.as_str())
+    {
+        return Err("selected browser PID does not own the CDP connection".into());
+    }
+    Ok(())
+}
+
+/// Bind before sending even the page WebSocket path. Never follow redirects.
+pub fn read_page(pid: u32, url: &str) -> Result<Value, String> {
+    let addr = page_address(url)?;
+    let start = ProcProbe.start_time(pid).ok_or("browser PID is unavailable")?;
+    let timeout = Duration::from_secs(2);
+    let stream = TcpStream::connect_timeout(&addr.into(), timeout).map_err(|e| format!("CDP connect: {e}"))?;
+    let local = stream.local_addr().map_err(|e| e.to_string())?;
+    check_peer(pid, addr.port(), local.port())?;
+    if ProcProbe.start_time(pid) != Some(start) {
+        return Err("browser PID changed".into());
+    }
+    Observer::handshake(url, stream, timeout)?.canvas_layers()
+}
+
+impl Observer {
+    /// One shot: closing this connection also unsubscribes from compositor events.
+    pub fn canvas_layers(mut self) -> Result<Value, String> {
+        self.call("LayerTree.enable", json!({}))?;
+        if self.layer_event.is_none() {
+            self.receive(None, Instant::now() + self.timeout.min(Duration::from_millis(250)))?;
+        }
+        let dom = self.call("DOMSnapshot.captureSnapshot", json!({"computedStyles": []}))?;
+        map_canvas(&dom, self.layer_event)
+    }
+}
+
+// Project only compositor geometry and counters. In particular, never serialize
+// the DOM string table, attributes, text, input values or layer debug labels.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Layer {
+    layer_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_layer_id: Option<String>,
+    #[serde(skip_serializing)]
+    backend_node_id: Option<u64>,
+    offset_x: f64,
+    offset_y: f64,
+    width: f64,
+    height: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transform: Option<[f64; 16]>,
+    draws_content: bool,
+    paint_count: i64,
+    #[serde(default)]
+    invisible: bool,
+}
+
+fn map_canvas(dom: &Value, event: Option<Value>) -> Result<Value, String> {
+    let (status, layers): (_, Vec<Layer>) = match event {
+        None => ("no-event", vec![]),
+        Some(Value::Null) => ("not-composited", vec![]),
+        Some(value) => (
+            "available",
+            serde_json::from_value(value).map_err(|_| "invalid CDP layer tree")?,
+        ),
+    };
+    let mut by_node = HashMap::<u64, Vec<&str>>::new();
+    for layer in &layers {
+        if let Some(id) = layer.backend_node_id {
+            by_node.entry(id).or_default().push(&layer.layer_id);
+        }
+    }
+    // A subframe has its own document origin. Do not flatten it into the main document.
+    let strings = dom["strings"].as_array().ok_or("missing DOM strings")?;
+    let doc = &dom["documents"][0];
+    let nodes = &doc["nodes"];
+    let layout = &doc["layout"];
+    let indices = layout["nodeIndex"].as_array().ok_or("missing DOM layout")?;
+    let mut canvases = Vec::new();
+    for (row, index) in indices.iter().enumerate() {
+        let Some(i) = index.as_u64().map(|n| n as usize) else {
+            continue;
+        };
+        let name = nodes["nodeName"][i]
+            .as_u64()
+            .and_then(|n| strings.get(n as usize))
+            .and_then(Value::as_str);
+        if !name.is_some_and(|name| name.eq_ignore_ascii_case("canvas")) {
+            continue;
+        }
+        let Some(id) = nodes["backendNodeId"][i].as_u64() else {
+            continue;
+        };
+        let Ok(bounds) = serde_json::from_value::<[f64; 4]>(layout["bounds"][row].clone()) else {
+            continue;
+        };
+        if bounds[2] > 0.0 && bounds[3] > 0.0 {
+            canvases.push(json!({
+                "backendNodeId": id, "documentXYWH": bounds,
+                "layerIds": by_node.get(&id).map(Vec::as_slice).unwrap_or_default(),
+            }));
+        }
+    }
+    Ok(json!({"layerStatus":status, "canvases":canvases, "layers":layers}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use tungstenite::Message;
+
+    fn dom() -> Value {
+        json!({"strings":["CANVAS","INPUT","private-value"], "documents":[{
+            "nodes":{"backendNodeId":[11,12,13], "nodeName":[0,1,0]},
+            "layout":{"nodeIndex":[1,0,2], "bounds":[[0,0,10,10],[35,20,80,30],[12,0,80,30]]}
+        }, {"nodes":{"backendNodeId":[55],"nodeName":[0]},"layout":{"nodeIndex":[0],"bounds":[[0,0,9,9]]}}]})
+    }
+
+    fn layer(id: &str, backend: u64) -> Value {
+        json!({"layerId":id, "backendNodeId":backend,"width":80,"height":30,"offsetX":0,"offsetY":0,
+             "drawsContent":true,"paintCount":7,"debugLabel":"private-label"})
+    }
+
+    #[test]
+    fn matches_only_exact_owners_not_equal_sizes_or_iframes() {
+        let mut child = layer("3", 11);
+        child["parentLayerId"] = json!("2");
+        let out = map_canvas(&dom(), Some(json!([layer("1", 12), layer("2", 11), child]))).unwrap();
+        assert_eq!(out["canvases"].as_array().unwrap().len(), 2);
+        assert_eq!(out["canvases"][0]["layerIds"], json!(["2", "3"]));
+        assert_eq!(out["canvases"][1]["layerIds"], json!([]));
+        assert_eq!(out["layers"][2]["parentLayerId"], "2");
+        assert!(!out.to_string().contains("private-"));
+    }
+
+    #[test]
+    fn rejects_browser_targets_and_remote_or_ambiguous_urls() {
+        for url in [
+            "ws://127.0.0.1:9222/devtools/browser/abc",
+            "ws://10.0.0.1:9222/devtools/page/abc",
+            "ws://127.0.0.1:9222/devtools/page/../browser/abc",
+            "ws://127.0.0.1:9222/devtools/page/X?secret",
+        ] {
+            assert!(page_address(url).is_err());
+        }
+    }
+
+    #[test]
+    fn handles_events_before_and_after_reply_and_clears_missing_layers() {
+        for timing in ["before", "after", "reset", "silent"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}/devtools/page/ABC", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut ws = tungstenite::accept(tcp).unwrap();
+                let event = json!({"method":"LayerTree.layerTreeDidChange","params":{"layers":[layer("7",11)]}});
+                for method in ["LayerTree.enable", "DOMSnapshot.captureSnapshot"] {
+                    let req: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                    assert_eq!(req["method"], method);
+                    let mut send = |v: Value| ws.send(Message::Text(v.to_string().into())).unwrap();
+                    if method == "LayerTree.enable" {
+                        if matches!(timing, "before" | "reset") {
+                            send(event.clone());
+                        }
+                        send(json!({"id":req["id"], "result":{}}));
+                        if timing == "after" {
+                            send(event.clone());
+                        }
+                    } else {
+                        if timing == "reset" {
+                            send(json!({"method":"LayerTree.layerTreeDidChange","params":{}}));
+                        }
+                        send(json!({"id":req["id"], "result":dom()}));
+                    }
+                }
+            });
+            let out = read_page(std::process::id(), &url).unwrap();
+            server.join().unwrap();
+            let status = match timing {
+                "silent" => "no-event",
+                "reset" => "not-composited",
+                _ => "available",
+            };
+            assert_eq!(out["layerStatus"], status);
+            assert_eq!(out["canvases"][0]["documentXYWH"][0], 35.0);
+            assert_eq!(
+                out["canvases"][0]["layerIds"],
+                if status == "available" { json!(["7"]) } else { json!([]) }
+            );
+        }
+    }
+}

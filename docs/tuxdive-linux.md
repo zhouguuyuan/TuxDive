@@ -387,6 +387,21 @@ The one-time `Accessibility.enable` setup took 38.327 ms in this run; the Rust a
 
 `clients/linux/src/cdp.rs` is a read-only CDP adapter for a caller that has already selected and PID-bound a browser target. It accepts only a concrete loopback `ws://` endpoint, maps CDP AX nodes plus DOM layout into the existing `AxNode` shape, drops ignored nodes and password values, and never evaluates JavaScript or dispatches browser actions. It is deliberately not an automatic remote-debugging-port scanner or an action backend; production actions remain on the existing AT-SPI path until browser-window coordinate calibration is verified.
 
+### Canvas compositor layers (opt-in)
+
+A browser Canvas has no DOM children, but Chromium's `LayerTree` domain can expose the compositor geometry that owns it. TuxDive now provides a separate observation-only helper; it does not make this path part of the normal planner, input executor or screenshot flow:
+
+```bash
+make linux-canvas
+# PAGE_WS_URL must be copied from the user-selected page target of a
+# browser that the user intentionally started with a loopback CDP endpoint.
+printf '%s\\n' "$PAGE_WS_URL" | .venv/bin/tuxdive-canvas "$BROWSER_PID"
+```
+
+The helper accepts only `ws://127.0.0.1:PORT/devtools/page/ID`, verifies the exact established TCP socket belongs to `BROWSER_PID`, checks `/proc/$BROWSER_PID` start time before and after connecting, enables `LayerTree`, and reads `DOMSnapshot` only to match Canvas `backendNodeId` values to compositor layers. It emits only `layerStatus`, Canvas document bounds, layer IDs, parent IDs, offsets, sizes, transforms, paint counts and `drawsContent`; it does not emit the DOM string table, labels, text, attributes, form values or debug labels. It never evaluates JavaScript, calls `Page.captureScreenshot`, sends input, follows a redirect or connects to a non-loopback host.
+
+`layerStatus` distinguishes `available` (a layer tree event with exact `backendNodeId` ownership), `not-composited` (Chromium reported no compositor tree), and `no-event` (the target did not publish a tree during the bounded read). A Canvas without a dedicated compositor layer is not assigned one by size or position. Chromium can publish a layer event only after a paint or compositing change, so `no-event` is an honest missing-data state, not a reason to mutate the page or force a redraw. Static canvases and pages without `will-change`, transforms or other compositor requirements may therefore still need the pixel/OCR path. The helper reads the first document in the selected page; it does not flatten cross-origin frames.
+
 This benchmark is not a product execution mode yet. The normal path remains: one user sentence → the unchanged Freefall planner/decider/safety/executor chain → Linux client action. Structured observation remains an input-side optimization and does not introduce a new Brain or command protocol.
 
 ## Linux `open` command

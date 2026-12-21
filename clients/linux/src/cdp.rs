@@ -7,11 +7,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use serde_json::{Value, json};
-use tungstenite::{Message, WebSocket, connect, stream::MaybeTlsStream};
+use tungstenite::{Message, WebSocket, client};
+
+#[cfg(target_os = "linux")]
+mod canvas;
+#[cfg(target_os = "linux")]
+pub use canvas::read_page;
 
 /// Reject remote debugging endpoints that could cross a user or host boundary.
 pub fn loopback_ws(url: &str) -> Result<(), String> {
@@ -43,31 +48,73 @@ pub fn loopback_ws(url: &str) -> Result<(), String> {
 }
 
 pub struct Observer {
-    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    ws: WebSocket<TcpStream>,
+    timeout: Duration,
     next_id: u64,
     accessibility_enabled: bool,
+    layer_event: Option<Value>,
 }
 
 impl Observer {
     pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
         loopback_ws(url)?;
-        let (mut ws, _) = connect(url).map_err(|e| format!("CDP connect: {e}"))?;
-        match ws.get_mut() {
-            MaybeTlsStream::Plain(stream) => {
-                stream
-                    .set_read_timeout(Some(timeout))
-                    .map_err(|e| format!("CDP timeout: {e}"))?;
-                stream
-                    .set_write_timeout(Some(timeout))
-                    .map_err(|e| format!("CDP timeout: {e}"))?;
-            }
-            _ => return Err("CDP TLS is disabled; use ws://".into()),
-        }
+        let authority = url[5..].split('/').next().unwrap();
+        let stream = authority
+            .to_socket_addrs()
+            .map_err(|_| "invalid CDP address")?
+            .filter(|addr| addr.ip().is_loopback())
+            .find_map(|addr| TcpStream::connect_timeout(&addr, timeout).ok())
+            .ok_or("cannot connect to local CDP target")?;
+        Self::handshake(url, stream, timeout)
+    }
+
+    fn handshake(url: &str, stream: TcpStream, timeout: Duration) -> Result<Self, String> {
+        stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+        // A redirect must not replace the caller-selected socket.
+        let (ws, _) = client(url, stream).map_err(|_| "CDP websocket handshake failed")?;
         Ok(Self {
             ws,
+            timeout,
             next_id: 0,
             accessibility_enabled: false,
+            layer_event: None,
         })
+    }
+
+    fn receive(&mut self, reply: Option<u64>, until: Instant) -> Result<Option<Value>, String> {
+        while Instant::now() < until {
+            let remaining = until
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            self.ws
+                .get_mut()
+                .set_read_timeout(Some(remaining))
+                .map_err(|e| e.to_string())?;
+            match self.ws.read() {
+                Ok(Message::Text(text)) => {
+                    let mut msg: Value = serde_json::from_str(&text).map_err(|_| "CDP malformed JSON")?;
+                    if msg["method"] == "LayerTree.layerTreeDidChange" {
+                        // Each notification replaces the entire tree, including when compositing stops.
+                        self.layer_event = Some(msg.pointer_mut("/params/layers").map(Value::take).unwrap_or_default());
+                        if reply.is_none() {
+                            break;
+                        }
+                    } else if reply.is_some() && msg["id"].as_u64() == reply {
+                        return Ok(Some(msg));
+                    }
+                }
+                Ok(Message::Close(_)) => return Err("CDP closed".into()),
+                Ok(_) => continue, // tungstenite answers pings on the next read or write
+                Err(tungstenite::Error::Io(e))
+                    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(format!("CDP read: {e}")),
+            }
+        }
+        Ok(None)
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -78,28 +125,16 @@ impl Observer {
                 json!({"id": id, "method": method, "params": params}).to_string().into(),
             ))
             .map_err(|e| format!("CDP send {method}: {e}"))?;
-        loop {
-            let msg = self.ws.read().map_err(|e| format!("CDP read {method}: {e}"))?;
-            match msg {
-                Message::Text(text) => {
-                    let response: Value =
-                        serde_json::from_str(&text).map_err(|e| format!("CDP malformed JSON: {e}"))?;
-                    if response.get("id").and_then(Value::as_u64) != Some(id) {
-                        continue;
-                    }
-                    if let Some(error) = response.get("error") {
-                        return Err(format!("CDP {method}: {error}"));
-                    }
-                    return Ok(response.get("result").cloned().unwrap_or_default());
-                }
-                Message::Ping(payload) => self
-                    .ws
-                    .send(Message::Pong(payload))
-                    .map_err(|e| format!("CDP pong: {e}"))?,
-                Message::Close(_) => return Err("CDP closed".into()),
-                _ => {}
-            }
+        let mut response = self
+            .receive(Some(id), Instant::now() + self.timeout)?
+            .ok_or_else(|| format!("CDP timeout waiting for {method}"))?;
+        if let Some(error) = response.get("error") {
+            return Err(format!(
+                "CDP {method} failed (code {})",
+                error["code"].as_i64().unwrap_or_default()
+            ));
         }
+        Ok(response["result"].take())
     }
 
     /// Capture the browser's semantic tree and DOM layout in one read-only pass.

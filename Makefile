@@ -109,8 +109,13 @@ linux-portal: venv
 	cargo build --locked --release --manifest-path $(CLIENTS) -p freefall-linux --bin freefall-portal --features pipewire
 	install -m 755 "$${CARGO_TARGET_DIR:-clients/target}/release/freefall-portal" .venv/bin/freefall-portal
 
+.PHONY: linux-canvas
+linux-canvas:
+	cargo build --locked --release --manifest-path $(CLIENTS) -p freefall-linux --bin tuxdive-canvas
+	install -D -m 755 "$${CARGO_TARGET_DIR:-clients/target}/release/tuxdive-canvas" .venv/bin/tuxdive-canvas
+
 .PHONY: linux-app
-linux-app: linux-portal
+linux-app: linux-portal linux-canvas
 	cargo build --locked --release --manifest-path $(CLIENTS) -p freefall-linux --bin tuxdive-session --features pipewire
 	install -m 755 "$${CARGO_TARGET_DIR:-clients/target}/release/tuxdive-session" .venv/bin/tuxdive-session
 	install -d .venv/share/tuxdive

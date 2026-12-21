@@ -17,6 +17,10 @@ required-features = ["pipewire"]
 name = "freefall-linux"
 path = "src/main.rs"
 
+[[bin]]
+name = "tuxdive-canvas"
+path = "src/canvas.rs"
+
 [features]
 # Wayland capture through PipeWire. Needs libpipewire-0.3 and clang at build
 # time, so it is off for plain builds (and for the cross check on macOS); the
