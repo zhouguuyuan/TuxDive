@@ -84,8 +84,76 @@ impl Observer {
         // Give compositor notifications a short bounded drain window. This does
         // not mutate the page or request a redraw; it only collects events already emitted.
         self.receive(None, Instant::now() + Duration::from_millis(80))?;
-        map_canvas(&dom, self.layer_event, &self.paint_events)
+        let mut output = map_canvas(&dom, self.layer_event.clone(), &self.paint_events)?;
+        if std::env::var("TUXDIVE_CDP_PAINT_COMMANDS").as_deref() == Ok("1") {
+            output["paintCommands"] = self.paint_command_counts(&output["canvases"]);
+        }
+        Ok(output)
     }
+
+    fn paint_command_counts(&mut self, canvases: &Value) -> Value {
+        let Some(canvases) = canvases.as_array() else {
+            return json!([]);
+        };
+        canvases
+            .iter()
+            .flat_map(|canvas| canvas["layerIds"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .take(16)
+            .filter_map(|layer_id| {
+                let snapshot = self.call("LayerTree.makeSnapshot", json!({"layerId": layer_id})).ok()?;
+                let snapshot_id = snapshot["snapshotId"].as_str()?.to_owned();
+                let log = self
+                    .call("LayerTree.snapshotCommandLog", json!({"snapshotId": snapshot_id}))
+                    .ok();
+                // Always release a successful snapshot, including a malformed or
+                // unsupported command log. The raw log never leaves this process.
+                let _ = self.call("LayerTree.releaseSnapshot", json!({"snapshotId": snapshot_id}));
+                let counts = safe_command_counts(log?.as_array()?);
+                Some(json!({"layerId": layer_id, "commands": counts}))
+            })
+            .collect()
+    }
+}
+
+fn safe_command_counts(log: &[Value]) -> Value {
+    const SAFE: &[&str] = &[
+        "arc",
+        "arcTo",
+        "beginPath",
+        "bezierCurveTo",
+        "clearRect",
+        "clip",
+        "closePath",
+        "drawImage",
+        "ellipse",
+        "fill",
+        "fillRect",
+        "fillText",
+        "lineTo",
+        "moveTo",
+        "quadraticCurveTo",
+        "rect",
+        "reset",
+        "restore",
+        "rotate",
+        "save",
+        "scale",
+        "setTransform",
+        "stroke",
+        "strokeRect",
+        "strokeText",
+        "transform",
+        "translate",
+    ];
+    let mut counts = std::collections::BTreeMap::<&str, u64>::new();
+    for command in log {
+        let name = command["method"].as_str().unwrap_or("other");
+        let name = SAFE.iter().copied().find(|allowed| *allowed == name).unwrap_or("other");
+        *counts.entry(name).or_default() += 1;
+    }
+    json!(counts)
 }
 
 // Project only compositor geometry and counters. In particular, never serialize
@@ -275,6 +343,21 @@ mod tests {
         assert_eq!(out["painted"][0]["backendNodeId"], 11);
         assert_eq!(out["painted"][0]["clip"]["width"], 3.0);
         assert!(!out.to_string().contains("private-"));
+    }
+
+    #[test]
+    fn command_summary_keeps_only_method_counts() {
+        let summary = safe_command_counts(&[
+            json!({"method":"fillRect","params":["private text", 1, 2]}),
+            json!({"method":"drawImage","params":["private image bytes"]}),
+            json!({"method":"privateExtension","params":["secret"]}),
+            json!({"params":{"value":"untrusted"}}),
+        ]);
+        assert_eq!(summary["fillRect"], 1);
+        assert_eq!(summary["drawImage"], 1);
+        assert_eq!(summary["other"], 2);
+        assert!(!summary.to_string().contains("private"));
+        assert!(!summary.to_string().contains("secret"));
     }
 
     #[test]

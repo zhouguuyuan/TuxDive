@@ -96,6 +96,8 @@ def main():
                 "canvas layer counts:",
                 [len(c["layerIds"]) for c in canvases],
             )
+            if "paintCommands" in result:
+                print("paint command summaries:", result["paintCommands"])
         finally:
             browser.terminate()
             try:
