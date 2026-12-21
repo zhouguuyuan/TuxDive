@@ -54,6 +54,7 @@ pub struct X11 {
     screen: usize,
     root: Window,
     atoms: Atoms,
+    require_local_pids: bool,
 }
 
 impl X11 {
@@ -75,7 +76,35 @@ impl X11 {
             screen,
             root,
             atoms,
+            require_local_pids: false,
         })
+    }
+
+    /// 先用自己的连接确认服务器能返回本机进程 ID，之后每次枚举都核对窗口。
+    pub(crate) fn require_local_pids(&mut self) -> Result<(), String> {
+        use x11rb::protocol::res::ConnectionExt as _;
+        let version = self.conn.res_query_version(1, 2).ok().and_then(|c| c.reply().ok());
+        if !version.is_some_and(|v| (v.server_major, v.server_minor) >= (1, 2))
+            || self.local_pid(self.conn.setup().resource_id_base) != Some(std::process::id())
+        {
+            return Err("Private viewing without AT-SPI needs XRes 1.2 with local process IDs".into());
+        }
+        self.require_local_pids = true;
+        Ok(())
+    }
+
+    fn local_pid(&self, client: u32) -> Option<u32> {
+        use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
+        let mask = ClientIdMask::LOCAL_CLIENT_PID;
+        let reply = self
+            .conn
+            .res_query_client_ids(&[ClientIdSpec { client, mask }])
+            .ok()?
+            .reply()
+            .ok()?;
+        let [id] = reply.ids.as_slice() else { return None };
+        let [pid] = id.value.as_slice() else { return None };
+        (id.spec.mask == mask && *pid != 0).then_some(*pid)
     }
 
     fn prop32(&self, w: Window, prop: u32, kind: impl Into<u32>, max: u32) -> Vec<u32> {
@@ -119,6 +148,15 @@ impl X11 {
             .prop32(id, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
             .first()
             .copied();
+        let pid = if self.require_local_pids {
+            let actual = self.local_pid(id)?;
+            if pid.is_some_and(|declared| declared != actual) {
+                return None;
+            }
+            Some(actual)
+        } else {
+            pid
+        };
         let hidden = self
             .prop32(id, self.atoms.wm_state, AtomEnum::ATOM, 64)
             .contains(&self.atoms.wm_state_hidden);

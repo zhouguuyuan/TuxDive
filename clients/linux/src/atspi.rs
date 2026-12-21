@@ -586,6 +586,7 @@ pub mod tests {
     /// A scripted AT-SPI bus: two applications, one of them the target.
     #[derive(Default)]
     pub struct FakeBus {
+        pub registry_down: bool,
         pub pending: Changes,
         pub pids: HashMap<String, u32>,
         pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
@@ -773,6 +774,9 @@ pub mod tests {
             std::mem::replace(&mut self.pending, Changes::Clean)
         }
         fn apps(&mut self) -> Result<Vec<ObjRef>, String> {
+            if self.registry_down {
+                return Err("registry offline".into());
+            }
             let root = "/org/a11y/atspi/accessible/root";
             let mut apps: Vec<ObjRef> = self
                 .pids

@@ -267,23 +267,43 @@ mod linux {
         // AT-SPI only in Private mode: full screen reads no app's tree, so it
         // neither connects to the accessibility bus nor turns it on.
         let mut atspi = match private {
-            Some(_) => Some(
-                atspi_dbus::DbusSource::connect()
-                    .map_err(|err| format!("Private mode needs the AT-SPI bus (at-spi2-core): {err}"))?,
-            ),
+            Some(_) => match atspi_dbus::DbusSource::connect() {
+                Ok(bus) => Some(bus),
+                // 只有 X11 可独立确认窗口进程。没有总线时不以不完整的名称列表猜测实例。
+                Err(_) if server == DisplayServer::X11 && mode.posts_nothing() && pid_filter.is_some() => {
+                    eprintln!("AT-SPI unavailable: using only the selected X11 application's pixels.");
+                    None
+                }
+                Err(err) => {
+                    let hint = if server == DisplayServer::X11 && mode.posts_nothing() {
+                        " For a pixels-only view, specify the window owner's pid:N."
+                    } else {
+                        ""
+                    };
+                    return Err(format!(
+                        "This Private session needs the AT-SPI bus (at-spi2-core): {err}.{hint}"
+                    ));
+                }
+            },
             None => None,
         };
         match server {
             DisplayServer::None => Err("no graphical session (DISPLAY or WAYLAND_DISPLAY is not set)".into()),
             DisplayServer::X11 => {
-                let x = x11::X11::connect()?;
-                let target = match (private, atspi.as_mut()) {
-                    (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
+                let mut x = x11::X11::connect()?;
+                if private.is_some() && atspi.is_none() {
+                    x.require_local_pids()?;
+                }
+                // 采集范围由请求决定，而非由 AT-SPI 是否连接决定。
+                let target = match private {
+                    Some(name) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
                         let mut candidates = x.candidates_for(&probe, pid_filter);
-                        candidates.extend(atspi_candidates(a, &probe, pid_filter));
+                        if let Some(a) = atspi.as_mut() {
+                            candidates.extend(atspi_candidates(a, &probe, pid_filter));
+                        }
                         candidates
                     })?),
-                    _ => None,
+                    None => None,
                 };
                 let capture = x11::X11Capture::new(x, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
@@ -313,7 +333,8 @@ mod linux {
                     (Some(name), Some(a)) => Some(target::resolve_waiting(name, REGISTER_WAIT, REGISTER_POLL, || {
                         atspi_candidates(a, &probe, pid_filter)
                     })?),
-                    _ => None,
+                    (Some(_), None) => return Err("Wayland Private mode needs the AT-SPI bus".into()),
+                    (None, _) => None,
                 };
                 let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
                 let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, &session.stream)?;
@@ -352,7 +373,7 @@ mod linux {
         }
     }
 
-    /// Full screen: no target, so no app's tree is ever read.
+    /// 整屏或无总线的 X11 只读会话：不读控件，也不提供操作对象。
     struct NoAccessibility;
 
     impl Accessibility for NoAccessibility {

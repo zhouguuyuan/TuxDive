@@ -31,7 +31,7 @@ jpeg-encoder = "=0.6.1"
 # Every dependency is pinned exactly; Cargo.lock fixes the transitive ones.
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 (window list, root and Composite capture, Damage, XTest, XInput2), pure Rust.
-x11rb = { version = "=0.13.2", default-features = false, features = ["composite", "damage", "randr", "xinput", "xtest"] }
+x11rb = { version = "=0.13.2", default-features = false, features = ["composite", "damage", "randr", "res", "xinput", "xtest"] }
 # AT-SPI 批量读使用同一条 zbus 连接的异步接口，不引入新的运行时。
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 zbus = { version = "=5.13.2", default-features = false, features = ["blocking-api", "async-io"] }

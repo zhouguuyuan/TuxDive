@@ -2,7 +2,7 @@
 //! feature). The PipeWire loop runs on its own thread and keeps the newest
 //! frame; capture takes a copy when it needs one.
 //!
-//! Two formats are offered, both 32-bit RGB: first the plain one, which
+//! Packed 24/32-bit RGB is offered twice: first without a modifier, which
 //! compositors answer with shared-memory buffers, then the same with the
 //! linear DMA-BUF modifier, for compositors such as niri that only share
 //! DMA-BUFs and require a modifier (public #1495). A linear DMA-BUF is mapped
@@ -23,12 +23,10 @@ use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 
 use crate::pixels::PixelFormat;
-use crate::portal::{
-    FIRST_FRAME_TIMEOUT, Link, RemoteNode, Stream, link_target, publish_frame, stream_failed, wait_for_first_frame,
-};
+use crate::portal::{FIRST_FRAME_TIMEOUT, Link, RemoteNode, Stream, link_target, stream_failed, wait_for_first_frame};
 use crate::portal_dbus::{FrameSource, PublishedFrame};
 
-// 在锁内只复制引用；像素仍在归还 PipeWire 缓冲区之前独立持有。
+// 读者在锁内只复制引用；像素仍在归还 PipeWire 缓冲区之前独立持有。
 type Latest = Arc<Mutex<Option<Arc<PublishedFrame>>>>;
 
 // Spelled out: the `pw::keys` constants for these sit behind newer
@@ -62,13 +60,60 @@ impl Drop for PipeWireFrames {
     }
 }
 
+// 协商和读取共用一张有序表。前置填充字节以反向字节序读取；210LE 使用实际的 10 位掩码。
+const XRGB: PixelFormat = PixelFormat {
+    lsb_first: false,
+    ..PixelFormat::BGRX
+};
+const XBGR: PixelFormat = PixelFormat {
+    lsb_first: false,
+    ..PixelFormat::RGBX
+};
+const XRGB10: PixelFormat = PixelFormat {
+    red_mask: 0x3ff0_0000,
+    green_mask: 0x000f_fc00,
+    blue_mask: 0x0000_03ff,
+    ..PixelFormat::BGRX
+};
+const XBGR10: PixelFormat = PixelFormat {
+    red_mask: XRGB10.blue_mask,
+    blue_mask: XRGB10.red_mask,
+    ..XRGB10
+};
+const FORMATS: &[(VideoFormat, PixelFormat)] = &[
+    (VideoFormat::BGRx, PixelFormat::BGRX),
+    (VideoFormat::BGRA, PixelFormat::BGRX),
+    (VideoFormat::RGBx, PixelFormat::RGBX),
+    (VideoFormat::RGBA, PixelFormat::RGBX),
+    (VideoFormat::RGB, PixelFormat::RGB),
+    (VideoFormat::BGR, PixelFormat::BGR),
+    (VideoFormat::xRGB, XRGB),
+    (VideoFormat::ARGB, XRGB),
+    (VideoFormat::xBGR, XBGR),
+    (VideoFormat::ABGR, XBGR),
+    (VideoFormat::xRGB_210LE, XRGB10),
+    (VideoFormat::ARGB_210LE, XRGB10),
+    (VideoFormat::xBGR_210LE, XBGR10),
+    (VideoFormat::ABGR_210LE, XBGR10),
+];
+
 fn layout(f: VideoFormat) -> Option<PixelFormat> {
-    // Little-endian 32-bit words: BGRx bytes are B, G, R, x.
-    match f {
-        VideoFormat::BGRx | VideoFormat::BGRA => Some(PixelFormat::BGRX),
-        VideoFormat::RGBx | VideoFormat::RGBA => Some(PixelFormat::RGBX),
-        _ => None,
+    FORMATS.iter().find(|(id, _)| *id == f).map(|&(_, layout)| layout)
+}
+
+// SPA 步长为有符号数。反向存储不能按正序猜测，末行则不要求尾部填充。
+fn frame_layout([w, h]: [u32; 2], format: PixelFormat, stride: i32) -> Option<(usize, usize)> {
+    let row = (w as usize).checked_mul(usize::from(format.bits_per_pixel / 8))?;
+    let stride = if stride == 0 {
+        row
+    } else {
+        usize::try_from(stride).ok()?
+    };
+    if row == 0 || stride < row {
+        return None;
     }
+    let needed = stride.checked_mul(h.checked_sub(1)? as usize)?.checked_add(row)?;
+    Some((stride, needed))
 }
 
 /// Copies `len` bytes at `offset` out of a DMA-BUF, mapped read-only and
@@ -126,7 +171,7 @@ fn read_dmabuf(fd: i32, offset: usize, len: usize, max: usize) -> Option<Vec<u8>
     }
 }
 
-/// One `EnumFormat` pod: 32-bit RGB at any size, and with `linear` the
+/// One `EnumFormat` pod: packed 24/32-bit RGB at any size, and with `linear` the
 /// linear DMA-BUF modifier, marked mandatory so only a compositor that
 /// shares DMA-BUFs matches it.
 fn format_pod(linear: bool) -> Result<Vec<u8>, String> {
@@ -136,14 +181,13 @@ fn format_pod(linear: bool) -> Result<Vec<u8>, String> {
         spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
         spa::pod::property!(
             FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            VideoFormat::BGRx,
-            VideoFormat::BGRx,
-            VideoFormat::BGRA,
-            VideoFormat::RGBx,
-            VideoFormat::RGBA
+            spa::pod::Value::Choice(spa::pod::ChoiceValue::Id(spa::utils::Choice(
+                spa::utils::ChoiceFlags::empty(),
+                spa::utils::ChoiceEnum::Enum {
+                    default: spa::utils::Id(FORMATS[0].0.as_raw()),
+                    alternatives: FORMATS.iter().map(|(id, _)| spa::utils::Id(id.as_raw())).collect(),
+                },
+            )))
         ),
         spa::pod::property!(
             FormatProperties::VideoSize,
@@ -271,6 +315,7 @@ impl PipeWireFrames {
                 let first_frame = ready_tx.clone();
                 let failed = ready_tx.clone();
                 let state_frame = shared.clone();
+                let format_frame = shared.clone();
                 let final_frame = shared.clone();
                 let listener = stream
                     .add_local_listener_with_user_data(Negotiated {
@@ -291,11 +336,16 @@ impl PipeWireFrames {
                             let _ = failed.send(Err(stream_failed(&e)));
                         }
                     })
-                    .param_changed(|_, n, id, param| {
-                        let Some(param) = param else { return };
+                    .param_changed(move |_, n, id, param| {
                         if id != spa::param::ParamType::Format.as_raw() {
                             return;
                         }
+                        // 格式被撤回或重新协商失败时，不能继续按旧布局读缓冲区或发布旧画面。
+                        n.format = None;
+                        if let Ok(mut slot) = format_frame.lock() {
+                            *slot = None;
+                        }
+                        let Some(param) = param else { return };
                         let mut info = spa::param::video::VideoInfoRaw::default();
                         if info.parse(param).is_ok() {
                             n.format = layout(info.format());
@@ -315,17 +365,9 @@ impl PipeWireFrames {
                             (c.offset() as usize, c.size() as usize, c.stride())
                         };
                         let [w, h] = n.size;
-                        if w == 0 || h == 0 {
-                            return;
-                        }
-                        let Some(row) = (w as usize).checked_mul(4) else { return };
-                        let stride = if stride > 0 { stride as usize } else { row };
-                        let Some(needed) = stride.checked_mul(h as usize - 1).and_then(|v| v.checked_add(row)) else {
+                        let Some((stride, needed)) = frame_layout([w, h], format, stride) else {
                             return;
                         };
-                        if stride < row {
-                            return;
-                        }
                         let data = if let Some(bytes) = d.data() {
                             if size < needed || bytes.len().saturating_sub(offset) < needed {
                                 return;
@@ -341,10 +383,7 @@ impl PipeWireFrames {
                         } else {
                             return;
                         };
-                        // 同一主循环串行发布；锁外比较，不阻塞读者。暂停清空 slot 后没有可复用的内容。
-                        let previous = shared.lock().ok().and_then(|slot| slot.clone());
-                        let frame = PublishedFrame::from_buffer(previous.as_deref(), n.size, stride, format, data);
-                        publish_frame(&shared, Arc::new(frame), &first_frame);
+                        PublishedFrame::publish_buffer(&shared, n.size, stride, format, data, &first_frame);
                     })
                     .register();
                 let _listener = match listener {
@@ -442,6 +481,45 @@ mod tests {
     }
 
     #[test]
+    fn every_offered_layout_preserves_rgb_and_validates_rows() {
+        use crate::pixels::to_rgb;
+        use VideoFormat as F;
+        for &(id, format) in FORMATS {
+            let pixel = match id {
+                F::BGRx | F::BGRA => vec![3, 97, 250, 0],
+                F::RGBx | F::RGBA => vec![250, 97, 3, 0],
+                F::BGR => vec![3, 97, 250],
+                F::RGB => vec![250, 97, 3],
+                F::xRGB | F::ARGB => vec![0, 250, 97, 3],
+                F::xBGR | F::ABGR => vec![0, 3, 97, 250],
+                F::xRGB_210LE | F::ARGB_210LE => {
+                    ((3u32 << 30) | (1001 << 20) | (390 << 10) | 15).to_le_bytes().to_vec()
+                }
+                F::xBGR_210LE | F::ABGR_210LE => {
+                    ((2u32 << 30) | (15 << 20) | (390 << 10) | 1001).to_le_bytes().to_vec()
+                }
+                _ => panic!("missing sample for {id:?}"),
+            };
+            let len = pixel.len();
+            assert_eq!(frame_layout([1, 2], format, 0), Some((len, 2 * len)));
+            assert_eq!(frame_layout([1, 2], format, 8), Some((8, 8 + len)));
+            assert_eq!(frame_layout([1, 2], format, -8), None);
+            assert_eq!(frame_layout([1, 2], format, 2), None);
+            let mut bytes = pixel.clone();
+            bytes.resize(8, 42);
+            bytes.extend(pixel);
+            assert_eq!(
+                to_rgb(&bytes, 1, 2, 8, format).unwrap(),
+                [250, 97, 3, 250, 97, 3],
+                "{id:?}"
+            );
+            bytes.pop();
+            assert!(to_rgb(&bytes, 1, 2, 8, format).is_err());
+        }
+        assert_eq!(layout(F::NV12), None);
+    }
+
+    #[test]
     fn the_plain_format_is_offered_first_and_linear_dma_buf_second() {
         // public #1495: niri marks Video:modifier mandatory, so an offer
         // without one never links. Both offers keep the same RGB layouts.
@@ -460,15 +538,8 @@ mod tests {
                 panic!("VideoFormat is not an enum: {choice:?}")
             };
             let formats: Vec<_> = alternatives.iter().map(|id| VideoFormat::from_raw(id.0)).collect();
-            assert_eq!(
-                formats,
-                [
-                    VideoFormat::BGRx,
-                    VideoFormat::BGRA,
-                    VideoFormat::RGBx,
-                    VideoFormat::RGBA
-                ]
-            );
+            assert_eq!(formats, FORMATS.iter().map(|p| p.0).collect::<Vec<_>>());
+            assert_eq!(formats[0], VideoFormat::BGRx);
             for f in formats {
                 assert!(layout(f).is_some(), "{f:?} offered but not readable");
             }

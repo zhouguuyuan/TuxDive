@@ -41,7 +41,7 @@ cleanup() {
 trap cleanup EXIT
 
 # Xvfb selects an unused display and writes the number once it is ready.
-Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp +extension COMPOSITE +extension RANDR \
+Xvfb -displayfd 3 -screen 0 "1280x800x${FREEFALL_XVFB_DEPTH:-24}" -nolisten tcp +extension COMPOSITE +extension RANDR \
   3>"$SCRATCH/display" >"$SCRATCH/xvfb.log" 2>&1 &
 PIDS+=($!)
 for _ in $(seq 100); do
@@ -55,7 +55,8 @@ if ! read -r DISPLAY_NUM <"$SCRATCH/display" || [[ ! "$DISPLAY_NUM" =~ ^[0-9]+$ 
   exit 1
 fi
 printf 'Xvfb ready on display :%s\n' "$DISPLAY_NUM"
-export DISPLAY=":$DISPLAY_NUM"
+export DISPLAY=":$DISPLAY_NUM" XDG_SESSION_TYPE=x11 GDK_BACKEND=x11
+unset WAYLAND_DISPLAY
 
 # The accessibility bus (at-spi2-core). The registry daemon starts on demand.
 LAUNCHER=""
@@ -92,4 +93,6 @@ sleep 0.5
 export FREEFALL_LINUX_E2E=1
 export FREEFALL_FIXTURE_STATUS="$SCRATCH/target.json"
 export FREEFALL_OTHER_STATUS="$SCRATCH/other.json"
-cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux --test xvfb_e2e -- --nocapture
+test_x11=(cargo test --locked --manifest-path "$ROOT/clients/Cargo.toml" -p freefall-linux --test xvfb_e2e -- --nocapture)
+DBUS_SESSION_BUS_ADDRESS="unix:path=$SCRATCH/no-bus" "${test_x11[@]}" --ignored --exact private_observation_without_a_bus
+"${test_x11[@]}" --exact xvfb_end_to_end

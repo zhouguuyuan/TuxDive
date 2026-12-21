@@ -64,6 +64,78 @@ fn is_red(p: &[u8]) -> bool {
 }
 
 #[test]
+#[ignore = "仅由 e2e.sh 在无会话总线的独立进程运行"]
+fn private_observation_without_a_bus() {
+    assert!(enabled());
+    let target = binding("FREEFALL_FIXTURE_STATUS");
+    let query = format!("pid:{}", target.pid);
+    assert!(DbusSource::connect().is_err());
+    assert!(freefall_linux::real_backends(Mode::Background, Some(&query)).is_err());
+    assert!(freefall_linux::real_backends(Mode::DryRun, Some("freefall-fixture")).is_err());
+    let mut real = freefall_linux::real_backends(Mode::Guide, Some(&query)).unwrap();
+    assert_eq!(real.target, Some(target));
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: query,
+    };
+    let cap = &mut real.backends.capture;
+    // 另一个进程的窗口没有声明 PID 时按 XRes 识别；声明为目标进程时必须拒绝。
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode, WindowClass};
+    use x11rb::wrapper::ConnectionExt as _;
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let id = conn.generate_id().unwrap();
+    let root = conn.setup().roots[screen].root;
+    conn.create_window(
+        0,
+        id,
+        root,
+        1,
+        1,
+        12,
+        12,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &Default::default(),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    conn.map_window(id).unwrap().check().unwrap();
+    let test_rect = [1., 1., 12., 12.];
+    assert!(
+        cap.windows()
+            .iter()
+            .any(|w| w.rect == test_rect && w.owner.pid == std::process::id())
+    );
+    let wm_pid = conn.intern_atom(false, b"_NET_WM_PID").unwrap().reply().unwrap().atom;
+    conn.change_property32(PropMode::REPLACE, id, wm_pid, AtomEnum::CARDINAL, &[target.pid])
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(!cap.windows().iter().any(|w| w.rect == test_rect));
+    let bounds = cap.display_bounds(1).unwrap();
+    wait_for("private paint without AT-SPI", || {
+        plan_capture(&scope, bounds, &cap.windows()).is_ok()
+    });
+    let plan = plan_capture(&scope, bounds, &cap.windows()).unwrap();
+    assert_eq!(plan.windows, Some(1));
+    assert!(plan.keep.is_some());
+    let frame = cap.grab(1, &plan).unwrap();
+    assert_eq!(frame.owner, Some(target));
+    assert!(frame.jpeg.starts_with(&[0xff, 0xd8]));
+    let table = real
+        .backends
+        .ax
+        .observe(target, plan.region, [frame.width, frame.height])
+        .unwrap()
+        .unwrap();
+    assert!(table.is_empty());
+}
+
+#[test]
 fn xvfb_end_to_end() {
     if !enabled() {
         return;

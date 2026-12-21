@@ -158,7 +158,13 @@ impl<S: Source> Accessibility for AtspiAx<S> {
     ) -> Result<Option<std::borrow::Cow<'_, [AxNode]>>, String> {
         self.last_target = None;
         let previous = self.snapshot.take();
-        let apps = atspi::target_apps(&mut self.src, target, self.probe.as_ref())?;
+        // 只读观察已有独立授权和帧归属检查。注册表断开时发送空表而非复用旧控件；
+        // 下一帧重新探测。实时查询及控制仍须成功读取目标。
+        let Ok(apps) = atspi::target_apps(&mut self.src, target, self.probe.as_ref()) else {
+            self.src.stop_watching();
+            self.listed.clear();
+            return Ok(Some(Vec::new().into()));
+        };
         let [app] = apps.as_slice() else {
             self.src.stop_watching();
             return Ok(Some(
@@ -244,6 +250,30 @@ mod tests {
     use crate::atspi::tests::{Alive, FakeBus, obj};
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    #[test]
+    fn registry_loss_clears_observed_controls_but_never_allows_stale_actions() {
+        let t = TargetBinding { pid: 10, start_time: 7 };
+        let mut bus = FakeBus::fixture();
+        bus.pids.remove(":1.7");
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        let (r, f) = ([100., 100., 400., 300.], [400, 300]);
+        let first = ax.observe(t, r, f).unwrap().unwrap().into_owned();
+        let button = element_table(&first, t, f)
+            .0
+            .into_iter()
+            .find(|e| e.role == "button")
+            .unwrap();
+        ax.src.registry_down = true;
+        assert!(ax.observe(t, r, f).unwrap().unwrap().is_empty());
+        assert!(ax.snapshot.is_none());
+        assert!(ax.live_frame(t, r, f).is_err());
+        assert!(ax.tree(t, r, f).is_err());
+        assert!(ax.act(t, &button, &AxAction::Press).is_err());
+        assert!(ax.src.acted.is_empty());
+        ax.src.registry_down = false;
+        assert_eq!(ax.observe(t, r, f).unwrap().unwrap().as_ref(), first);
+    }
 
     #[test]
     fn observation_cache_requires_same_owner_mapping_pixels_and_clean_events() {

@@ -151,7 +151,7 @@ pub fn stream_failed(error: &str) -> String {
     if error.contains("no more input formats") {
         format!(
             "pipewire: the compositor offers no video format Freefall can read ({error}): it shares \
-             only shared-memory or linear DMA-BUF frames in 32-bit RGB, and this compositor or GPU \
+             only shared-memory or linear DMA-BUF frames in packed 24/32-bit RGB, and this compositor or GPU \
              offered neither; capture stopped"
         )
     } else {

@@ -106,16 +106,41 @@ fn blocks<const C: usize, const K: usize>(data: &[u8], width: usize, height: usi
     out
 }
 
-/// 只写输出中的一段连续行。调用方提供的 data 从对应的源行开始，
-/// 因而局部变化无需重新计算前面或后面的缩放结果。
-pub(crate) fn reduce_range<const C: usize>(data: &[u8], width: usize, stride: usize, k: usize, out: &mut [u8]) {
-    let w = width / k;
-    match k {
-        2 => block_rows::<C, 2>(data, w, stride, out),
-        3 => block_rows::<C, 3>(data, w, stride, out),
-        4 => block_rows::<C, 4>(data, w, stride, out),
-        _ => unreachable!("unsupported box size"),
+/// 稀疏变化按源行顺序更新，每个输出行至多计算一次。大面积变化仍使用原来的 SIMD / 分行路径。
+#[cfg(target_os = "linux")]
+pub(super) fn update<const C: usize>(
+    data: &[u8],
+    [width, height]: [usize; 2],
+    stride: usize,
+    k: usize,
+    top: usize,
+    previous: Option<(&[u8], &[usize])>,
+) -> Vec<u8> {
+    let (w, h) = (width / k, height / k);
+    let Some((old, dirty)) = previous else {
+        return reduce::<C>(data, width, height, stride, k);
+    };
+    let mut out = old.to_vec();
+    let mut next = top;
+    for &source in dirty {
+        if source < next {
+            continue;
+        }
+        let row = (source - top) / k;
+        if row >= h {
+            break;
+        }
+        next = top + (row + 1) * k;
+        let input = &data[row * k * stride..];
+        let dest = &mut out[row * w * 3..(row + 1) * w * 3];
+        match k {
+            2 => block_rows::<C, 2>(input, w, stride, dest),
+            3 => block_rows::<C, 3>(input, w, stride, dest),
+            4 => block_rows::<C, 4>(input, w, stride, dest),
+            _ => unreachable!("unsupported box size"),
+        }
     }
+    out
 }
 
 fn block_rows<const C: usize, const K: usize>(data: &[u8], w: usize, stride: usize, out: &mut [u8]) {

@@ -75,6 +75,16 @@ The layout follows the [GNOME sidebar guidelines](https://developer.gnome.org/hi
 
 Real screen sharing on Wayland uses the GNOME ScreenCast portal; denying or revoking authorization stops the task. XWayland black frames are not treated as successful sharing. Neither model output nor run logs substitutes for the user's confirmation of an authorization prompt.
 
+## Capture compatibility
+
+Start with an authorized screen or window. A canvas, custom widget or game can still supply useful pixels with no accessible controls. Full-screen capture does not connect to AT-SPI. Private mode never switches to a monitor to work around a missing window, permission or process binding.
+
+- **X11:** In Dry run or Guide, use `pid:N` in the Private target field, replacing `N` with the local window owner's process ID. If the AT-SPI bus is unavailable at startup, the client checks its own connection and each client window with [x11rb's XRes 1.2 interface](https://github.com/psychon/x11rb/blob/master/x11rb/src/protocol/res.rs) and checks process start time in `/proc`. Missing `_NET_WM_PID` is allowed in this path; conflicting or unverified owners are excluded. Composite, Damage and the black-backed private canvas are still required. This session has no control table; restart after restoring the bus to enable it. Name selection and Private control modes still require the bus.
+- **Wayland:** Private mode still needs AT-SPI at startup and a window selected through [ScreenCast](https://github.com/flatpak/xdg-desktop-portal/blob/main/data/org.freedesktop.portal.ScreenCast.xml). The portal does not attest the selected window's PID. A running read-only session with an AT-SPI connection clears the control table on a failed registry refresh and retries on the next observation. This does not enable actions from stale data.
+- **Pixel formats:** X11 TrueColor includes RGB565 and RGB555. PipeWire offers BGRx, BGRA, RGBx, RGBA, RGB, BGR, xRGB, ARGB, xBGR, ABGR and the `xRGB`, `ARGB`, `xBGR`, `ABGR` variants of `_210LE`. The last four reduce ten bits per component to eight for RGB/JPEG; this is not HDR tone mapping. Shared memory is preferred, then linear DMA-BUF. Negative stride, tiled buffers and YUV-only streams are not supported.
+
+The existing [SPA formats](https://github.com/PipeWire/pipewire/tree/master/spa/include/spa/param/video) and channel masks keep negotiation and conversion in sync without another codec. [OBS](https://github.com/obsproject/obs-studio/blob/master/plugins/linux-pipewire/formats.c) was a format reference only; no GPL code was imported. Reproduce X11 checks from the repository root with `clients/linux/scripts/e2e.sh` and `FREEFALL_XVFB_DEPTH=16 clients/linux/scripts/e2e.sh`. Each runs an isolated missing-bus case before the normal GTK and Brain flow.
+
 ## Experimental structured observation
 
 Linux has no universal compositor API that exposes every application's internal DOM. Wayland deliberately keeps application contents opaque. Native GTK/Qt applications and browsers can expose semantics through AT-SPI2, while browser-only integrations can use a separately authorized CDP endpoint. These are not replacements for pixels in canvas/custom-rendered applications.
@@ -187,7 +197,7 @@ From `clients/`, run `cargo test --locked -j1 -p freefall-client-core --lib runn
 
 ### Wayland frame memory cost
 
-The client retains its own immutable pixels before returning each PipeWire buffer. For a new image it copies the bytes; for an exact repeat it can share the previous allocation as described below. The client then publishes a read-only [Arc shared frame](https://doc.rust-lang.org/std/sync/struct.Arc.html); querying dimensions no longer copies pixels, and the full frame no longer allocates a separate black canvas and pastes into it. Cropping, out-of-bounds black fill, portal authorization, and target checks remain. From `clients/`, run:
+The client owns its pixels before returning each PipeWire buffer. A reader's pixels never change. An exact repeat can share the previous allocation; a sparse update can reuse the allocation only after the last reader releases it. The client then publishes a read-only [Arc shared frame](https://doc.rust-lang.org/std/sync/struct.Arc.html); querying dimensions no longer copies pixels, and the full frame no longer allocates a separate black canvas and pastes into it. Cropping, out-of-bounds black fill, portal authorization, and target checks remain. From `clients/`, run:
 
 ```bash
 cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_frame_cost -- --ignored --exact --nocapture
@@ -199,9 +209,9 @@ On 2026-12-19, release-build synthetic-frame time from read to RGB canvas (media
 
 ### Wayland JPEG encoding
 
-The desktop frontend defaults to a maximum width of 1280. At original size, contiguous BGRx/RGBx rows go directly to the locked [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html) (`(MIT OR Apache-2.0) AND IJG`). At 2×, 3× and 4× downscaling, the client averages blocks directly from the source rows, including in-bounds crops and rows with padding. At 3840×2160 this avoids a 23.73 MiB full-resolution RGB buffer. The client still checks window ownership and validates the entire source frame before reading a crop. Regions requiring black borders, other pixel layouts and larger factors use the canvas path.
+The desktop frontend defaults to a maximum width of 1280. At original size, contiguous BGR, RGB, BGRx and RGBx rows (including trailing alpha in place of `x`) go directly to the locked [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html) (`(MIT OR Apache-2.0) AND IJG`). At 2×, 3× and 4× downscaling, the client averages blocks directly from the source rows, including in-bounds crops and rows with padding. At 3840×2160 this avoids a 23.73 MiB full-resolution RGB buffer. The client still checks window ownership and validates the entire source frame before reading a crop. Regions requiring black borders, other pixel layouts and larger factors use the canvas path.
 
-From `clients/`, run the following commands. The first checks both formats, odd dimensions, misaligned cropping, black padding, row padding, short frames, and ownership. The second compares complete JPEG bytes first, then alternates 21 measurements per path.
+From `clients/`, run the following commands. The first checks the packed layouts, odd dimensions, misaligned cropping, black padding, row padding, short frames, and ownership. The second compares complete JPEG bytes first, then alternates 21 measurements per path.
 
 ```bash
 cargo test --release --locked -j1 -p freefall-linux --lib portal_dbus::tests::portal_jpeg_matches_canvas_for_packed_and_fallback_paths -- --exact
@@ -221,7 +231,7 @@ The main gain is at 2× downscaling. Original-size encoding mainly saves memory;
 
 ### Shared Linux scaling path
 
-The X11 private/cropped canvas and the four-channel Wayland path now share fixed 2×2, 3×3 and 4×4 block sizes. A full-screen X11 ZPixmap keeps its source stride and uses the same `RawFrame` direct JPEG/scaling path as PipeWire; private X11 composition and other crops retain the black-backed canvas path. Each output channel is the integer sum divided once by the block area. Incomplete edges are discarded. On x86-64 with SSSE3, the four-channel 2× path sums pairs in 16-bit lanes, with a scalar tail for the last complete block. Other CPUs use portable Rust. The fourth channel and row padding never contribute. This reuses [Rust's x86-64 intrinsics](https://doc.rust-lang.org/std/arch/x86_64/) instead of adding [libyuv](https://github.com/lemenkov/libyuv) (BSD-3-Clause), whose scaling API does not guarantee the required integer rounding. The [JPEG encoder](https://github.com/vstroebel/jpeg-encoder) and quality 70 are unchanged.
+The X11 private/cropped canvas and the three- and four-channel Wayland paths share fixed 2×2, 3×3 and 4×4 block sizes. A full-screen X11 ZPixmap keeps its source stride and uses the same `RawFrame` direct JPEG/scaling path as PipeWire; private X11 composition and other crops retain the black-backed canvas path. Each output channel is the integer sum divided once by the block area. Incomplete edges are discarded. On x86-64 with SSSE3, the four-channel 2× path sums pairs in 16-bit lanes, with a scalar tail for the last complete block. Other CPUs use portable Rust. The fourth channel and row padding never contribute. This reuses [Rust's x86-64 intrinsics](https://doc.rust-lang.org/std/arch/x86_64/) instead of adding [libyuv](https://github.com/lemenkov/libyuv) (BSD-3-Clause), whose scaling API does not guarantee the required integer rounding. The [JPEG encoder](https://github.com/vstroebel/jpeg-encoder) and quality 70 are unchanged.
 
 From `clients/`, compare with the previous paths using synthetic data, without a desktop session:
 
@@ -265,7 +275,7 @@ These are separate in-memory measurements, not additive savings or end-to-end ta
 
 ### Reusing a published frame
 
-Each [PipeWire](https://gitlab.freedesktop.org/pipewire/pipewire-rs) publication gets a fresh identity, even when the display is still. Only the immediately preceding publication in this stream can supply cached pixels. If it has an encoded JPEG, the producer checks dimensions, stride, format and length. It checks every 16th row from the bottom to reject some changes early, but **only full byte equality** permits sharing. This includes inter-row padding and excludes unused space after the last pixel. A mapped input is compared before returning the buffer. A linear DMA-BUF is still copied under synchronization first. No comparison runs under the publication lock. Pausing or closing the stream clears the slot.
+Each [PipeWire](https://gitlab.freedesktop.org/pipewire/pipewire-rs) publication gets a fresh identity, even when the display is still. Only the immediately preceding publication in this stream can supply cached pixels. If it has an encoded JPEG, the producer checks dimensions, stride, format and length. It compares rows in one pass. **Only full byte equality** permits sharing, including inter-row padding but excluding unused space after the last pixel. With a scaled result available it records changes up to one eighth of the crop height, stopping at the next changed row. Without one it stops at the first difference. A mapped input is compared before returning the buffer. A linear DMA-BUF is still copied under synchronization first. No comparison runs under the publication lock. Pausing, renegotiating the format or closing the stream clears the slot.
 
 The immutable pixels hold one successful JPEG via [OnceLock](https://doc.rust-lang.org/std/sync/struct.OnceLock.html). Reuse also requires the same pixel region, maximum width and window owner including process start time. A mismatch re-encodes without adding a second cache entry. The old identity is a weak reference, not a frame history. Each capture still checks ownership, sends a complete JPEG and supplies a new sequence, timestamp, metadata and any applicable element table. This keeps the existing [WebSocket transport](https://github.com/snapview/tungstenite-rs) and [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs) (MIT); a separate [bytes](https://github.com/tokio-rs/bytes) buffer would not establish equality or ownership.
 
@@ -273,48 +283,52 @@ From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --lib 
 
 A separate measurement released the cache before each first encoding. At maximum width 1280, the uncached control measured 9.755 / 10.950 ms and first encoding measured 9.592 / 12.526 ms; at original size, the results were 30.214 / 31.100 ms and 30.415 / 30.914 ms. First encoding showed no stable gain and requires one JPEG copy. That test measured repeated reads of one publication, not reuse across publications.
 
-From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --features pipewire --lib -- publication_cost private_paste_cost --ignored --test-threads=1 --nocapture`. On December 20, 2026 (Ryzen 7 7435H), each synthetic BGRx case checked complete JPEG or canvas equality before 21 alternating runs per path. Median / p95 in milliseconds:
+`publication_cost` on December 21, 2026 (Ryzen 7 7435H) compared two publication slots, each alternating the same two synthetic BGRx inputs, with no other reader holding the previous frame. It checked JPEG equality before 21 alternating runs per path. The measurement includes publication, scaling and JPEG output, not buffer delivery, GPU synchronization, network or model time. Median / p95 in milliseconds:
 
-| Adjacent buffers → JPEG, width cap 1280 | Always copy and encode | Compare first |
+| Adjacent buffers → JPEG, width cap 1280 | Always copy and encode | Compare and reuse |
 |---|---:|---:|
-| 1080p identical | 8.97 / 9.50 | 0.96 / 1.41 |
-| 4K identical | 15.75 / 17.34 | 3.37 / 4.90 |
-| 4K first pixel changed | 15.27 / 16.31 | 15.70 / 17.71 |
-| 4K last pixel changed | 15.50 / 16.53 | 15.39 / 16.90 |
-| 4K penultimate row, one pixel changed | 15.48 / 17.22 | 18.53 / 20.97 |
+| 1080p identical | 8.64 / 9.10 | 0.80 / 0.95 |
+| 1080p 32×32 patch | 8.82 / 9.73 | 7.88 / 8.10 |
+| 1080p full redraw | 8.96 / 9.26 | 8.99 / 9.50 |
+| 4K identical | 16.83 / 19.07 | 3.30 / 3.96 |
+| 4K first pixel changed | 18.57 / 20.57 | 15.65 / 16.44 |
+| 4K last pixel changed | 19.28 / 21.49 | 15.25 / 16.92 |
+| 4K penultimate row, one pixel changed | 17.54 / 19.10 | 14.02 / 15.77 |
+| 4K 32×32 patch | 16.62 / 19.03 | 14.04 / 14.52 |
+| 4K full redraw | 19.37 / 23.53 | 19.67 / 23.36 |
 
-A late mismatch missed by the preliminary checks costs a scan **and** a copy. Unencoded intermediate frames skip comparison. These measurements include preparation from a borrowed buffer, scaling and encoding, not a live PipeWire callback, DMA-BUF synchronization, real hit rates or network traffic.
+The desktop producer compares borrowed buffers outside the publication lock. For a sparse change it takes the lock briefly to reclaim an exclusively owned publication with [`Arc::try_unwrap`](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.try_unwrap) and checks exclusive access to the pixels with `Arc::get_mut`. It copies only the changed source rows, including any inter-row padding, resets the JPEG cache and publishes a new identity. If a reader still holds the publication or shares the pixels, it copies the full incoming image outside the lock. That case can cost a scan **and** a copy. A synchronized DMA-BUF copy is already owned and is moved, not copied again. Unencoded intermediate frames skip comparison. The Python portal helper reads raw RGB without populating the desktop JPEG cache.
 
 ### Local-change handling
 
 A changed PipeWire publication cannot safely splice JPEG bytes without changing the JPEG stream: the existing encoder has no restart boundaries, and DC predictors and Huffman state cross MCU rows. TuxDive therefore keeps the byte-exact JPEG path. When the previous publication has already produced the same packed 2×, 3× or 4× scaled crop, the exact publication comparison records the changed source rows once. The next frame clones the previous scaled RGB buffer and recomputes only output rows whose source box contains a changed row, then encodes the complete RGB buffer with the existing quality and color layout. This preserves complete-frame delivery, pixel precision and decoder compatibility.
 
-The optimization is intentionally narrow. Full-size frames already pass source rows directly to JPEG; private X11 composition still uses its black-backed canvas; unusual pixel layouts, changed dimensions/stride/format, changed crop or width cap, and missing previous scaled data take the established full path. A local change can still be slower end to end when JPEG encoding dominates, so the benchmark reports the whole path rather than claiming the scaling saving is an end-to-end multiplier.
+This can retain the previous JPEG and scaled pixels alongside the current result, but it does not hold a chain of old originals. Changed owner (including PID reuse), crop or width limit prevents scaled-row reuse. Full-size frames, private X11 composition, layouts requiring color conversion and larger changes keep the full path.
 
-The regression test `scaled_local_changes_reuse_unchanged_output_rows_without_changing_jpeg` checks BGRx and RGBx, odd dimensions and changes in the first, middle and final source bands against a fresh encode byte-for-byte. Reproduce the alternating release benchmark from `clients/` with:
+`scaled_local_changes_reuse_unchanged_output_rows_without_changing_jpeg` checks three- and four-byte inputs at all three scale factors, offset crops, multiple changes in the same output row, ignored edges, owner changes and full redraws against fresh encodes. `sparse_publication_reuses_only_exclusive_bytes_and_always_advances` also checks that held readers retain the original bytes and JPEG across publications. Reproduce both benchmarks from `clients/` with:
 
 ```bash
-cargo test --release --locked -j1 -p freefall-linux --lib publication_cost --ignored --nocapture
+cargo test --release --locked -j1 -p freefall-linux --features pipewire --lib -- local_change_cost publication_cost --ignored --test-threads=1 --nocapture
 ```
 
-The benchmark includes the publication comparison, row-cache preparation and complete JPEG encoding. It is an in-memory synthetic-frame measurement and excludes PipeWire synchronization, compositor delivery, network, model inference and actions. On 2026-12-20, a release build on this machine measured the same-path full-scale control versus changed-row reuse (median / p95, ms):
+`local_change_cost` instead keeps the previous pixels shared on both paths, so both run comparison and a full input copy. The control then scales from scratch; the other path reuses scaled rows and caches the new JPEG. Both return complete JPEG bytes. On December 21, 2026, the same release build measured the following median / p95 times in ms:
 
 | Frame and changed band | Full scale | Changed rows |
 |---|---:|---:|
-| 1080p, first | 8.835 / 9.142 | 8.370 / 9.086 |
-| 1080p, middle | 8.980 / 9.392 | 8.511 / 8.776 |
-| 1080p, last | 9.026 / 9.418 | 8.595 / 9.058 |
-| 4K, first | 18.352 / 18.719 | 16.444 / 16.998 |
-| 4K, middle | 18.775 / 20.909 | 16.992 / 18.524 |
-| 4K, last | 19.359 / 21.125 | 17.370 / 20.825 |
+| 1080p, first | 10.27 / 14.38 | 9.96 / 12.73 |
+| 1080p, middle | 10.75 / 11.54 | 9.84 / 11.70 |
+| 1080p, last | 9.45 / 9.77 | 8.99 / 9.75 |
+| 4K, first | 20.10 / 21.82 | 18.12 / 19.80 |
+| 4K, middle | 39.66 / 44.35 | 37.20 / 43.20 |
+| 4K, last | 39.30 / 58.45 | 36.71 / 59.02 |
 
-These are component-path comparisons with complete JPEG encoding, not an end-to-end frame-rate claim. The measured median saving was 0.43–0.46 ms at 1080p and 1.78–1.99 ms at 4K for one changed source row; larger dirty areas naturally reduce the saving.
+Absolute times varied substantially between cases. Compare within a row only: lower medians did not always mean lower p95. Do not add these differences to the publication results above.
 
 The Python Brain also compares each immutable packet's length and JPEG bytes [in place](https://docs.python.org/3/library/stdtypes.html#bytes.startswith) before slicing. On an exact repeat it reuses the validated payload, not the observation or privacy decision. A separate local comparison with `950d04a` alternated 31 prebuilt packets per implementation using the same synthetic 1,149,626-byte JPEG. Median / p95 `Session.media` time fell from 96.2 / 147.0 to 58.1 / 93.1 µs. A separate `tracemalloc` sample during one repeat measured 1,149,803 versus 968 bytes of peak new Python allocations, excluding the incoming packet. Run `PYTHONPATH=src .venv/bin/python -m pytest tests/test_frame_receive.py` from the repository root to check exact matching, fresh metadata, guard behavior and the absence of a repeat payload slice.
 
 ### Private window composition
 
-X11 checks Damage after reading the target pixmaps and converts only the authorized intersection of each surviving BGRx/RGBx source directly into the black canvas. The same row conversion handles cropped PipeWire canvases. Unusual layouts keep the original RGB fallback. This reuses the existing SSSE3 and scalar converters rather than adding another [image library](https://github.com/image-rs/image). `private_paste_cost` measures one in-memory window with eight pixels of border, excluding X server reads and JPEG. Median / p95 in ms:
+X11 checks Damage after reading the target pixmaps and converts only the authorized intersection of each surviving BGRx/RGBx source directly into the black canvas. The same row conversion handles cropped PipeWire canvases. Unusual layouts keep the original RGB fallback. This reuses the existing SSSE3 and scalar converters rather than adding another [image library](https://github.com/image-rs/image). `private_paste_cost` measures one in-memory window with eight pixels of border, excluding X server reads and JPEG. From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --features pipewire --lib private_paste_cost -- --ignored --nocapture`. December 20, 2026, median / p95 in ms:
 
 | Source / visible width | Full RGB then paste | Direct composition |
 |---|---:|---:|

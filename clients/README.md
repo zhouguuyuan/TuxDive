@@ -71,7 +71,7 @@ The capture links only to the portal's own stream: by its `pipewire-serial`
 returned, and only when the portal's PipeWire remote lists that node. If it
 does not, capture is refused; it never falls back to another node, such as
 a camera.
-Frames come as 32-bit RGB in shared memory or, for compositors that share
+Frames come as packed 24/32-bit RGB in shared memory or, for compositors that share
 only DMA-BUFs and require a modifier (niri), as linear DMA-BUFs, which the
 CPU reads directly. Tiled DMA-BUF layouts are not offered. If the compositor
 and Freefall find no format in common, PipeWire's error ("no more input
@@ -79,6 +79,11 @@ formats") stops capture at once instead of after the 5 seconds.
 
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
 AT-SPI application name; two running instances are refused (use `pid:N`).
+On X11 without an AT-SPI bus, only read-only Private sessions with an explicit
+`pid:N` can start. XRes 1.2 must confirm the local window owner; missing
+`_NET_WM_PID` is allowed, but a conflicting PID excludes that window. This
+never changes a Private request to full-screen capture. See the
+[capture compatibility guide](../docs/tuxdive-linux.md#capture-compatibility).
 The client sends `platform: "linux"` in session.create (the core derives it
 from the client name).
 
@@ -89,9 +94,11 @@ What has run where:
   parsing, target resolution, the stop-monitor rule) is unit-tested;
   `make check-linux` type-checks and clippy-checks all Linux code except the
   `pipewire` module.
-- Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
-  passes, and `pw.rs` type-checks against libpipewire. The Wayland portals
-  at runtime have not run; the AppImage script has run there (see the PR).
+- Linux: `scripts/e2e.sh` exercises 24-bit Xvfb by default; set
+  `FREEFALL_XVFB_DEPTH=16` for RGB565. Both depths passed with GTK and a
+  scripted Brain, including a separate XRes check without a session bus.
+  An isolated PipeWire daemon and simulated ScreenCast portal exercised all
+  14 packed formats; this does not test a real compositor or GPU.
 - Wayland Private mode: the portal does not say which process owns the
   window the user picked, so the binding is the user's pick in the dialog.
 

@@ -11,7 +11,7 @@ pub(crate) mod scale;
 /// How one pixel is laid out in the source image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelFormat {
-    /// 24 or 32 (X11 depth 24 and 32 visuals use 32; some servers pack 24).
+    /// 每个像素的存储位数，非色深。X11 的 15/16 位通常占 16 位，24 位也可能占 32 位。
     pub bits_per_pixel: u8,
     pub red_mask: u32,
     pub green_mask: u32,
@@ -21,6 +21,15 @@ pub struct PixelFormat {
 }
 
 impl PixelFormat {
+    pub const RGB: Self = Self {
+        bits_per_pixel: 24,
+        ..Self::RGBX
+    };
+    pub const BGR: Self = Self {
+        bits_per_pixel: 24,
+        ..Self::BGRX
+    };
+
     /// The common X11 TrueColor layout on little-endian machines (BGRX bytes).
     pub const BGRX: PixelFormat = PixelFormat {
         bits_per_pixel: 32,
@@ -67,10 +76,33 @@ pub fn to_rgb(data: &[u8], width: u32, height: u32, stride: usize, f: PixelForma
     let bytes = match f.bits_per_pixel {
         32 => 4,
         24 => 3,
-        other => return Err(format!("unsupported pixel size: {other} bits")),
+        // X11 TrueColor 的 RGB565 / RGB555 共用掩码转换；不能把调色板索引当颜色。
+        16 if [f.red_mask, f.green_mask, f.blue_mask]
+            .iter()
+            .all(|&m| m != 0 && m <= 0xffff)
+            && f.red_mask & f.green_mask == 0
+            && (f.red_mask | f.green_mask) & f.blue_mask == 0 =>
+        {
+            2
+        }
+        other => return Err(format!("unsupported pixel size or masks: {other} bits")),
     };
     let (w, h) = (width as usize, height as usize);
     check_rows(data.len(), w * bytes, h, stride)?;
+    if matches!(f, PixelFormat::RGB | PixelFormat::BGR) {
+        let mut out = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            let row = &data[y * stride..y * stride + w * 3];
+            if f == PixelFormat::RGB {
+                out.extend_from_slice(row);
+            } else {
+                for px in row.chunks_exact(3) {
+                    out.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+            }
+        }
+        return Ok(out);
+    }
     if matches!(f, PixelFormat::BGRX | PixelFormat::RGBX) {
         let mut out = Vec::with_capacity(w * h * 3);
         for y in 0..h {
@@ -384,6 +416,36 @@ mod tests {
             ..PixelFormat::BGRX
         };
         assert_eq!(to_rgb(&[1, 2, 3, 4, 5, 6], 2, 1, 6, bgr).unwrap(), [3, 2, 1, 6, 5, 4]);
+    }
+
+    #[test]
+    fn x11_true_color_16_handles_endianness_and_last_unpadded_pixel() {
+        for (red, green) in [(0xf800, 0x07e0), (0x7c00, 0x03e0)] {
+            for lsb_first in [true, false] {
+                let format = PixelFormat {
+                    bits_per_pixel: 16,
+                    red_mask: red,
+                    green_mask: green,
+                    blue_mask: 31,
+                    lsb_first,
+                };
+                let bytes: Vec<_> = [red, green, 31, 0xffff, red | green, 0, 31]
+                    .into_iter()
+                    .flat_map(|v| {
+                        if lsb_first {
+                            (v as u16).to_le_bytes()
+                        } else {
+                            (v as u16).to_be_bytes()
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    to_rgb(&bytes, 3, 2, 8, format).unwrap(),
+                    [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255]
+                );
+                assert!(to_rgb(&bytes[..13], 3, 2, 8, format).is_err());
+            }
+        }
     }
 
     #[test]
