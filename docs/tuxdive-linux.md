@@ -312,13 +312,13 @@ A separate measurement released the cache before each first encoding. At maximum
 | 4K 32×32 patch | 16.62 / 19.03 | 14.04 / 14.52 |
 | 4K full redraw | 19.37 / 23.53 | 19.67 / 23.36 |
 
-The desktop producer compares borrowed buffers outside the publication lock. For a sparse change it takes the lock briefly to reclaim an exclusively owned publication with [`Arc::try_unwrap`](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.try_unwrap) and checks exclusive access to the pixels with `Arc::get_mut`. It copies only the changed source rows, including any inter-row padding, resets the JPEG cache and publishes a new identity. If a reader still holds the publication or shares the pixels, it copies the full incoming image outside the lock. That case can cost a scan **and** a copy. A synchronized DMA-BUF copy is already owned and is moved, not copied again. Unencoded intermediate frames skip comparison. The Python portal helper reads raw RGB without populating the desktop JPEG cache.
+The desktop producer compares borrowed buffers outside the publication lock. For a sparse change it takes the lock briefly to reclaim an exclusively owned publication with [`Arc::try_unwrap`](https://doc.rust-lang.org/std/sync/struct.Arc.html#method.try_unwrap) and checks exclusive access to the pixels with `Arc::get_mut`. It copies only the changed source rows (including any inter-row padding) or verified rectangle spans, resets the JPEG cache and publishes a new identity. If a reader still holds the publication or shares the pixels, it copies the full incoming image outside the lock. That case can cost a scan **and** a copy. A synchronized DMA-BUF copy is already owned and is moved, not copied again. Unencoded intermediate frames skip comparison. The Python portal helper reads raw RGB without populating the desktop JPEG cache.
 
 ### Local-change handling
 
 A changed PipeWire publication cannot safely splice JPEG bytes without changing the JPEG stream: the existing encoder has no restart boundaries, and DC predictors and Huffman state cross MCU rows. TuxDive therefore keeps the byte-exact JPEG path. When the previous publication has already produced the same packed 2×, 3× or 4× scaled crop, the exact publication comparison records the changed source rows once. The next frame clones the previous scaled RGB buffer and recomputes only output rows whose source box contains a changed row, then encodes the complete RGB buffer with the existing quality and color layout. This preserves complete-frame delivery, pixel precision and decoder compatibility.
 
-This can retain the previous JPEG and scaled pixels alongside the current result, but it does not hold a chain of old originals. Changed owner (including PID reuse), crop or width limit prevents scaled-row reuse. Full-size frames, private X11 composition, layouts requiring color conversion and larger changes keep the full path.
+This can retain the previous JPEG and scaled pixels alongside the current result, but it does not hold a chain of old originals. Changed owner (including PID reuse), crop or width limit prevents scaled-row reuse. Full-size PipeWire frames, layouts requiring color conversion and larger changes keep the full scaling or encoding path.
 
 `scaled_local_changes_reuse_unchanged_output_rows_without_changing_jpeg` checks three- and four-byte inputs at all three scale factors, offset crops, multiple changes in the same output row, ignored edges, owner changes and full redraws against fresh encodes. `sparse_publication_reuses_only_exclusive_bytes_and_always_advances` also checks that held readers retain the original bytes and JPEG across publications. Reproduce both benchmarks from `clients/` with:
 
@@ -340,6 +340,31 @@ cargo test --release --locked -j1 -p freefall-linux --features pipewire --lib --
 Absolute times varied substantially between cases. Compare within a row only: lower medians did not always mean lower p95. Do not add these differences to the publication results above.
 
 The Python Brain also compares each immutable packet's length and JPEG bytes [in place](https://docs.python.org/3/library/stdtypes.html#bytes.startswith) before slicing. On an exact repeat it reuses the validated payload, not the observation or privacy decision. A separate local comparison with `950d04a` alternated 31 prebuilt packets per implementation using the same synthetic 1,149,626-byte JPEG. Median / p95 `Session.media` time fell from 96.2 / 147.0 to 58.1 / 93.1 µs. A separate `tracemalloc` sample during one repeat measured 1,149,803 versus 968 bytes of peak new Python allocations, excluding the incoming packet. Run `PYTHONPATH=src .venv/bin/python -m pytest tests/test_frame_receive.py` from the repository root to check exact matching, fresh metadata, guard behavior and the absence of a repeat payload slice.
+
+### Native damage rectangles
+
+No extra permissions or switches are needed. Both paths still read the entire authorized raw image. A rectangle is a hint, never a reason to skip a privacy check or assume that pixels elsewhere stayed unchanged. The client merges hints into one bounding box, accepts at most one eighth of the source area, and compares **every byte outside it**, including padding. It rounds out to whole box-filter cells relative to the crop or the black canvas, not the window origin. A missing, invalid, overly broad or incomplete hint leaves the ordinary row comparison or full composition available. Changed output is still a complete JPEG at the same quality.
+
+- **PipeWire:** The client requests up to 16 [SPA VideoDamage regions](https://github.com/PipeWire/pipewire/blob/master/spa/include/spa/buffer/meta.h) and stops at the first empty entry or the end. The pinned Rust buffer API exposes data but not metadata, so a scoped dequeue guard returns the original buffer on every exit. Only an exclusive original can be patched in place. The previous scaled crop is reused only for matching packed 2×–4× input. As in [WebRTC's Wayland capture](https://chromium.googlesource.com/external/webrtc/+/5a85bd314e21377c9261b332e75d5adb027e4af4/modules/desktop_capture/linux/wayland/shared_screencast_stream.cc), damage is separate from cropping; these hints never change the share or crop.
+- **X11 Private:** The existing XDamage repaint guard stays in charge. Following the [WebRTC X11 region technique](https://webrtc.googlesource.com/src/+/cd09858f4a3f45e2c60508ababac6031986cdf7d/modules/desktop_capture/linux/x11/screen_capturer_x11.cc), the client collects accumulated damage with XFixes, or uses the event box when regions are unavailable. It retains one raw image, output canvas and JPEG for one complete BGRx/RGBx client only. The same target instance, window, geometry, clip, format, stride and width cap must match. A verified patch includes neighboring source pixels and black padding required by the filter. Exact repeats can reuse the JPEG, never the authorization or Canvas observations. Remaps and other structure events invalidate the cache. Partial windows, multiple windows and other layouts still use ordinary black-background composition. A failed Private read never switches to the root window.
+
+The implementation uses the existing x11rb, pipewire-rs and pixel routines; no external capture implementation was imported. Reproduce from `clients/`:
+
+```bash
+cargo test --locked -j1 -p freefall-linux --features pipewire --lib -- damage_request tall_damage patch_matches_black_border
+FREEFALL_LINUX_E2E=1 xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp +extension COMPOSITE +extension RANDR' cargo test --locked -j1 -p freefall-linux --lib xvfb_damage -- --ignored --nocapture
+cargo test --release --locked -j1 -p freefall-linux --features pipewire --lib rectangle_cost -- --ignored --test-threads=1 --nocapture
+```
+
+December 21, 2026, Ryzen 7 7435H, synthetic 1920×1080 BGRx, width cap 1280. Each benchmark checked JPEG equality before 21 alternating measurements per path. Median / p95 in milliseconds:
+
+| Work through JPEG | Previous path | Verified rectangle or repeat |
+|---|---:|---:|
+| PipeWire publication, 12×1080 edit | 8.08 / 11.18 | 7.24 / 7.91 |
+| X11 Private composition, 12×1080 edit | 9.68 / 9.96 | 7.91 / 8.54 |
+| X11 Private composition, unchanged | 9.71 / 10.09 | 1.80 / 2.16 |
+
+PipeWire compares the previous row algorithm with a rectangle, without a concurrent reader. Both X11 paths include an owned input copy and an eight-pixel black border. These are **processing times**, not capture or session latency: they exclude X server reads and region queries, PipeWire delivery, GPU synchronization, transport and inference. Separately, Xvfb exercised two real draws across window listings, a repeat and an unmap. A private PipeWire 1.6.2 daemon with a synthetic 320×180 source delivered four alternating frames with an 8×180 damage strip. This did not test a live Wayland desktop portal.
 
 ### Private window composition
 

@@ -20,6 +20,7 @@ use x11rb::protocol::Event;
 use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState, Window,
@@ -369,8 +370,12 @@ impl X11 {
 
 // ------------------------------------------------------------------ capture
 
+mod incremental;
+
 pub struct X11Capture {
     x: X11,
+    parts: Option<xfixes::Region>,
+    cache: RefCell<Option<incremental::Cache>>,
     probe: ProcProbe,
     /// Private mode: the only app instance frames may be built from.
     target: Option<TargetBinding>,
@@ -403,8 +408,19 @@ impl X11Capture {
         if target.is_some() && !private_ok {
             return Err("Private mode needs the X Composite and Damage extensions, which this X server lacks".into());
         }
+        let parts = target.and_then(|_| {
+            let version = x.conn.xfixes_query_version(2, 0).ok()?.reply().ok()?;
+            if version.major_version < 2 {
+                return None;
+            }
+            let region = x.conn.generate_id().ok()?;
+            x.conn.xfixes_create_region(region, &[]).ok()?.check().ok()?;
+            Some(region)
+        });
         Ok(X11Capture {
             x,
+            parts,
+            cache: RefCell::new(None),
             probe: ProcProbe,
             target,
             redirected: RefCell::new(HashMap::new()),
@@ -500,11 +516,16 @@ impl X11Capture {
     /// Apply every pending Damage, map and configure event.
     fn pump(&self) -> Result<(), String> {
         self.x.conn.sync().map_err(e)?;
+        let mut cache = self.cache.borrow_mut();
+        let mut subtract = None;
         while let Some(event) = self.x.conn.poll_for_event().map_err(e)? {
             // This connection tracks Damage and structure for the target. Keep
             // the signal through windows() until the next page sample consumes it.
             self.page_dirty.set(true);
             let mut paint = self.paint.borrow_mut();
+            if !matches!(event, Event::DamageNotify(_)) {
+                *cache = None;
+            }
             match event {
                 Event::DamageNotify(d) => {
                     paint.on_damage(
@@ -516,7 +537,14 @@ impl X11Capture {
                             d.area.height as i32,
                         ],
                     );
-                    // Re-arm: with a bounding-box level the next report comes only after a subtract.
+                    // 仅缓存窗口需要取回累计区域。同一批事件只取一次，不改变上面的重绘判定。
+                    if let Some(old) = cache.as_mut().filter(|c| c.drawable() == d.drawable) {
+                        if let Some(parts) = self.parts {
+                            subtract = Some((d.damage, parts));
+                            continue;
+                        }
+                        old.record(d.area);
+                    }
                     let _ = self.x.conn.damage_subtract(d.damage, x11rb::NONE, x11rb::NONE);
                 }
                 Event::MapNotify(m) => paint.on_map_change(m.window),
@@ -527,6 +555,15 @@ impl X11Capture {
                     self.redirected.borrow_mut().remove(&d.window);
                 }
                 _ => {}
+            }
+        }
+        if let Some((id, parts)) = subtract {
+            let c = &self.x.conn;
+            let clear = c.damage_subtract(id, x11rb::NONE, parts).map_err(e)?;
+            let region = c.xfixes_fetch_region(parts).map_err(e)?.reply();
+            match (clear.check(), region, cache.as_mut()) {
+                (Ok(()), Ok(r), Some(old)) => old.record(r.extents),
+                _ => *cache = None,
             }
         }
         self.x.conn.flush().map_err(e)
@@ -540,8 +577,13 @@ impl X11Capture {
         self.x.image(self.x.root, root_visual, x as i16, y as i16, w, h)
     }
 
-    /// Paste only the target's own window pixmaps onto a black canvas.
-    fn private(&mut self, target: TargetBinding, plan: &CapturePlan, display: [f64; 4]) -> Result<Canvas, String> {
+    /// 只返回在读取前后均通过重绘检查的目标窗口。
+    fn private_layers(
+        &mut self,
+        target: TargetBinding,
+        plan: &CapturePlan,
+        display: [f64; 4],
+    ) -> Result<Vec<incremental::Layer>, String> {
         if !self.private_ok {
             return Err("no Composite or Damage".into());
         }
@@ -551,7 +593,6 @@ impl X11Capture {
         self.pump()?;
         let sources = windows::private_sources(&owned, target, keep, display)?;
         let size = [plan.region[2].round() as u32, plan.region[3].round() as u32];
-        let mut canvas = Canvas::black(size[0], size[1]);
         let mut reads = Vec::new();
         for w in &sources {
             // Not yet repainted since its pixmap was (re)made: its pixels may
@@ -603,25 +644,27 @@ impl X11Capture {
                 .ok_or("window outside the plan")?;
             let dx = (w.rect[0] as f64 - plan.region[0]).round() as i64;
             let dy = (w.rect[1] as f64 - plan.region[1]).round() as i64;
-            reads.push((w.frame, (raw, [dx, dy], clip)));
+            reads.push((
+                w.frame,
+                incremental::Layer {
+                    window: w.clone(),
+                    raw,
+                    offset: [dx, dy],
+                    clip,
+                },
+            ));
         }
         // A resize or remap between the pump above and a read makes that read
         // a seed copy. Apply what arrived meanwhile; drop those windows.
         self.pump()?;
-        let mut written = 0;
-        for (raw, offset, clip) in self.paint.borrow().keep_painted(reads) {
-            written += raw.paste(&mut canvas, offset, clip)?;
-        }
-        if written == 0 {
-            return Err("no target pixels".into());
-        }
-        Ok(canvas)
+        Ok(self.paint.borrow().keep_painted(reads))
     }
 }
 
 impl X11Capture {
     /// The frame before scaling and JPEG, with the owner it reports.
     pub fn grab_canvas(&mut self, display: u32, plan: &CapturePlan) -> Result<(Canvas, Option<TargetBinding>), String> {
+        self.cache.get_mut().take();
         let bounds = self.display_bounds(display).ok_or("unknown display")?;
         match (plan.keep.is_some(), self.target) {
             (false, _) => {
@@ -630,7 +673,11 @@ impl X11Capture {
             }
             // Private mode: built only from the target's windows. Any failure
             // means no frame, never a fallback to the full screen.
-            (true, Some(t)) => Ok((self.private(t, plan, bounds)?, Some(t))),
+            (true, Some(t)) => {
+                let layers = self.private_layers(t, plan, bounds)?;
+                let size = [plan.region[2].round() as u32, plan.region[3].round() as u32];
+                Ok((incremental::compose(&layers, size)?, Some(t)))
+            }
             (true, None) => Err("Private mode without a bound target".into()),
         }
     }
@@ -638,6 +685,9 @@ impl X11Capture {
 
 impl Drop for X11Capture {
     fn drop(&mut self) {
+        if let Some(parts) = self.parts {
+            let _ = self.x.conn.xfixes_destroy_region(parts);
+        }
         for (w, damage) in self.redirected.borrow_mut().drain() {
             let _ = self.x.conn.damage_destroy(damage);
             let _ = self
@@ -688,19 +738,17 @@ impl Capture for X11Capture {
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         self.canvas_boxes.clear();
         // 仅整屏可直接编码根窗口。Private 始终经 Damage 校验、裁剪和黑底合成。
+        let bounds = self.display_bounds(display).ok_or("unknown display")?;
         if plan.keep.is_none() {
-            self.display_bounds(display).ok_or("unknown display")?;
+            self.cache.get_mut().take();
             let raw = self.full(plan)?;
             return raw.encode(raw.full_rect(), pixels::frame_width(), None);
         }
-        let (canvas, owner) = self.grab_canvas(display, plan)?;
-        let canvas = canvas.fit_width(pixels::frame_width());
-        Ok(Frame {
-            jpeg: canvas.jpeg(pixels::JPEG_QUALITY)?,
-            width: canvas.width,
-            height: canvas.height,
-            owner,
-        })
+        let owner = self.target.ok_or("Private mode without a bound target")?;
+        let layers = self.private_layers(owner, plan, bounds).inspect_err(|_| {
+            self.cache.get_mut().take();
+        })?;
+        incremental::encode(self.cache.get_mut(), layers, plan, owner, pixels::frame_width())
     }
 }
 

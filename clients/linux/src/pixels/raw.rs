@@ -22,13 +22,13 @@ impl RawFrame {
         Ok(self.encode_with_rows(rect, max_w, owner, None)?.0)
     }
 
-    /// 仅接收与本次布局、裁剪、倍率和归属一致的缩放结果，以及顺序排列的变化源行。
+    /// 仅接收与本次布局、裁剪、倍率和归属一致的缩放结果及核实过的变化范围。
     pub(crate) fn encode_with_rows(
         &self,
         rect: [i64; 4],
         max_w: u32,
         owner: Option<TargetBinding>,
-        previous: Option<(&[u8], &[usize])>,
+        previous: Option<(&[u8], &super::damage::Changes)>,
     ) -> Result<(Frame, Option<Vec<u8>>), String> {
         use jpeg_encoder::ColorType;
         let [x, y, w, h] = rect;
@@ -54,9 +54,9 @@ impl RawFrame {
             } else {
                 let dims = [w as usize, h as usize];
                 Some(if channels == 3 {
-                    pixels::scale::update::<3>(data, dims, self.stride, scale, y as usize, previous)
+                    pixels::scale::update::<3>(data, dims, self.stride, scale, [x as usize, y as usize], previous)
                 } else {
-                    pixels::scale::update::<4>(data, dims, self.stride, scale, y as usize, previous)
+                    pixels::scale::update::<4>(data, dims, self.stride, scale, [x as usize, y as usize], previous)
                 })
             };
             let (bytes, color) = match &scaled {

@@ -23,6 +23,7 @@ use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 
 use crate::pixels::PixelFormat;
+use crate::pixels::damage::Damage;
 use crate::portal::{FIRST_FRAME_TIMEOUT, Link, RemoteNode, Stream, link_target, stream_failed, wait_for_first_frame};
 use crate::portal_dbus::{FrameSource, PublishedFrame};
 
@@ -244,6 +245,86 @@ fn is_linear(info: spa::param::video::VideoInfoRaw) -> bool {
     info.flags().bits() & VIDEO_FLAG_MODIFIER != 0 && info.modifier() == MOD_LINEAR as u64
 }
 
+const MAX_REGIONS: usize = 16;
+const REGION_BYTES: usize = size_of::<spa::sys::spa_meta_region>();
+
+fn damage_pod() -> Option<Vec<u8>> {
+    use spa::pod::{Property, Value};
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            Property::new(
+                spa::sys::SPA_PARAM_META_type,
+                Value::Id(spa::utils::Id(spa::sys::SPA_META_VideoDamage)),
+            ),
+            Property::new(
+                spa::sys::SPA_PARAM_META_size,
+                Value::Int((MAX_REGIONS * REGION_BYTES) as i32),
+            ),
+        ],
+    };
+    spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(obj))
+        .ok()
+        .map(|v| v.0.into_inner())
+}
+
+// SAFETY: caller holds a dequeued PipeWire buffer, including its SPA metadata.
+unsafe fn damage_hint(buffer: &spa::sys::spa_buffer) -> Option<Damage> {
+    if buffer.metas.is_null() || buffer.n_metas > 64 {
+        return None;
+    }
+    // SAFETY: PipeWire owns the array for the lifetime of this dequeue.
+    let metas = unsafe { std::slice::from_raw_parts(buffer.metas, buffer.n_metas as usize) };
+    let meta = metas.iter().find(|m| m.type_ == spa::sys::SPA_META_VideoDamage)?;
+    let len = meta.size as usize;
+    if meta.data.is_null() || len % REGION_BYTES != 0 || len > REGION_BYTES * MAX_REGIONS {
+        return None;
+    }
+    let mut area: Option<Damage> = None;
+    for i in 0..len / REGION_BYTES {
+        // SAFETY: read only whole entries in the advertised payload; never read past the terminator.
+        let r = unsafe { meta.data.cast::<spa::sys::spa_meta_region>().add(i).read_unaligned() }.region;
+        if r.size.width == 0 || r.size.height == 0 {
+            break;
+        }
+        let rect = Damage::new(r.position.x, r.position.y, r.size.width, r.size.height)?;
+        area = Some(area.map_or(rect, |a| a.union(rect)));
+    }
+    area
+}
+
+// pipewire-rs 0.9's safe Buffer only exposes datas_mut, not SPA metadata.
+// Keep the raw pointer scoped to one callback, with requeue on every return.
+struct Dequeued<'a>(&'a pw::stream::Stream, std::ptr::NonNull<pw::sys::pw_buffer>);
+
+impl<'a> Dequeued<'a> {
+    fn take(stream: &'a pw::stream::Stream) -> Option<Self> {
+        // SAFETY: null is handled; Drop returns this exact buffer to the same stream.
+        std::ptr::NonNull::new(unsafe { stream.dequeue_raw_buffer() }).map(|p| Self(stream, p))
+    }
+
+    fn first(&mut self) -> Option<(&mut spa::buffer::Data, Option<Damage>)> {
+        // SAFETY: this guard exclusively holds the buffer. Data is repr(transparent)
+        // over spa_data. No pointer or borrow outlives the guard.
+        unsafe {
+            let b = self.1.as_ref().buffer.as_ref()?;
+            if b.n_datas == 0 || b.datas.is_null() || (*b.datas).chunk.is_null() {
+                return None;
+            }
+            let damage = damage_hint(b);
+            Some((&mut *b.datas.cast::<spa::buffer::Data>(), damage))
+        }
+    }
+}
+
+impl Drop for Dequeued<'_> {
+    fn drop(&mut self) {
+        // SAFETY: only take() constructs this guard, and it cannot be copied.
+        unsafe { self.0.queue_raw_buffer(self.1.as_ptr()) }
+    }
+}
+
 struct Negotiated {
     format: Option<PixelFormat>,
     size: [u32; 2],
@@ -336,7 +417,7 @@ impl PipeWireFrames {
                             let _ = failed.send(Err(stream_failed(&e)));
                         }
                     })
-                    .param_changed(move |_, n, id, param| {
+                    .param_changed(move |stream, n, id, param| {
                         if id != spa::param::ParamType::Format.as_raw() {
                             return;
                         }
@@ -351,15 +432,20 @@ impl PipeWireFrames {
                             n.format = layout(info.format());
                             n.size = [info.size().width, info.size().height];
                             n.linear = is_linear(info);
+                            // Optional metadata only; unsupported producers keep exact row comparison.
+                            if let Some(bytes) = damage_pod()
+                                && let Some(pod) = Pod::from_bytes(&bytes)
+                            {
+                                let _ = stream.update_params(&mut [pod]);
+                            }
                         }
                     })
                     .process(move |stream, n| {
                         let Some(format) = n.format else { return };
-                        let Some(mut buffer) = stream.dequeue_buffer() else {
+                        let Some(mut buffer) = Dequeued::take(stream) else {
                             return;
                         };
-                        let datas = buffer.datas_mut();
-                        let Some(d) = datas.first_mut() else { return };
+                        let Some((d, damage)) = buffer.first() else { return };
                         let (offset, size, stride) = {
                             let c = d.chunk();
                             (c.offset() as usize, c.size() as usize, c.stride())
@@ -383,7 +469,7 @@ impl PipeWireFrames {
                         } else {
                             return;
                         };
-                        PublishedFrame::publish_buffer(&shared, n.size, stride, format, data, &first_frame);
+                        PublishedFrame::publish_buffer(&shared, n.size, stride, format, data, damage, &first_frame);
                     })
                     .register();
                 let _listener = match listener {
@@ -466,6 +552,57 @@ mod tests {
     use spa::param::format::FormatProperties;
     use spa::pod::deserialize::PodDeserializer;
     use spa::pod::{Property, PropertyFlags, Value};
+
+    #[test]
+    fn damage_request_and_bounded_region_array() {
+        use spa::sys::*;
+        let bytes = damage_pod().unwrap();
+        let (_, Value::Object(obj)) = PodDeserializer::deserialize_from::<Value>(&bytes).unwrap() else {
+            panic!("not a metadata object")
+        };
+        assert_eq!(obj.type_, spa::utils::SpaTypes::ObjectParamMeta.as_raw());
+        assert_eq!(obj.id, spa::param::ParamType::Meta.as_raw());
+        assert_eq!(obj.properties[0].key, SPA_PARAM_META_type);
+        assert_eq!(obj.properties[0].value, Value::Id(spa::utils::Id(SPA_META_VideoDamage)));
+        assert_eq!(obj.properties[1].key, SPA_PARAM_META_size);
+        assert_eq!(obj.properties[1].value, Value::Int((16 * REGION_BYTES) as i32));
+
+        let region = |x, y, width, height| spa_meta_region {
+            region: spa_region {
+                position: spa_point { x, y },
+                size: spa_rectangle { width, height },
+            },
+        };
+        let parse = |regions: &mut [spa_meta_region], size: usize| {
+            assert!(size <= size_of_val(regions));
+            let mut meta = spa_meta {
+                type_: SPA_META_VideoDamage,
+                size: size as u32,
+                data: regions.as_mut_ptr().cast(),
+            };
+            let b = spa_buffer {
+                n_metas: 1,
+                metas: &mut meta,
+                n_datas: 0,
+                datas: std::ptr::null_mut(),
+            };
+            // SAFETY: 两个数组在本次调用中均有效，size 不超过实际分配。
+            unsafe { damage_hint(&b) }
+        };
+        let mut entries = [region(4, 8, 3, 5); 17];
+        entries[1] = region(2, 11, 2, 4);
+        let expected = Damage::new(2, 8, 5, 7);
+        assert_eq!(parse(&mut entries, 16 * REGION_BYTES), expected);
+        assert_eq!(parse(&mut entries, 17 * REGION_BYTES), None);
+        assert_eq!(parse(&mut entries, REGION_BYTES + 1), None);
+        assert_eq!(parse(&mut entries, 0), None);
+        entries[3] = region(-1, 0, 4, 1);
+        assert_eq!(parse(&mut entries, 4 * REGION_BYTES), None);
+        entries[2] = region(1, 2, 0, 8);
+        assert_eq!(parse(&mut entries, 4 * REGION_BYTES), expected);
+        entries[0] = region(0, 0, 1, 0);
+        assert_eq!(parse(&mut entries, 4 * REGION_BYTES), None);
+    }
 
     fn properties(bytes: &[u8]) -> (u32, Vec<Property>) {
         let (_, value) = PodDeserializer::deserialize_from::<Value>(bytes).expect("pod parses");

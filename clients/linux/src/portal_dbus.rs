@@ -298,6 +298,9 @@ impl Drop for PortalSession {
 // ------------------------------------------------------------------ frames
 
 pub use crate::pixels::RawFrame;
+use crate::pixels::damage::Changes;
+#[cfg(any(feature = "pipewire", test))]
+use crate::pixels::damage::Damage;
 
 // 原有紧密排列两倍缩放路径，仅供同一二进制中的对照基准使用。
 #[cfg(test)]
@@ -323,7 +326,7 @@ struct FramePixels {
     raw: RawFrame,
     encoded: OnceLock<Arc<EncodedFrame>>,
     // 只引用上次成功的编码结果，不持有原图，也不形成发布历史链。
-    update: Option<(Arc<EncodedFrame>, Vec<usize>)>,
+    update: Option<(Arc<EncodedFrame>, Changes)>,
 }
 
 struct EncodedFrame {
@@ -344,7 +347,7 @@ impl PublishedFrame {
         Self::with_update(raw, None)
     }
 
-    fn with_update(raw: RawFrame, update: Option<(Arc<EncodedFrame>, Vec<usize>)>) -> Self {
+    fn with_update(raw: RawFrame, update: Option<(Arc<EncodedFrame>, Changes)>) -> Self {
         Self {
             pixels: Arc::new(FramePixels {
                 raw,
@@ -361,11 +364,22 @@ impl PublishedFrame {
         stride: usize,
         format: pixels::PixelFormat,
         data: &[u8],
-    ) -> Option<(Arc<EncodedFrame>, Vec<usize>)> {
+        damage: Option<Damage>,
+    ) -> Option<(Arc<EncodedFrame>, Changes)> {
         let encoded = self.pixels.encoded.get()?;
         let raw = self.raw();
         if ([raw.width, raw.height], raw.stride, raw.format, raw.data.len()) != (size, stride, format, data.len()) {
             return None;
+        }
+        if let Some(area) = damage
+            && let Some(changed) = area.verify(raw, data)
+        {
+            let update = if changed {
+                Changes::Rect(area)
+            } else {
+                Changes::Rows(Vec::new())
+            };
+            return Some((Arc::clone(encoded), update));
         }
         let limit = if encoded.scaled.is_some() {
             encoded.rect[3] as usize / 8
@@ -380,7 +394,7 @@ impl PublishedFrame {
             .filter_map(|(row, (old, new))| (old != new).then_some(row))
             .take(limit + 1)
             .collect();
-        (dirty.len() <= limit).then(|| (Arc::clone(encoded), dirty))
+        (dirty.len() <= limit).then(|| (Arc::clone(encoded), Changes::Rows(dirty)))
     }
 
     /// PipeWire 主循环是唯一写者。锁外比较，只有独占旧原图时才在锁内替换少量变化行。
@@ -391,14 +405,15 @@ impl PublishedFrame {
         stride: usize,
         format: pixels::PixelFormat,
         data: std::borrow::Cow<'_, [u8]>,
+        damage: Option<Damage>,
         ready: &Sender<Result<(), String>>,
     ) {
         let previous = latest.lock().ok().and_then(|slot| slot.clone());
         let update = previous
             .as_ref()
-            .and_then(|last| last.changes([width, height], stride, format, &data));
+            .and_then(|last| last.changes([width, height], stride, format, &data, damage));
         if let (Some(last), Some((_, dirty))) = (previous, &update) {
-            if dirty.is_empty() {
+            if matches!(dirty, Changes::Rows(rows) if rows.is_empty()) {
                 let same = Self {
                     pixels: Arc::clone(&last.pixels),
                 };
@@ -414,10 +429,20 @@ impl PublishedFrame {
                 match Arc::try_unwrap(slot.take().unwrap()) {
                     Ok(mut old) => {
                         if let Some(pixels) = Arc::get_mut(&mut old.pixels) {
-                            for &row in dirty {
-                                let start = row * stride;
-                                let range = start..(start + stride).min(bytes.len());
+                            let copy = |range: std::ops::Range<usize>| {
                                 pixels.raw.data[range.clone()].copy_from_slice(&bytes[range]);
+                            };
+                            match dirty {
+                                Changes::Rows(rows) => rows
+                                    .iter()
+                                    .map(|&row| {
+                                        let start = row * stride;
+                                        start..(start + stride).min(bytes.len())
+                                    })
+                                    .for_each(copy),
+                                Changes::Rect(area) => area
+                                    .spans(stride, usize::from(format.bits_per_pixel / 8))
+                                    .for_each(copy),
                             }
                             pixels.encoded.take();
                             pixels.update = update;
@@ -454,7 +479,7 @@ impl PublishedFrame {
                 pixels: Arc::clone(&p.pixels),
             })
         }));
-        Self::publish_buffer(&latest, size, stride, format, data, &std::sync::mpsc::channel().0);
+        Self::publish_buffer(&latest, size, stride, format, data, None, &std::sync::mpsc::channel().0);
         Arc::try_unwrap(latest.into_inner().unwrap().unwrap()).ok().unwrap()
     }
 
@@ -471,7 +496,7 @@ impl PublishedFrame {
         }
         let previous = self.pixels.update.as_ref().and_then(|(old, rows)| {
             old.matches(rect, max_w, owner)
-                .then_some((old.scaled.as_deref()?, rows.as_slice()))
+                .then_some((old.scaled.as_deref()?, rows))
         });
         let (frame, scaled) = self.raw().encode_with_rows(rect, max_w, owner, previous)?;
         let _ = self.pixels.encoded.set(Arc::new(EncodedFrame {
@@ -975,6 +1000,109 @@ mod tests {
     }
 
     #[test]
+    fn tall_damage_matches_fresh_pixels_and_jpeg_even_with_incomplete_hints() {
+        let rect = [5, 3, 240, 85];
+        let (ready, _rx) = std::sync::mpsc::channel();
+        for format in [PixelFormat::BGRX, PixelFormat::RGBX, PixelFormat::RGB, PixelFormat::BGR] {
+            for k in [2, 3, 4] {
+                let mut raw = synthetic_frame(257, 97, format, 11);
+                let slot = std::sync::Mutex::new(Some(Arc::new(PublishedFrame::new(raw.clone()))));
+                let read = || slot.lock().unwrap().clone().unwrap();
+                let publish = |r: &RawFrame, hint| {
+                    PublishedFrame::publish_buffer(
+                        &slot,
+                        [r.width, r.height],
+                        r.stride,
+                        format,
+                        r.data.as_slice().into(),
+                        hint,
+                        &ready,
+                    )
+                };
+                let cap = 240 / k;
+                read().encode(rect, cap, None).unwrap();
+                for (x, width, busy) in [(0, 2, false), (4, 7, true), (119, 1, false), (243, 14, true)] {
+                    let area = Damage::new(x, 0, width, raw.height).unwrap();
+                    let old = read();
+                    let ptr = old.raw().data.as_ptr();
+                    let before = raw.data.clone();
+                    let held = busy.then_some(old);
+                    for span in area.spans(raw.stride, usize::from(format.bits_per_pixel / 8)) {
+                        raw.data[span].iter_mut().for_each(|b| *b ^= 255);
+                    }
+                    publish(&raw, Some(area));
+                    let next = read();
+                    assert!(matches!(next.pixels.update, Some((_, Changes::Rect(r))) if r == area));
+                    assert_eq!(next.raw().data.as_ptr() == ptr, !busy);
+                    if let Some(held) = held {
+                        assert_eq!(held.raw().data, before);
+                    }
+                    assert_eq!(next.raw().data, raw.data);
+                    let got = next.encode(rect, cap, None).unwrap();
+                    let (fresh, scaled) = raw.encode_with_rows(rect, cap, None, None).unwrap();
+                    assert_eq!(got.jpeg, fresh.jpeg);
+                    assert_eq!(next.pixels.encoded.get().unwrap().scaled, scaled);
+                    publish(&raw, Some(area));
+                    assert!(Arc::ptr_eq(&read().pixels, &next.pixels));
+                }
+                // 提示漏掉行尾填充和大段像素，或超出边界，不能复用旧数据。
+                for hint in [Damage::new(4, 0, 1, 97), Damage::new(256, 0, 2, 97)] {
+                    raw.data[raw.stride - 1] ^= 1;
+                    for y in 1..97 {
+                        raw.data[y * raw.stride + 90] ^= 255;
+                    }
+                    publish(&raw, hint);
+                    assert!(read().pixels.update.is_none());
+                    assert_eq!(read().raw().data, raw.data);
+                    assert_eq!(
+                        read().encode(rect, cap, None).unwrap().jpeg,
+                        raw.encode(rect, cap, None).unwrap().jpeg
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release: compare actual publication and encoding of alternating narrow edits"]
+    fn rectangle_cost() {
+        let (w, h, cap) = (1920, 1080, 1280);
+        let a = synthetic_frame(w, h, PixelFormat::BGRX, 0);
+        let mut b = a.clone();
+        let area = Damage::new(901, 0, 12, h).unwrap();
+        for span in area.spans(a.stride, 4) {
+            b.data[span].fill(0);
+        }
+        let (ready, _rx) = std::sync::mpsc::channel();
+        let mut paths = [false, true].map(|_| {
+            let f = PublishedFrame::new(a.clone());
+            f.encode(a.full_rect(), cap, None).unwrap();
+            (std::sync::Mutex::new(Some(Arc::new(f))), false)
+        });
+        pixels::compare_cost("1080p 12px column", ["rows", "rectangle"], |reuse| {
+            let (slot, toggle) = &mut paths[reuse as usize];
+            *toggle = !*toggle;
+            let raw = if *toggle { &b } else { &a };
+            PublishedFrame::publish_buffer(
+                slot,
+                [w, h],
+                a.stride,
+                a.format,
+                raw.data.as_slice().into(),
+                reuse.then_some(area),
+                &ready,
+            );
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .encode(a.full_rect(), cap, None)
+                .unwrap()
+                .jpeg
+        });
+    }
+
+    #[test]
     fn scaled_local_changes_reuse_unchanged_output_rows_without_changing_jpeg() {
         let rect = [5, 3, 240, 85];
         let owner = Some(TargetBinding { pid: 42, start_time: 7 });
@@ -1071,6 +1199,7 @@ mod tests {
                     r.stride,
                     r.format,
                     r.data.as_slice().into(),
+                    None,
                     &ready,
                 )
             };
@@ -1153,6 +1282,7 @@ mod tests {
                             raw.stride,
                             raw.format,
                             raw.data.as_slice().into(),
+                            None,
                             &ready,
                         );
                     } else {

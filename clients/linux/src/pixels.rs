@@ -3,6 +3,8 @@
 //! and JPEG. Pure, so it is tested on any OS.
 
 #[cfg(target_os = "linux")]
+pub(crate) mod damage;
+#[cfg(target_os = "linux")]
 mod raw;
 #[cfg(target_os = "linux")]
 pub use raw::RawFrame;

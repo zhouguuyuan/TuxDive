@@ -113,14 +113,33 @@ pub(super) fn update<const C: usize>(
     [width, height]: [usize; 2],
     stride: usize,
     k: usize,
-    top: usize,
-    previous: Option<(&[u8], &[usize])>,
+    [left, top]: [usize; 2],
+    previous: Option<(&[u8], &super::damage::Changes)>,
 ) -> Vec<u8> {
     let (w, h) = (width / k, height / k);
     let Some((old, dirty)) = previous else {
         return reduce::<C>(data, width, height, stride, k);
     };
     let mut out = old.to_vec();
+    let dirty = match dirty {
+        super::damage::Changes::Rows(rows) => rows,
+        super::damage::Changes::Rect(area) => {
+            if let Some(b) = area.blocks([left, top, width, height], k) {
+                let start = (b.top * stride + b.left * C) * k;
+                let patch = reduce::<C>(
+                    &data[start..],
+                    (b.right - b.left) * k,
+                    (b.bottom - b.top) * k,
+                    stride,
+                    k,
+                );
+                for (range, row) in b.spans(w * 3, 3).zip(patch.chunks_exact((b.right - b.left) * 3)) {
+                    out[range].copy_from_slice(row);
+                }
+            }
+            return out;
+        }
+    };
     let mut next = top;
     for &source in dirty {
         if source < next {
