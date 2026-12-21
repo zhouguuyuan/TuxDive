@@ -57,6 +57,10 @@ def run(root):
         def GetExtents(self, coord):
             return (100, 100, 640, 480) if self.role == 23 else (100, 180, 640, 400)
 
+        @dbus.service.signal("org.a11y.atspi.Event.Object", signature="siiva{sv}")
+        def BoundsChanged(self, detail, first, second, bounds, properties):
+            pass
+
         @dbus.service.method("org.a11y.atspi.Document", in_signature="s", out_signature="s")
         def GetAttributeValue(self, key):
             # Chromium's AXPlatformNodeAuraLinux exposes URI, not DocURL.
@@ -75,15 +79,36 @@ def run(root):
     win.add(layout)
     win.show_all()
     win.get_window().focus(0)
-    GLib.timeout_add(40, lambda: win.queue_draw() or True)
+    repaint = GLib.timeout_add(40, lambda: win.queue_draw() or True)
     count = 0
+    snapshots, hits = [], []
 
     def message(ws, kind, data):
         nonlocal count
         req = json.loads(data.get_data())
-        if req["method"] == "Accessibility.getRootAXNode":
+        method = req["method"]
+        if method == "Accessibility.getRootAXNode":
             count += 1
+            if count == 1:
+                GLib.source_remove(repaint)
+            elif count == 11:
+                clip = {"x": 0, "y": 0, "width": 8, "height": 8}
+                ws.send_text(json.dumps({"method": "LayerTree.layerPainted", "params": {"layerId": "L", "clip": clip}}))
+        node = 7 if count < 13 else 8 if count < 16 else 9
+        if method == "LayerTree.enable" or (method == "Accessibility.getRootAXNode" and count == 13):
+            layers = [{"layerId": "L", "backendNodeId": node}]
+            ws.send_text(json.dumps({"method": "LayerTree.layerTreeDidChange", "params": {"layers": layers}}))
+        if method == "DOMSnapshot.captureSnapshot":
+            snapshots.append(count)
+            if count == 16:
+                nodes[2].BoundsChanged("", 0, 0, dbus.Struct((100, 180, 640, 400), signature="iiii"), {})
+                bus.flush()
+        if method == "DOM.getNodeForLocation":
+            assert req["params"] == {"x": 140, "y": 60}
+            hits.append(count)
         methods = {
+            "LayerTree.enable": {},
+            "DOM.getNodeForLocation": {"backendNodeId": node, "frameId": "ABC"},
             "Accessibility.enable": {},
             "Accessibility.getRootAXNode": {
                 "node": {
@@ -106,7 +131,7 @@ def run(root):
                 "documents": [
                     {
                         "frameId": 0,
-                        "nodes": {"backendNodeId": [1, 7], "nodeName": [0, 1]},
+                        "nodes": {"backendNodeId": [1, node], "nodeName": [0, 1]},
                         "layout": {"nodeIndex": [1], "bounds": [[40, 20, 200, 80]]},
                     }
                 ],
@@ -123,7 +148,18 @@ def run(root):
             },
             "DOM.getBoxModel": {"model": {"content": [40, 20, 240, 20, 240, 100, 40, 100]}},
         }
-        ws.send_text(json.dumps({"id": req["id"], "result": methods[req["method"]]}))
+        reply = json.dumps({"id": req["id"], "result": methods[method]})
+        if count == 8 and method == "Accessibility.getRootAXNode":
+            # Ensure the X server saw the repaint before returning the CDP sample.
+            def painted(clock):
+                clock.disconnect(handler)
+                win.get_display().sync()
+                ws.send_text(reply)
+
+            handler = win.get_frame_clock().connect("after-paint", painted)
+            win.queue_draw()
+        else:
+            ws.send_text(reply)
 
     sockets = []
 
@@ -167,11 +203,16 @@ def run(root):
         ) as proc:
             GLib.timeout_add(100, lambda: True if proc.poll() is None else Gtk.main_quit())
             Gtk.main()
-        assert nodes and proc.returncode == 0 and len(sockets) == 1 and count == 8, (
+        assert nodes and proc.returncode == 0 and len(sockets) == 1 and count == 18, (
             proc.returncode,
             len(sockets),
             count,
+            snapshots,
+            hits,
         )
+        assert snapshots == [1, 4, 7, 9, 13, 16, 17], (snapshots, hits)
+        assert hits == [2, 5, 8, 10, 11, 12, 14, 15, 16, 18], hits
+        print(f"{count} samples: {len(snapshots)} DOM snapshots, {len(hits)} live membership checks")
 
 
 if __name__ == "__main__":

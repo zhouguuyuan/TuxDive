@@ -83,6 +83,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reader", default=".venv/bin/tuxdive-canvas")
     parser.add_argument("--chromium", default="chromium")
+    parser.add_argument(
+        "--discovery", type=int, choices=(0, 1000), help="benchmark desktop discovery with N text spans"
+    )
     args = parser.parse_args()
     helpers = runpy.run_path(str(Path(__file__).with_name("bench_linux_cdp.py")))
     snap = Path.home() / "snap/chromium/common"
@@ -95,15 +98,21 @@ def main():
             'setInterval(()=>{x.fillStyle="#123456";x.fillRect(n++%20,2,8,8)},40);</script>'
         )
         wrapper = f'<body style="margin:0"><iframe style="display:block;border:3px solid" srcdoc="{html.escape(inner)}"></iframe>'
-        page.write_text(
+        body = (
             '<!doctype html><body style="margin:0;height:1800px"><canvas width="123" height="45" style="display:block;will-change:transform"></canvas>'
             f'<iframe style="display:block;border:2px solid" srcdoc="{html.escape(wrapper)}"></iframe><input type="password" value="private-fixture-value">'
             '<script>onload=()=>{scrollTo(0,10);c.style.background="linear-gradient(red,blue)";document.title="fixture-ready"};'
             'const c=document.querySelector("canvas"),x=c.getContext("2d");'
             "let tick=0;setInterval(()=>{c.style.background=`linear-gradient(red,blue ${tick%40+30}%)`;"
-            'x.fillStyle="#654321";x.fillRect(tick++%20,2,8,8)},40);</script>',
-            encoding="utf-8",
+            'x.fillStyle="#654321";x.fillRect(tick++%20,2,8,8)},40);</script>'
         )
+        if args.discovery is not None:
+            body = (
+                '<!doctype html><body style="margin:0"><canvas style="display:block;will-change:transform"></canvas>'
+                + "<span>item</span>" * args.discovery
+                + '<script>onload=()=>document.title="fixture-ready"</script>'
+            )
+        page.write_text(body, encoding="utf-8")
         profile = root / "profile"
         browser = subprocess.Popen(
             [
@@ -134,6 +143,32 @@ def main():
                     raise RuntimeError("fixture page did not open")
                 time.sleep(0.05)
             endpoint = target["webSocketDebuggerUrl"] + "\n"
+            if args.discovery is not None:
+                output = subprocess.check_output(
+                    [
+                        "cargo",
+                        "test",
+                        "--locked",
+                        "--release",
+                        "-j1",
+                        "--manifest-path",
+                        "clients/Cargo.toml",
+                        "-p",
+                        "freefall-linux",
+                        "--lib",
+                        "--",
+                        "--ignored",
+                        "--exact",
+                        "cdp::canvas::desktop::tests::chromium_discovery",
+                        "--nocapture",
+                    ],
+                    env=dict(os.environ, CANVAS_FIXTURE_PID=str(browser.pid)),
+                    input=endpoint,
+                    text=True,
+                )
+                assert "11 paired projections" in output, output
+                print(f"{args.discovery} spans: {output}")
+                return
             # A different PID must be rejected before sending the page path.
             denied = subprocess.run(
                 [args.reader, str(os.getpid())], input=endpoint, text=True, capture_output=True, timeout=6

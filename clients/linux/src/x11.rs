@@ -381,6 +381,7 @@ pub struct X11Capture {
     paint: RefCell<PaintTracker>,
     private_ok: bool,
     page: std::cell::OnceCell<Option<crate::cdp::DesktopPage>>,
+    page_dirty: std::cell::Cell<bool>,
     canvas_boxes: Vec<[u32; 5]>,
 }
 
@@ -410,6 +411,7 @@ impl X11Capture {
             paint: RefCell::new(PaintTracker::default()),
             private_ok,
             page: std::cell::OnceCell::new(),
+            page_dirty: std::cell::Cell::new(false),
             canvas_boxes: Vec::new(),
         })
     }
@@ -424,6 +426,10 @@ impl X11Capture {
         self.page.get_or_init(|| crate::cdp::DesktopPage::configured(target));
         let slot = self.page.get_mut()?;
         let page = slot.as_mut()?;
+        // An interrupted check must leave the next sample cold, including X errors.
+        if self.page_dirty.replace(true) {
+            page.invalidate();
+        }
         if self.x.local_pid(w.id) != Some(target.pid)
             || self.probe.start_time(target.pid) != Some(target.start_time)
             || self.x.conn.get_input_focus().ok()?.reply().ok()?.focus != w.id
@@ -432,7 +438,10 @@ impl X11Capture {
             return None;
         }
         match page.sample(w, region) {
-            Ok(sample) => sample,
+            Ok(sample) => {
+                self.page_dirty.set(sample.is_none());
+                sample
+            }
             Err(_) => {
                 *slot = None;
                 eprintln!(
@@ -492,6 +501,9 @@ impl X11Capture {
     fn pump(&self) -> Result<(), String> {
         self.x.conn.sync().map_err(e)?;
         while let Some(event) = self.x.conn.poll_for_event().map_err(e)? {
+            // This connection tracks Damage and structure for the target. Keep
+            // the signal through windows() until the next page sample consumes it.
+            self.page_dirty.set(true);
             let mut paint = self.paint.borrow_mut();
             match event {
                 Event::DamageNotify(d) => {

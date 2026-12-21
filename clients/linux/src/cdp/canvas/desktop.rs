@@ -1,13 +1,14 @@
 //! Optional geometry hints for a single, already-authorized X11 Private window.
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::privacy::{ProcessProbe, TargetBinding};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Observer, map_canvas, verified, viewport};
-use crate::atspi::{ObjRef, Source};
+use crate::atspi::{Changes, ObjRef, Source};
 use crate::atspi_dbus::DbusSource;
 use crate::pixels;
 use crate::proc::ProcProbe;
@@ -18,6 +19,93 @@ pub(crate) struct DesktopPage {
     page: String,
     bus: DbusSource,
     app: ObjRef,
+    discovery: Discovery,
+}
+
+// Only the discovery step can be reused. Never cache DOM text, pixels, a URL,
+// the viewport, the box or an authorization decision.
+struct Candidate {
+    root: u64,
+    node: u64,
+    since: Instant,
+}
+
+struct Discovery {
+    candidate: Option<Candidate>,
+    subscribed: bool,
+}
+
+impl Discovery {
+    fn start(obs: &mut Observer) -> Self {
+        // Static pages need not emit an initial tree. Never wait for a paint.
+        Self {
+            subscribed: obs.call("LayerTree.enable", json!({})).is_ok(),
+            candidate: None,
+        }
+    }
+
+    fn events(&mut self, obs: &mut Observer) -> bool {
+        // A repaint is not a tree replacement. Pixel work still uses the new JPEG.
+        obs.paint_events.clear();
+        let replaced = obs.layer_event.take().is_some();
+        if replaced {
+            self.candidate = None;
+        }
+        replaced
+    }
+
+    fn project(&mut self, obs: &mut Observer, page: &str, root: u64) -> Result<Option<Value>, String> {
+        self.events(obs);
+        if let Some(candidate) = self.candidate.take()
+            && candidate.root == root
+            && candidate.since.elapsed() < Duration::from_secs(2)
+            && let Some(out) = reproject(obs, page, candidate.node)?
+            && !self.events(obs)
+        {
+            self.candidate = Some(candidate);
+            return Ok(Some(out));
+        }
+
+        let since = Instant::now();
+        let dom = obs.call("DOMSnapshot.captureSnapshot", json!({"computedStyles":[]}))?;
+        if dom["documents"][0]["nodes"]["backendNodeId"][0].as_u64() != Some(root) {
+            return Ok(None);
+        }
+        let (mut out, _) = map_canvas(&dom, None, &[])?;
+        if out["documents"][0]["frameId"] != page {
+            return Ok(None);
+        }
+        viewport::project(obs, &mut out)?;
+        // An iframe needs its whole owner chain; a single hit cannot verify it.
+        if !self.events(obs)
+            && self.subscribed
+            && out["documents"].as_array().is_some_and(|docs| docs.len() == 1)
+            && let Some([canvas]) = out["canvases"].as_array().map(Vec::as_slice)
+            && canvas["viewportXYWH"].is_array()
+            && let Some(node) = canvas["backendNodeId"].as_u64()
+        {
+            self.candidate = Some(Candidate { root, node, since });
+        }
+        Ok(Some(out))
+    }
+}
+
+fn reproject(obs: &mut Observer, page: &str, node: u64) -> Result<Option<Value>, String> {
+    let mut out = json!({"documents":[{}],"canvases":[{"backendNodeId":node,"documentIndex":0}]});
+    viewport::project(obs, &mut out)?;
+    let Ok([x, y, w, h]) = <[f64; 4]>::deserialize(&out["canvases"][0]["viewportXYWH"]) else {
+        return Ok(None);
+    };
+    // A node can move, be replaced, become covered or move to another frame.
+    // The hit only validates membership. Never substitute the hit node as a new canvas.
+    let point = json!({"x":(x + w / 2.) as i32, "y":(y + h / 2.) as i32});
+    let Ok(hit) = obs.call("DOM.getNodeForLocation", point) else {
+        return Ok(None);
+    };
+    if hit["frameId"] != page || hit["backendNodeId"].as_u64() != Some(node) {
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 #[derive(PartialEq)]
@@ -62,6 +150,7 @@ impl DesktopPage {
             let mut observer = verified(target.pid, url, Duration::from_millis(150)).ok()?;
             observer.call("Accessibility.enable", json!({})).ok()?;
             Some(Self {
+                discovery: Discovery::start(&mut observer),
                 observer,
                 page: url.rsplit('/').next()?.to_owned(),
                 bus,
@@ -77,6 +166,10 @@ impl DesktopPage {
         session
     }
 
+    pub(crate) fn invalidate(&mut self) {
+        self.discovery.candidate = None;
+    }
+
     pub(crate) fn sample(&mut self, win: &X11Window, region: [f64; 4]) -> Result<Option<PageSample>, String> {
         let Some((document, content, url)) = self.bus.web_document(&self.app, win.rect) else {
             return Ok(None);
@@ -89,18 +182,14 @@ impl DesktopPage {
         let Some(window) = same_window(&browser, win.rect, content) else {
             return Ok(None);
         };
-        // No LayerTree wait, paint diagnostics or DOM text on the frame path.
-        let dom = self
-            .observer
-            .call("DOMSnapshot.captureSnapshot", json!({"computedStyles":[]}))?;
-        if dom["documents"][0]["nodes"]["backendNodeId"][0].as_u64() != Some(root) {
-            return Ok(None);
+        // Clear pending signals before reading. Events during the read belong to
+        // the next sample. A missing or disconnected watch always reports Full.
+        if self.bus.changes(&self.app.bus) != Changes::Clean {
+            self.invalidate();
         }
-        let (mut out, _) = map_canvas(&dom, None, &[])?;
-        if out["documents"][0]["frameId"] != self.page {
+        let Some(mut out) = self.discovery.project(&mut self.observer, &self.page, root)? else {
             return Ok(None);
-        }
-        viewport::project(&mut self.observer, &mut out)?;
+        };
         let Some(boxes) = jpeg_boxes(&out, content, region, pixels::frame_width()) else {
             return Ok(None);
         };
@@ -163,7 +252,7 @@ fn jpeg_boxes(out: &Value, content: [i32; 4], region: [f64; 4], max_w: u32) -> O
     }
     let mut boxes = Vec::new();
     for c in out["canvases"].as_array()?.iter().take(16) {
-        let Ok([a, b, cw, ch]) = serde_json::from_value::<[f64; 4]>(c["viewportXYWH"].clone()) else {
+        let Ok([a, b, cw, ch]) = <[f64; 4]>::deserialize(&c["viewportXYWH"]) else {
             continue;
         };
         let l = ((dx + a * w / width) / k).ceil();
@@ -192,6 +281,57 @@ fn jpeg_boxes(out: &Value, content: [i32; 4], region: [f64; 4], max_w: u32) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "run via scripts/check_linux_canvas.py --discovery 1000"]
+    fn chromium_discovery() {
+        let pid = std::env::var("CANVAS_FIXTURE_PID").unwrap().parse().unwrap();
+        let mut url = String::new();
+        std::io::stdin().take(513).read_to_string(&mut url).unwrap();
+        let mut obs = verified(pid, url.trim_end(), Duration::from_millis(150)).unwrap();
+        let page = url.trim_end().rsplit('/').next().unwrap();
+        obs.call("Accessibility.enable", json!({})).unwrap();
+        let mut discovery = Discovery::start(&mut obs);
+        assert!(discovery.subscribed);
+        let ax = obs.call("Accessibility.getRootAXNode", json!({})).unwrap();
+        let root = ax["node"]["backendDOMNodeId"].as_u64().unwrap();
+        assert!(ax["node"]["frameId"] == page);
+        let initial = discovery.project(&mut obs, page, root).unwrap().unwrap();
+        let id = initial["canvases"][0]["backendNodeId"].as_u64().unwrap();
+        let mut times = [vec![], vec![]];
+        let mut hits = 0;
+        // Chromium can replace layers even on a static page. Include every
+        // rediscovery in the event-driven timings; count actual hits separately.
+        for pair in 0..11 {
+            for mode in [pair % 2, 1 - pair % 2] {
+                if mode == 0 {
+                    discovery.candidate = None;
+                }
+                let start = Instant::now();
+                let projected = discovery.project(&mut obs, page, root).unwrap().unwrap();
+                times[mode].push(start.elapsed());
+                let canvas = &projected["canvases"][0];
+                assert_eq!(canvas["backendNodeId"], id);
+                assert_eq!(canvas["viewportXYWH"], json!([0., 0., 300., 150.]));
+                if canvas.get("documentXYWH").is_none() {
+                    assert_eq!(mode, 1);
+                    hits += 1;
+                }
+            }
+        }
+        assert!(hits >= 7, "only {hits} verified hits in 11 pairs");
+        // Check the age and root gates outside the timed pairs, with a real socket.
+        discovery.candidate.as_mut().unwrap().since -= Duration::from_secs(2);
+        let expired = discovery.project(&mut obs, page, root).unwrap().unwrap();
+        assert!(expired["canvases"][0]["documentXYWH"].is_array());
+        assert!(discovery.project(&mut obs, page, root + 1).unwrap().is_none());
+        assert!(discovery.candidate.is_none());
+        let [full, event] = times.map(|mut samples| {
+            samples.sort_unstable();
+            samples[samples.len() / 2].as_secs_f64() * 1000.
+        });
+        println!("11 paired projections, median ms: full {full:.3}, event-driven {event:.3}, verified hits {hits}/11");
+    }
 
     #[test]
     fn requires_selected_focused_root_and_same_native_window() {

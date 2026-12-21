@@ -170,8 +170,21 @@ fn canvas_window_binding() {
         let row = i as u32 / canvas.width;
         assert_eq!(is_red(pixel), (x..x + w).contains(&col) && (y..y + h).contains(&row));
     }
-    // Background tab, scroll during capture, different URI, stable again.
-    for boxes in [vec![], vec![], vec![], expected] {
+    // Background tab, scroll during capture, different URI, recovery. Then
+    // XDamage, repaint only, new layer owner, silent replacement mid-read,
+    // and AT-SPI invalidation. A stale node must never reach the next frame.
+    let with_node = |id| vec![[id, x, y, w, h]];
+    for boxes in [
+        vec![],
+        vec![],
+        vec![],
+        expected.clone(),
+        expected.clone(),
+        expected,
+        with_node(8),
+        vec![],
+        with_node(9),
+    ] {
         let frame = cap.grab(1, &plan).unwrap();
         assert_eq!(frame.owner, Some(target));
         assert_eq!(cap.take_canvas_boxes(), boxes);
