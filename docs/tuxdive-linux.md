@@ -405,7 +405,34 @@ The reader accepts only `ws://127.0.0.1:PORT/devtools/page/ID`. It checks the es
 - `layers` contains compositor geometry, parent IDs and paint counters. `painted` contains only `LayerTree.layerPainted` clips whose layer has an exact Canvas owner; each clip is in that layer's local coordinates, with the matching `documentIndex` and `backendNodeId`. It is an incremental hint, not a complete scene description.
 - `layerStatus: available` means a tree arrived, not that every canvas has a layer. `not-composited` means Chromium reported no tree; `no-event` means none arrived during the bounded read. Neither displaces pixel/OCR observation.
 
-Run `.venv/bin/python -I scripts/check_linux_canvas.py` with sandboxed Chromium installed. It launches a temporary profile and checks two equal-sized canvases at identical document-local coordinates, separated by a canvas-free iframe. It also checks PID rejection and that a synthetic password value and page URL stay out of the output.
+#### Persistent observations and local vision
+
+For a persistent connection, write the endpoint once and then one blank line per additional sample. Read one JSON line per request. Close stdin to stop. For example, to take three samples:
+
+```bash
+printf '%s\n\n\n' "$PAGE_WS_URL" | .venv/bin/tuxdive-canvas "$BROWSER_PID" --stream
+```
+
+The reader enables `LayerTree` once. On each request it processes queued events and refreshes DOM ownership; it does not poll or capture frames while idle. A disconnected target requires a new explicit connection. Each reply includes the current tree; after the first, `layerDelta.changed` lists new or changed layer IDs (including owner changes) and `removed` lists vanished IDs. Up to 256 paint events are buffered between samples. Clips are consumed once and discarded on owner changes. Neither an empty delta nor missing clips prove that pixels stayed the same. This follows the replacement-tree semantics of [DevTools' LayerTreeModel](https://github.com/ChromeDevTools/devtools-frontend/blob/main/front_end/panels/layers/LayerTreeModel.ts) without importing its UI or attaching to other targets.
+
+`viewportCSS` reports the visual viewport's page offset and CSS dimensions. `viewportXYWH` is the Canvas content box in that viewport, clipped through its iframe owners and the viewport. It uses Chromium's [root-viewport quads](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/core/inspector/inspector_highlight.cc) and [layout metrics](https://github.com/ChromeDevTools/devtools-protocol/blob/master/pdl/domains/Page.pdl), not `documentXYWH`: at 2× device scale Chromium returned 246×90 document units for a 123×45 CSS canvas. Projection checks at most 16 canvases and 32 distinct boxes. Missing owners, non-axis-aligned quads, pinch zoom, changed viewport metrics or offscreen content can leave a canvas without a projection. Boxes do not establish visibility through overlays or CSS masks.
+
+For an **already authorized, matching JPEG**, provide the web content rectangle in final JPEG pixels, excluding tabs, toolbars and scrollbars. For example, if that rectangle begins at (20, 60) and measures 1200×600 pixels:
+
+```bash
+printf '%s\n' "$PAGE_WS_URL" | .venv/bin/tuxdive-canvas "$BROWSER_PID" | \
+  TUXDIVE_VISUAL=ocr .venv/bin/python -I -m freefall.capture.canvas --viewport 20 60 1200 600 frame.jpg
+```
+
+For replay, pass one matching JSON line per JPEG in order, with the same placement, or call `CanvasVision().observe(frame, snapshot, viewport_xywh)` on **one retained instance per page** and supply the current placement each time. The caller must verify the selected tab, timing and content origin. Aspect and bounds checks cannot distinguish a different tab or a shifted window of the same size. The normal desktop capture has no verified page-to-window binding, so it never guesses this placement. Unlike [Playwright's screenshot path](https://github.com/microsoft/playwright/blob/main/packages/playwright-core/src/server/chromium/crPage.ts), this uses measured JPEG-to-viewport ratios, not a new capture or inferred device scale.
+
+The output contains estimates in full JPEG pixel coordinates. Each call decodes once and analyzes up to four crops totaling at most one frame of pixels. Identical grayscale crops reuse regions and successful OCR even when other pixels changed. `TUXDIVE_VISUAL=regions` omits text; `ocr` sends only the crop to local Tesseract and prints **untrusted, potentially sensitive screen text** to stdout. Do not log it. An unavailable projection never triggers full-frame OCR. Omit `--stream` for the original single read; omit the Python stage for geometry only.
+
+Run `.venv/bin/python -I scripts/check_linux_canvas.py` with sandboxed Chromium installed. It checks PID rejection, privacy projection, two equal-sized canvases at identical document-local coordinates, nested iframe borders, scrolling, 2× scale, connection reuse and motion in matched **synthetic** JPEGs. On December 21, 2026, seven paired release-build reads of this isolated page took a median **56.16 ms one-shot vs 4.63 ms warm**. The one-shot time includes process startup, connection, subscription and the initial event drain. Both include DOM and box queries; neither includes capture, OCR or model time.
+
+A separate synthetic test alternated motion **outside** a stationary 240×100 button crop on 640×360 JPEGs (`tests/test_visual.py` fixture, English Tesseract, seven samples per path after warm-up). Median times including JPEG decode were **125.90 ms** for full-frame OCR, **106.87 ms** for fresh crop OCR and **0.84 ms** for exact crop reuse. Both OCR paths found `PLAY`; only full-frame OCR saw the external `SCORE`. These paths cover different areas; reuse does not apply to changed crop pixels.
+
+#### Paint diagnostics
 
 Paint diagnostics are off by default. Set the variable on the reader, not on `printf`:
 

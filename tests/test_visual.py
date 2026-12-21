@@ -7,6 +7,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from freefall.brain.prompt import build_context
+from freefall.capture.canvas import CanvasVision
 from freefall.capture.visual import VisualObserver, visual_lines
 from freefall.types import Frame
 
@@ -91,6 +92,63 @@ def test_ocr_reads_canvas_text_with_boxes(monkeypatch):
     words = {w["text"]: w["xywh"] for w in data["words"]}
     assert "PLAY" in words and "SCORE" in words, words
     assert overlaps(words["PLAY"], [220, 150, 200, 60])
+
+
+def snapshot():
+    return {
+        "viewportCSS": {"width": 300, "height": 150},
+        "canvases": [
+            {
+                "frameId": "child",
+                "documentIndex": 2,
+                "backendNodeId": 7,
+                "viewportXYWH": [90, 45, 120, 50],
+                "documentXYWH": [0, 0, 240, 100],
+            }
+        ],
+    }
+
+
+def test_canvas_vision_requires_matched_geometry_and_does_not_reuse_stale_crops(monkeypatch):
+    monkeypatch.setenv("TUXDIVE_VISUAL", "regions")
+    vision, frame, tree = CanvasVision(), canvas(), snapshot()
+    viewport = (20, 40, 600, 300)
+    first = vision.observe(frame, tree, viewport)[0]
+    assert first["xywh"] == [200, 130, 240, 100] and first["regions"]
+    assert "changes" not in first
+    assert vision.observe(frame, tree, viewport)[0]["changes"] == []
+    for bad in ((20, 40, 600, 290), (50, 40, 600, 300), (-1, 40, 600, 300)):
+        assert vision.observe(frame, tree, bad) == []
+    assert "changes" not in vision.observe(frame, tree, viewport)[0]
+    tree["canvases"][0]["frameId"] = "other"
+    assert "changes" not in vision.observe(frame, tree, viewport)[0]
+    frame.meta["hold_generation"] = 1
+    assert "changes" not in vision.observe(frame, tree, viewport)[0]
+    tree["canvases"][0]["viewportXYWH"] = [200, 0, 120, 50]
+    assert vision.observe(frame, tree, viewport) == []
+    del tree["canvases"][0]["viewportXYWH"]
+    assert vision.observe(frame, tree, viewport) == []
+    assert vision.observe(frame, {}, viewport) == []
+    monkeypatch.setenv("TUXDIVE_VISUAL", "off")
+    assert vision.observe(frame, snapshot(), viewport) == []
+
+
+@pytest.mark.skipif(not shutil.which("tesseract") or not FONT.exists(), reason="needs tesseract and DejaVu fonts")
+def test_canvas_ocr_is_local_translated_and_reused_for_motion_outside(monkeypatch):
+    monkeypatch.setenv("TUXDIVE_VISUAL", "ocr")
+    monkeypatch.setenv("TUXDIVE_OCR_LANG", "eng")
+    monkeypatch.setenv("TUXDIVE_OCR_TIMEOUT", "10")
+    vision, tree, viewport = CanvasVision(), snapshot(), (20, 40, 600, 300)
+    first = vision.observe(canvas(), tree, viewport)[0]
+    words = {w["text"]: w["xywh"] for w in first["words"]}
+    assert "PLAY" in words and "SCORE" not in words, words
+    assert overlaps(words["PLAY"], [220, 150, 200, 60])
+    monkeypatch.setenv("PATH", "/nonexistent")
+    again = vision.observe(canvas(moved=40), tree, viewport)[0]
+    assert again == {**first, "changes": []}
+    changed = vision.observe(canvas(label="NEW"), tree, viewport)[0]
+    assert changed["ocr"] == "not-installed" and changed["changes"]
+    assert all(200 <= x < x + w <= 440 and 130 <= y < y + h <= 230 for x, y, w, h in changed["changes"])
 
 
 def test_prompt_lists_visual_structure_as_untrusted_and_in_the_model_space():

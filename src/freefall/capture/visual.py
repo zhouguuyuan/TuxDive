@@ -106,7 +106,7 @@ def _ocr(gray: Image.Image, lang: str) -> dict:
     return {"ocr": "tesseract", "words": _words(result.stdout.decode(errors="replace"), gray.size)}
 
 
-def _extract(frame: Frame, lang: str | None, previous: Image.Image | None):
+def _decode(frame: Frame, *, draft: bool) -> Image.Image | None:
     size = (frame.width, frame.height)
     if min(size) < 8 or frame.width * frame.height > 8_388_608:
         return None
@@ -114,11 +114,21 @@ def _extract(frame: Frame, lang: str | None, previous: Image.Image | None):
         with Image.open(io.BytesIO(frame.jpeg), formats=["JPEG"]) as image:
             if image.size != size:
                 return None
-            if not lang:
+            if draft:
                 image.draft("L", (288, 162))
-            gray = image.convert("L")
+            return image.convert("L")
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
+
+
+def _extract(frame: Frame, lang: str | None, previous: Image.Image | None):
+    gray = _decode(frame, draft=not lang)
+    if gray is None:
+        return None
+    return _analyze(gray, (frame.width, frame.height), lang, previous)
+
+
+def _analyze(gray: Image.Image, size: tuple[int, int], lang: str | None, previous: Image.Image | None):
     scale = min(1, 288 / max(size))
     small = gray.resize((max(1, round(size[0] * scale)), max(1, round(size[1] * scale))), Image.Resampling.BILINEAR)
     edges = small.filter(ImageFilter.FIND_EDGES)

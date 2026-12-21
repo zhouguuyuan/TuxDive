@@ -7,9 +7,76 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
+import statistics
 import subprocess
+import sys
 import tempfile
 import time
+
+
+def check_stream(command, endpoint, reference, root):
+    from PIL import Image, ImageDraw
+
+    cold, warm = [], []
+    observations: list[str] = []
+    with subprocess.Popen([*command, "--stream"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        assert proc.stdin and proc.stdout
+        try:
+            for i in range(8):
+                start = time.perf_counter()
+                proc.stdin.write(endpoint if not i else "\n")
+                proc.stdin.flush()
+                assert select.select([proc.stdout], [], [], 6)[0], "stream timed out"
+                line = proc.stdout.readline()
+                elapsed = time.perf_counter() - start
+                observations.append(line)
+                sample = json.loads(line)
+                assert "private-fixture-value" not in line and "file://" not in line
+                assert sample["viewportCSS"] == reference["viewportCSS"]
+                assert sample["canvases"] == reference["canvases"]
+                if not i:
+                    assert "layerDelta" not in sample
+                    continue
+                assert set(sample["layerDelta"]) == {"changed", "removed"}
+                warm.append(elapsed)
+                start = time.perf_counter()
+                single = subprocess.check_output(command, input=endpoint, text=True, timeout=6)
+                cold.append(time.perf_counter() - start)
+                assert json.loads(single)["canvases"] == sample["canvases"]
+            proc.stdin.close()
+            assert proc.wait(timeout=3) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    print(
+        f"7 paired reads, median ms: one-shot {statistics.median(cold) * 1000:.2f}, warm {statistics.median(warm) * 1000:.2f}"
+    )
+
+    # No browser screenshots: synthesize matching JPEGs at 2x with an explicit content origin.
+    view = reference["viewportCSS"]
+    w, h = int(view["width"] * 2), int(view["height"] * 2)
+    paths = []
+    for i in range(2):
+        image = Image.new("RGB", (w + 50, h + 90), "black")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((60, 80, 90, 105), fill="white")
+        draw.rectangle((50 + i * 80, 160, 90 + i * 80, 190), fill="white")
+        path = root / f"frame-{i}.jpg"
+        image.save(path, quality=90)
+        paths.append(path)
+    output = subprocess.check_output(
+        [sys.executable, "-I", "-m", "freefall.capture.canvas", "--viewport", "20", "60", str(w), str(h), *paths],
+        input="".join(observations[-2:]),
+        text=True,
+        timeout=6,
+        env={**os.environ, "TUXDIVE_VISUAL": "regions"},
+    )
+    before, after = map(json.loads, output.splitlines())
+    assert [c["xywh"] for c in before] == [[20, 60, 246, 70], [30, 140, 246, 90]], before
+    assert all(c["regions"] for c in before)
+    assert not after[0]["changes"] and after[1]["changes"], after
+    print("Matched JPEG crops:", [c["xywh"] for c in after], "motion only in the nested canvas")
 
 
 def main():
@@ -27,11 +94,11 @@ def main():
             '<script>const c=document.querySelector("canvas"),x=c.getContext("2d");let n=0;'
             'setInterval(()=>{x.fillStyle="#123456";x.fillRect(n++%20,2,8,8)},40);</script>'
         )
-        wrapper = f'<iframe srcdoc="{html.escape(inner)}"></iframe>'
+        wrapper = f'<body style="margin:0"><iframe style="display:block;border:3px solid" srcdoc="{html.escape(inner)}"></iframe>'
         page.write_text(
-            '<!doctype html><body style="margin:0"><canvas width="123" height="45" style="display:block;will-change:transform"></canvas>'
-            f'<iframe srcdoc="{html.escape(wrapper)}"></iframe><input type="password" value="private-fixture-value">'
-            '<script>onload=()=>{c.style.background="linear-gradient(red,blue)";document.title="fixture-ready"};'
+            '<!doctype html><body style="margin:0;height:1800px"><canvas width="123" height="45" style="display:block;will-change:transform"></canvas>'
+            f'<iframe style="display:block;border:2px solid" srcdoc="{html.escape(wrapper)}"></iframe><input type="password" value="private-fixture-value">'
+            '<script>onload=()=>{scrollTo(0,10);c.style.background="linear-gradient(red,blue)";document.title="fixture-ready"};'
             'const c=document.querySelector("canvas"),x=c.getContext("2d");'
             "let tick=0;setInterval(()=>{c.style.background=`linear-gradient(red,blue ${tick%40+30}%)`;"
             'x.fillStyle="#654321";x.fillRect(tick++%20,2,8,8)},40);</script>',
@@ -43,6 +110,7 @@ def main():
                 args.chromium,
                 "--headless",
                 "--disable-gpu",
+                "--force-device-scale-factor=2",
                 "--no-first-run",
                 "--disable-background-networking",
                 "--disable-component-update",
@@ -79,13 +147,17 @@ def main():
             canvases = result["canvases"]
             assert len(canvases) == 2, canvases
             main_canvas, nested = canvases
+            assert result["viewportCSS"]["pageY"] == 10, result["viewportCSS"]
+            assert main_canvas.get("viewportXYWH") == [0, 0, 123, 35], main_canvas
+            assert nested.get("viewportXYWH") == [5, 40, 123, 45], nested
             child = frames[nested["documentIndex"]]
             parent = frames[child["parentDocumentIndex"]]
             assert parent["parentDocumentIndex"] == main_canvas["documentIndex"] == 0
             assert child["ownerBackendNodeId"] != parent["ownerBackendNodeId"]
             for canvas in canvases:
                 assert canvas["frameId"] == frames[canvas["documentIndex"]]["frameId"]
-                assert canvas["documentXYWH"] == [0, 0, 123, 45], canvas
+                # DOMSnapshot bounds in this Chromium build include the 2x device scale.
+                assert canvas["documentXYWH"] == [0, 0, 246, 90], canvas
             assert result["layerStatus"] == "available" and all(c["layerIds"] for c in canvases), canvases
             assert isinstance(result["painted"], list)
             assert set(main_canvas["layerIds"]).isdisjoint(nested["layerIds"])
@@ -115,6 +187,7 @@ def main():
                 print("paint command summaries:", summaries, "failed stages:", [f["stage"] for f in failures])
             else:
                 assert "paintCommands" not in result and "paintCommandFailures" not in result
+                check_stream([args.reader, str(browser.pid)], endpoint, result, root)
         finally:
             browser.terminate()
             try:

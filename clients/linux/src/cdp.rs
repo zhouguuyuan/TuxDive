@@ -16,7 +16,7 @@ use tungstenite::{Message, WebSocket, client};
 #[cfg(target_os = "linux")]
 mod canvas;
 #[cfg(target_os = "linux")]
-pub use canvas::read_page;
+pub use canvas::{CanvasSession, read_page};
 
 /// Reject remote debugging endpoints that could cross a user or host boundary.
 pub fn loopback_ws(url: &str) -> Result<(), String> {
@@ -99,8 +99,26 @@ impl Observer {
                     match msg["method"].as_str() {
                         Some("LayerTree.layerTreeDidChange") => {
                             // Each notification replaces the entire tree, including when compositing stops.
-                            self.layer_event =
-                                Some(msg.pointer_mut("/params/layers").map(Value::take).unwrap_or_default());
+                            let next = msg.pointer_mut("/params/layers").map(Value::take).unwrap_or_default();
+                            // An ID may disappear or acquire a new owner between samples.
+                            if !self.paint_events.is_empty() {
+                                let owners = |tree: &Value| -> HashMap<String, u64> {
+                                    tree.as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|l| {
+                                            Some((l["layerId"].as_str()?.to_owned(), l["backendNodeId"].as_u64()?))
+                                        })
+                                        .collect()
+                                };
+                                let before = self.layer_event.as_ref().map(owners).unwrap_or_default();
+                                let after = owners(&next);
+                                self.paint_events.retain(|p| {
+                                    let id = p["layerId"].as_str().unwrap();
+                                    before.contains_key(id) && before.get(id) == after.get(id)
+                                });
+                            }
+                            self.layer_event = Some(next);
                             if reply.is_none() {
                                 break;
                             }

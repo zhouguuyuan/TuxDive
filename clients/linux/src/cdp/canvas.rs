@@ -59,38 +59,86 @@ fn check_peer(pid: u32, port: u16, local: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Bind before sending even the page WebSocket path. Never follow redirects.
 pub fn read_page(pid: u32, url: &str) -> Result<Value, String> {
-    let addr = page_address(url)?;
-    let start = ProcProbe.start_time(pid).ok_or("browser PID is unavailable")?;
-    let timeout = Duration::from_secs(2);
-    let stream = TcpStream::connect_timeout(&addr.into(), timeout).map_err(|e| format!("CDP connect: {e}"))?;
-    let local = stream.local_addr().map_err(|e| e.to_string())?;
-    check_peer(pid, addr.port(), local.port())?;
-    if ProcProbe.start_time(pid) != Some(start) {
-        return Err("browser PID changed".into());
-    }
-    Observer::handshake(url, stream, timeout)?.canvas_layers()
+    CanvasSession::connect(pid, url)?.observe()
 }
 
-impl Observer {
-    /// One shot: closing this connection also unsubscribes from compositor events.
-    pub fn canvas_layers(mut self) -> Result<Value, String> {
-        self.call("LayerTree.enable", json!({}))?;
-        if self.layer_event.is_none() {
-            self.receive(None, Instant::now() + self.timeout.min(Duration::from_millis(250)))?;
+/// One verified socket, one selected target. Never reconnect or change targets implicitly.
+pub struct CanvasSession {
+    observer: Observer,
+    previous: Option<Vec<Layer>>,
+    diagnostics: bool,
+}
+
+impl CanvasSession {
+    /// Bind before sending even the page WebSocket path. Never follow redirects.
+    pub fn connect(pid: u32, url: &str) -> Result<Self, String> {
+        let addr = page_address(url)?;
+        let start = ProcProbe.start_time(pid).ok_or("browser PID is unavailable")?;
+        let timeout = Duration::from_secs(2);
+        let stream = TcpStream::connect_timeout(&addr.into(), timeout).map_err(|e| format!("CDP connect: {e}"))?;
+        let local = stream.local_addr().map_err(|e| e.to_string())?;
+        check_peer(pid, addr.port(), local.port())?;
+        if ProcProbe.start_time(pid) != Some(start) {
+            return Err("browser PID changed".into());
         }
-        let dom = self.call("DOMSnapshot.captureSnapshot", json!({"computedStyles": []}))?;
-        // Give compositor notifications a short bounded drain window. This does
-        // not mutate the page or request a redraw; it only collects events already emitted.
-        self.receive(None, Instant::now() + Duration::from_millis(80))?;
-        let mut output = map_canvas(&dom, self.layer_event.take(), &self.paint_events)?;
-        if std::env::var("TUXDIVE_CDP_PAINT_COMMANDS").as_deref() == Ok("1") {
-            self.add_paint_commands(&mut output);
+        let mut observer = Observer::handshake(url, stream, timeout)?;
+        observer.call("LayerTree.enable", json!({}))?;
+        if observer.layer_event.is_none() {
+            observer.receive(None, Instant::now() + Duration::from_millis(250))?;
+        }
+        Ok(Self {
+            observer,
+            previous: None,
+            diagnostics: std::env::var("TUXDIVE_CDP_PAINT_COMMANDS").as_deref() == Ok("1"),
+        })
+    }
+
+    pub fn observe(&mut self) -> Result<Value, String> {
+        let obs = &mut self.observer;
+        // A fresh reply is also a barrier for queued LayerTree events. DOM ownership
+        // can change without any compositor event, so never reuse a DOM snapshot.
+        let dom = obs.call("DOMSnapshot.captureSnapshot", json!({"computedStyles": []}))?;
+        if self.previous.is_none() {
+            obs.receive(None, Instant::now() + Duration::from_millis(80))?;
+        }
+        let (mut output, layers) = map_canvas(&dom, obs.layer_event.as_ref(), &obs.paint_events)?;
+        obs.paint_events.clear();
+        viewport::project(obs, &mut output)?;
+        if let Some(last) = self.previous.as_ref() {
+            output["layerDelta"] = layer_delta(last, &layers);
+        }
+        self.previous = Some(layers);
+        if self.diagnostics {
+            obs.add_paint_commands(&mut output);
+            // A failed release must stop snapshot creation for the entire connection.
+            self.diagnostics = !output["paintCommandFailures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["stage"] == "release");
         }
         Ok(output)
     }
+}
 
+mod viewport;
+
+fn layer_delta(last: &[Layer], current: &[Layer]) -> Value {
+    let mut old: HashMap<_, _> = last.iter().map(|l| (l.layer_id.as_str(), l)).collect();
+    let mut changed = Vec::new();
+    for layer in current {
+        let id = layer.layer_id.as_str();
+        if old.remove(id) != Some(layer) {
+            changed.push(id);
+        }
+    }
+    let mut removed = old.into_keys().collect::<Vec<_>>();
+    removed.sort_unstable();
+    json!({"changed":changed, "removed":removed})
+}
+
+impl Observer {
     fn add_paint_commands(&mut self, output: &mut Value) {
         let mut summaries = Vec::new();
         let mut failures = Vec::new();
@@ -190,7 +238,7 @@ fn safe_command_counts(log: &[Value]) -> Value {
 
 // Project only compositor geometry and counters. In particular, never serialize
 // the DOM string table, attributes, text, input values or layer debug labels.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Layer {
     layer_id: String,
@@ -210,13 +258,13 @@ struct Layer {
     invisible: bool,
 }
 
-fn map_canvas(dom: &Value, event: Option<Value>, painted: &[Value]) -> Result<Value, String> {
+fn map_canvas(dom: &Value, event: Option<&Value>, painted: &[Value]) -> Result<(Value, Vec<Layer>), String> {
     let (status, layers): (_, Vec<Layer>) = match event {
         None => ("no-event", vec![]),
         Some(Value::Null) => ("not-composited", vec![]),
         Some(value) => (
             "available",
-            serde_json::from_value(value).map_err(|_| "invalid CDP layer tree")?,
+            Vec::deserialize(value).map_err(|_| "invalid CDP layer tree")?,
         ),
     };
     let mut by_node = HashMap::<u64, Vec<&str>>::new();
@@ -323,7 +371,10 @@ fn map_canvas(dom: &Value, event: Option<Value>, painted: &[Value]) -> Result<Va
             Some(json!({"layerId": layer_id, "backendNodeId": backend, "documentIndex": document_index, "clip": rect}))
         })
         .collect::<Vec<_>>();
-    Ok(json!({"layerStatus":status, "documents":frames, "canvases":canvases, "layers":layers, "painted":painted}))
+    Ok((
+        json!({"layerStatus":status, "documents":frames, "canvases":canvases, "layers":layers, "painted":painted}),
+        layers,
+    ))
 }
 
 #[cfg(test)]
@@ -350,9 +401,9 @@ mod tests {
     fn preserves_subframe_identity_and_matches_only_exact_owners() {
         let mut child = layer("3", 11);
         child["parentLayerId"] = json!("2");
-        let out = map_canvas(
+        let (out, _) = map_canvas(
             &dom(),
-            Some(json!([layer("1", 12), layer("2", 11), child])),
+            Some(&json!([layer("1", 12), layer("2", 11), child])),
             &[
                 json!({"layerId":"2","clip":{"x":1.0,"y":2.0,"width":3.0,"height":4.0}}),
                 json!({"layerId":"1","clip":{"x":0.0,"y":0.0,"width":9.0,"height":9.0}}),
@@ -461,6 +512,63 @@ mod tests {
     }
 
     #[test]
+    fn stream_reuses_tree_and_expires_paints_and_removed_owners() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/devtools/page/ABC", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let mut count = 0;
+            let tree = |layers: Value| json!({"method":"LayerTree.layerTreeDidChange","params":{"layers":layers}});
+            let clip = json!({"method":"LayerTree.layerPainted","params":{"layerId":"7","clip":{"x":0,"y":0,"width":2,"height":2}}});
+            while count < 4 {
+                let req: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                let mut send = |v: Value| ws.send(Message::Text(v.to_string().into())).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "LayerTree.enable" if req["id"] == 1 => {
+                        send(tree(json!([layer("7", 11)])));
+                        send(clip.clone());
+                        json!({})
+                    }
+                    "DOMSnapshot.captureSnapshot" => {
+                        if count == 2 {
+                            send(clip.clone());
+                            send(tree(json!([layer("7", 55), layer("9", 11)])));
+                        } else if count == 3 {
+                            send(tree(Value::Null));
+                        }
+                        dom()
+                    }
+                    "Page.getLayoutMetrics" => {
+                        count += 1;
+                        json!({})
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                send(json!({"id":req["id"],"result":result}));
+            }
+        });
+        let mut session = CanvasSession::connect(std::process::id(), &url).unwrap();
+        session.diagnostics = false;
+        let first = session.observe().unwrap();
+        assert_eq!(first["painted"][0]["backendNodeId"], 11);
+        assert!(first.get("layerDelta").is_none());
+        let same = session.observe().unwrap();
+        assert_eq!(same["layers"], first["layers"]);
+        assert_eq!(same["painted"], json!([]));
+        assert_eq!(same["layerDelta"], json!({"changed":[],"removed":[]}));
+        let changed = session.observe().unwrap();
+        assert_eq!(changed["painted"], json!([]));
+        assert_eq!(changed["canvases"][2]["layerIds"], json!(["7"]));
+        assert_eq!(changed["layerDelta"]["changed"], json!(["7", "9"]));
+        let reset = session.observe().unwrap();
+        assert_eq!(reset["layerStatus"], "not-composited");
+        assert_eq!(reset["layerDelta"]["removed"], json!(["7", "9"]));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn handles_events_before_and_after_reply_and_clears_missing_layers() {
         for timing in ["before", "after", "reset", "silent"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -470,7 +578,11 @@ mod tests {
                 tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut ws = tungstenite::accept(tcp).unwrap();
                 let event = json!({"method":"LayerTree.layerTreeDidChange","params":{"layers":[layer("7",11)]}});
-                for method in ["LayerTree.enable", "DOMSnapshot.captureSnapshot"] {
+                for method in [
+                    "LayerTree.enable",
+                    "DOMSnapshot.captureSnapshot",
+                    "Page.getLayoutMetrics",
+                ] {
                     let req: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
                     assert_eq!(req["method"], method);
                     let mut send = |v: Value| ws.send(Message::Text(v.to_string().into())).unwrap();

@@ -1,0 +1,155 @@
+"""Match a selected page's Canvas observations to explicitly supplied JPEG frames."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+from PIL import Image
+
+from ..types import Frame
+from .visual import _analyze, _decode
+
+
+def _calibration(frame: Frame, view: dict, placement: tuple[int, int, int, int]):
+    x, y, w, h = placement
+    width, height = view.get("width", 0), view.get("height", 0)
+    if not all(type(n) is int for n in placement) or not (
+        0 <= x < x + w <= frame.width and 0 <= y < y + h <= frame.height
+    ):
+        return None
+    if not all(type(n) in (int, float) and 0 < n <= 1_000_000 for n in (width, height)):
+        return None
+    # Allow at most a pixel of rounding on the shorter edge. Neither DPR nor
+    # browser zoom alone describes the final downscaled JPEG.
+    if abs(w * height - h * width) > max(width, height):
+        return None
+    return w / width, h / height
+
+
+def _crop(rect, view, placement, scale):
+    if (
+        not isinstance(rect, list)
+        or len(rect) != 4
+        or not all(type(n) in (float, int) and 0 <= n <= 1_000_000 for n in rect)
+    ):
+        return None
+    x, y, w, h = rect
+    if x + w > view["width"] or y + h > view["height"]:
+        return None
+    ox, oy, _, _ = placement
+    sx, sy = scale
+    # Round inwards: OCR must never expand into neighboring pixels.
+    left, top = ox + math.ceil(x * sx), oy + math.ceil(y * sy)
+    right, bottom = ox + math.floor((x + w) * sx), oy + math.floor((y + h) * sy)
+    if right - left < 8 or bottom - top < 8:
+        return None
+    return left, top, right, bottom
+
+
+def _translate(data, x, y):
+    def move(box):
+        return [x + box[0], y + box[1], *box[2:]]
+
+    result = dict(data)
+    for field in ("regions", "changes"):
+        if field in data:
+            result[field] = [move(box) for box in data[field]]
+    if "words" in data:
+        result["words"] = [{**word, "xywh": move(word["xywh"])} for word in data["words"]]
+    return result
+
+
+class CanvasVision:
+    """One instance per selected page. The caller binds the visible viewport to each frame."""
+
+    def __init__(self):
+        self._last = {}
+
+    def observe(self, frame: Frame, snapshot: dict, viewport_xywh: tuple[int, int, int, int]) -> list[dict]:
+        previous, self._last = self._last, {}
+        mode = os.environ.get("TUXDIVE_VISUAL", "auto")
+        view = snapshot.get("viewportCSS")
+        if mode not in {"auto", "regions", "ocr"} or not isinstance(view, dict):
+            return []
+        scale = _calibration(frame, view, viewport_xywh)
+        if not scale:
+            return []
+        lang = os.environ.get("TUXDIVE_OCR_LANG", "eng") if mode == "ocr" else None
+        gray = None
+        results = []
+        budget = frame.width * frame.height
+        for canvas in snapshot["canvases"][:16]:
+            box = _crop(canvas.get("viewportXYWH"), view, viewport_xywh, scale)
+            if not box or not canvas.get("frameId"):
+                continue
+            x, y, right, bottom = box
+            w, h = right - x, bottom - y
+            if w * h > budget:
+                continue
+            if gray is None:
+                gray = _decode(frame, draft=False)
+                if gray is None:
+                    return []
+            budget -= w * h
+            crop = gray.crop(box)
+            key = (canvas["frameId"], canvas["backendNodeId"], frame.meta.get("hold_generation"), box, scale, lang)
+            prior = previous.get(key)
+            if prior and prior[0] == crop and prior[2].get("ocr") in (None, "tesseract"):
+                small, data = prior[1], {**prior[2], "changes": []}
+            else:
+                data, small = _analyze(crop, crop.size, lang, prior[1] if prior else None)
+            self._last[key] = crop, small, data
+            results.append(
+                {
+                    "documentIndex": canvas["documentIndex"],
+                    "backendNodeId": canvas["backendNodeId"],
+                    "xywh": [x, y, w, h],
+                    **_translate(data, x, y),
+                }
+            )
+            if len(results) == 4:
+                break
+        return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read one tuxdive-canvas JSON line per JPEG from stdin.")
+    parser.add_argument(
+        "--viewport",
+        required=True,
+        nargs=4,
+        type=int,
+        metavar=("X", "Y", "W", "H"),
+        help="web content rectangle in JPEG pixels, excluding browser chrome and scrollbars",
+    )
+    parser.add_argument("frames", nargs="+", type=Path)
+    args = parser.parse_args()
+    vision = CanvasVision()
+    for seq, path in enumerate(args.frames):
+        line = sys.stdin.readline(8_388_609)
+        if not line or len(line) > 8_388_608:
+            parser.error("expected one Canvas observation per JPEG (max 8 MiB)")
+        try:
+            snapshot = json.loads(line)
+            with path.open("rb") as file:
+                jpeg = file.read(16_777_217)
+            if len(jpeg) > 16_777_216:
+                parser.error("JPEG exceeds 16 MiB")
+            with Image.open(io.BytesIO(jpeg), formats=["JPEG"]) as image:
+                frame = Frame(jpeg, image.width, image.height, 0.0, seq=seq)
+            result = vision.observe(frame, snapshot, tuple(args.viewport))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, Image.DecompressionBombError):
+            parser.error("invalid JPEG or Canvas observation")
+        if not result:
+            parser.error("no usable Canvas crop; check viewport placement, image size and page geometry")
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()
