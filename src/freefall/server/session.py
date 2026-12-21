@@ -28,6 +28,7 @@ from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
+from ..capture.visual import VisualObserver
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
@@ -362,6 +363,7 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
+        self.visual = VisualObserver()  # MCP observe: layout and optional OCR from the shared frame
         # Acting modes: earlier tasks and how they ended, oldest first, so
         # "make it bigger" or "go back to the game" means something. Part of
         # the user's Memory: kept only while memory is on (memory.set with
@@ -1758,9 +1760,11 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
+                visual = await self.visual.observe(f, self.platform)
                 return dict(
                     jpeg=f.b64(),
                     seq=f.seq,
+                    **({"visual": visual} if visual else {}),
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),

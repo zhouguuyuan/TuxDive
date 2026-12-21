@@ -85,6 +85,21 @@ Start with an authorized screen or window. A canvas, custom widget or game can s
 
 The existing [SPA formats](https://github.com/PipeWire/pipewire/tree/master/spa/include/spa/param/video) and channel masks keep negotiation and conversion in sync without another codec. [OBS](https://github.com/obsproject/obs-studio/blob/master/plugins/linux-pipewire/formats.c) was a format reference only; no GPL code was imported. Reproduce X11 checks from the repository root with `clients/linux/scripts/e2e.sh` and `FREEFALL_XVFB_DEPTH=16 clients/linux/scripts/e2e.sh`. Each runs an isolated missing-bus case before the normal GTK and Brain flow.
 
+### Structure from pixels
+
+Games, canvases and custom-drawn widgets often expose no AT-SPI tree. On Linux, when a turn has no element table, the Brain derives approximate structure from the same JPEG it sends to the model. It lists up to 12 high-contrast regions (`[x, y, w, h]`) and the areas that changed since the previous observed frame. It never reads another process, injects into the app or writes the frame to disk. The model sees these lines as estimates; the screenshot still wins. `freefall_observe` returns the same data as `visual`.
+
+| `TUXDIVE_VISUAL` | Behavior |
+|---|---|
+| `auto` (default) | Regions and changes only when no element table is available |
+| `regions` | Regions and changes even with an element table |
+| `ocr` | Also runs local [Tesseract](https://github.com/tesseract-ocr/tesseract) (Apache-2.0) to return up to 32 words with boxes and confidence |
+| `off` | Disabled |
+
+OCR is optional and local: `sudo apt install tesseract-ocr tesseract-ocr-chi-sim`, then set `TUXDIVE_OCR_LANG=chi_sim+eng` for Chinese and English. Missing OCR is reported as `ocr: not-installed`; regions still work. Words below 60% confidence are dropped, and OCR text is treated like other on-screen text: untrusted. On December 21, 2026 (Ryzen 7 7435H), a synthetic 1280×720 game-style menu took **7.8 ms** median for regions and **184 ms** with English OCR (27 words). Run `PYTHONPATH=src .venv/bin/python -m pytest tests/test_visual.py` to test regions, motion, repeated frames, invalid JPEGs, prompt coordinates and, when Tesseract is installed, OCR.
+
+Deeper layers can expose more, but each needs an app-specific opt-in: browser canvases through [CDP](https://github.com/ChromeDevTools/devtools-protocol) and libraries such as the [PixiJS accessibility layer](https://github.com/pixijs/pixijs/blob/dev/src/accessibility/AccessibilitySystem.ts), engines such as [Godot](https://github.com/godotengine/godot) through their scene and accessibility APIs, and GPU tools such as [RenderDoc](https://github.com/baldurk/renderdoc) through injection. GPU captures show draw calls and textures, not labels or roles, and injection can conflict with anti-cheat and app integrity. TuxDive does not inject into other processes.
+
 ## Experimental structured observation
 
 Linux has no universal compositor API that exposes every application's internal DOM. Wayland deliberately keeps application contents opaque. Native GTK/Qt applications and browsers can expose semantics through AT-SPI2, while browser-only integrations can use a separately authorized CDP endpoint. These are not replacements for pixels in canvas/custom-rendered applications.
