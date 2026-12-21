@@ -84,47 +84,57 @@ impl Observer {
         // Give compositor notifications a short bounded drain window. This does
         // not mutate the page or request a redraw; it only collects events already emitted.
         self.receive(None, Instant::now() + Duration::from_millis(80))?;
-        let mut output = map_canvas(&dom, self.layer_event.clone(), &self.paint_events)?;
+        let mut output = map_canvas(&dom, self.layer_event.take(), &self.paint_events)?;
         if std::env::var("TUXDIVE_CDP_PAINT_COMMANDS").as_deref() == Ok("1") {
-            output["paintCommands"] = self.paint_command_counts(&output["canvases"]);
+            self.add_paint_commands(&mut output);
         }
         Ok(output)
     }
 
-    fn paint_command_counts(&mut self, canvases: &Value) -> Value {
-        let Some(canvases) = canvases.as_array() else {
-            return json!([]);
-        };
-        canvases
-            .iter()
-            .flat_map(|canvas| {
-                let backend = canvas["backendNodeId"].as_u64();
-                let document = canvas["documentIndex"].as_u64();
-                canvas["layerIds"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(move |layer| Some((layer.as_str()?.to_owned(), backend?, document?)))
-            })
-            .take(16)
-            .filter_map(|(layer_id, backend, document)| {
-                let snapshot = self.call("LayerTree.makeSnapshot", json!({"layerId": layer_id})).ok()?;
-                let snapshot_id = snapshot["snapshotId"].as_str()?.to_owned();
-                let log = self
-                    .call("LayerTree.snapshotCommandLog", json!({"snapshotId": snapshot_id}))
-                    .ok();
-                // Always release a successful snapshot, including a malformed or
-                // unsupported command log. The raw log never leaves this process.
-                let _ = self.call("LayerTree.releaseSnapshot", json!({"snapshotId": snapshot_id}));
-                let counts = safe_command_counts(log?.as_array()?);
-                Some(json!({
-                    "layerId": layer_id,
-                    "backendNodeId": backend,
-                    "documentIndex": document,
-                    "commands": counts,
-                }))
-            })
-            .collect()
+    fn add_paint_commands(&mut self, output: &mut Value) {
+        let mut summaries = Vec::new();
+        let mut failures = Vec::new();
+        let targets = output["canvases"].as_array().unwrap().iter().flat_map(|canvas| {
+            canvas["layerIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |layer| (canvas, layer))
+        });
+        for (canvas, layer) in targets.take(16) {
+            let mut entry = json!({
+                "layerId": layer, "backendNodeId": canvas["backendNodeId"], "documentIndex": canvas["documentIndex"]
+            });
+            match self.layer_commands(layer) {
+                Ok(counts) => {
+                    entry["commands"] = counts;
+                    summaries.push(entry);
+                }
+                Err(stage) => {
+                    entry["stage"] = json!(stage);
+                    failures.push(entry);
+                    if stage == "release" {
+                        break; // Do not accumulate unreleased snapshots on this connection.
+                    }
+                }
+            }
+        }
+        output["paintCommands"] = Value::Array(summaries);
+        output["paintCommandFailures"] = Value::Array(failures);
+    }
+
+    fn layer_commands(&mut self, layer: &Value) -> Result<Value, &'static str> {
+        let snapshot = self
+            .call("LayerTree.makeSnapshot", json!({"layerId": layer}))
+            .map_err(|_| "snapshot")?;
+        let id = snapshot["snapshotId"].as_str().ok_or("snapshot")?;
+        let log = self.call("LayerTree.snapshotCommandLog", json!({"snapshotId": id}));
+        // Release before inspecting the result, even on a CDP error or malformed log.
+        self.call("LayerTree.releaseSnapshot", json!({"snapshotId": id}))
+            .map_err(|_| "release")?;
+        let result = log.map_err(|_| "log")?;
+        let commands = result["commandLog"].as_array().ok_or("format")?;
+        Ok(safe_command_counts(commands))
     }
 }
 
@@ -136,8 +146,19 @@ fn safe_command_counts(log: &[Value]) -> Value {
         "bezierCurveTo",
         "clearRect",
         "clip",
+        "clipPath",
+        "clipRect",
+        "clipRRect",
         "closePath",
+        "concat",
         "drawImage",
+        "drawImageRect",
+        "drawOval",
+        "drawPaint",
+        "drawPath",
+        "drawRect",
+        "drawRRect",
+        "drawTextBlob",
         "ellipse",
         "fill",
         "fillRect",
@@ -369,6 +390,62 @@ mod tests {
         assert_eq!(summary["other"], 2);
         assert!(!summary.to_string().contains("private"));
         assert!(!summary.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn snapshot_wire_format_preserves_owners_and_releases_even_on_log_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/devtools/page/ABC", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let mut reply = |method: &str, params: Value, mut response: Value| {
+                let req: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                assert_eq!(req["method"], method);
+                assert_eq!(req["params"], params);
+                response["id"] = req["id"].clone();
+                ws.send(Message::Text(response.to_string().into())).unwrap();
+            };
+            let error = json!({"error":{"code":-32000,"message":"private failure"}});
+            reply("LayerTree.makeSnapshot", json!({"layerId":"1"}), error.clone());
+            for (layer, log) in [
+                (
+                    "2",
+                    json!({"result":{"commandLog":[{"method":"drawRect","params":{"text":"private"}},{"method":"drawPaint"}]}}),
+                ),
+                ("3", error),
+                ("4", json!({"result":{}})),
+                ("5", json!({"result":{"commandLog":[]}})),
+            ] {
+                let snapshot = json!({"snapshotId":format!("snapshot-{layer}")});
+                reply(
+                    "LayerTree.makeSnapshot",
+                    json!({"layerId":layer}),
+                    json!({"result":snapshot}),
+                );
+                reply("LayerTree.snapshotCommandLog", snapshot.clone(), log);
+                reply("LayerTree.releaseSnapshot", snapshot, json!({"result":{}}));
+            }
+        });
+        let mut observer = Observer::connect(&url, Duration::from_secs(2)).unwrap();
+        let mut out = json!({"canvases":[
+            {"backendNodeId":11,"documentIndex":0,"layerIds":["1"]},
+            {"backendNodeId":55,"documentIndex":1,"layerIds":["2","3","4","5"]}
+        ]});
+        observer.add_paint_commands(&mut out);
+        server.join().unwrap();
+        assert_eq!(
+            out["paintCommands"],
+            json!([
+                {"layerId":"2","backendNodeId":55,"documentIndex":1,"commands":{"drawRect":1,"drawPaint":1}},
+                {"layerId":"5","backendNodeId":55,"documentIndex":1,"commands":{}}
+            ])
+        );
+        assert_eq!(out["paintCommandFailures"][0]["stage"], "snapshot");
+        assert_eq!(out["paintCommandFailures"][1]["stage"], "log");
+        assert_eq!(out["paintCommandFailures"][2]["stage"], "format");
+        assert!(!out.to_string().contains("private"));
     }
 
     #[test]

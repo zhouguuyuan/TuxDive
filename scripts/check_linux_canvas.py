@@ -31,8 +31,10 @@ def main():
         page.write_text(
             '<!doctype html><body style="margin:0"><canvas width="123" height="45" style="display:block;will-change:transform"></canvas>'
             f'<iframe srcdoc="{html.escape(wrapper)}"></iframe><input type="password" value="private-fixture-value">'
-            '<script>onload=()=>{document.title="fixture-ready"};const c=document.querySelector("canvas"),x=c.getContext("2d");'
-            'let tick=0;setInterval(()=>{x.fillStyle="#654321";x.fillRect(tick++%20,2,8,8)},40);</script>',
+            '<script>onload=()=>{c.style.background="linear-gradient(red,blue)";document.title="fixture-ready"};'
+            'const c=document.querySelector("canvas"),x=c.getContext("2d");'
+            "let tick=0;setInterval(()=>{c.style.background=`linear-gradient(red,blue ${tick%40+30}%)`;"
+            'x.fillStyle="#654321";x.fillRect(tick++%20,2,8,8)},40);</script>',
             encoding="utf-8",
         )
         profile = root / "profile"
@@ -96,8 +98,23 @@ def main():
                 "canvas layer counts:",
                 [len(c["layerIds"]) for c in canvases],
             )
-            if "paintCommands" in result:
-                print("paint command summaries:", result["paintCommands"])
+            if os.environ.get("TUXDIVE_CDP_PAINT_COMMANDS") == "1":
+                # The gradient produces a picture even when the 2D backing texture does not.
+                summaries = result["paintCommands"]
+                failures = result["paintCommandFailures"]
+                owners = {layer: c for c in canvases for layer in c["layerIds"]}
+                assert len(summaries) + len(failures) == len(owners)
+                for entry in summaries + failures:
+                    owner = owners[entry["layerId"]]
+                    assert entry["backendNodeId"] == owner["backendNodeId"]
+                    assert entry["documentIndex"] == owner["documentIndex"]
+                assert any(
+                    entry["layerId"] in main_canvas["layerIds"] and entry["commands"].get("drawRect", 0) > 0
+                    for entry in summaries
+                ), (summaries, failures)
+                print("paint command summaries:", summaries, "failed stages:", [f["stage"] for f in failures])
+            else:
+                assert "paintCommands" not in result and "paintCommandFailures" not in result
         finally:
             browser.terminate()
             try:

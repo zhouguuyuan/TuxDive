@@ -407,7 +407,16 @@ The reader accepts only `ws://127.0.0.1:PORT/devtools/page/ID`. It checks the es
 
 Run `.venv/bin/python -I scripts/check_linux_canvas.py` with sandboxed Chromium installed. It launches a temporary profile and checks two equal-sized canvases at identical document-local coordinates, separated by a canvas-free iframe. It also checks PID rejection and that a synthetic password value and page URL stay out of the output.
 
-For an explicit rendering diagnostic, set `TUXDIVE_CDP_PAINT_COMMANDS=1`. The reader then calls `LayerTree.makeSnapshot` only for up to 16 exact Canvas-owned layers, counts an allowlist of Canvas method names (`fillRect`, `drawImage`, `fillText`, paths, transforms and similar), releases each snapshot, and emits only counts together with the exact `layerId`, `backendNodeId` and `documentIndex` that produced them. It never emits command arguments, strings, image data, colors or coordinates. This is disabled by default because it adds a compositor snapshot cost and is a diagnostic summary, not a semantic scene graph. Unsupported or failed snapshots yield no counts and do not fail the normal layer read.
+Paint diagnostics are off by default. Set the variable on the reader, not on `printf`:
+
+```bash
+printf '%s\n' "$PAGE_WS_URL" | TUXDIVE_CDP_PAINT_COMMANDS=1 .venv/bin/tuxdive-canvas "$BROWSER_PID"
+TUXDIVE_CDP_PAINT_COMMANDS=1 .venv/bin/python -I scripts/check_linux_canvas.py
+```
+
+The reader attempts up to 16 exact Canvas-owned layers. `paintCommands` counts allowlisted compositor operations from [LayerTree.snapshotCommandLog](https://github.com/ChromeDevTools/devtools-protocol/blob/master/pdl/domains/LayerTree.pdl) (`result.commandLog`); unknown names count as `other`. These are not the application's original JavaScript calls. An empty log yields `commands: {}`. A failed attempt appears separately in `paintCommandFailures` with stage `snapshot`, `log`, `format` or `release`. Both lists identify the layer, backend node and document. No raw command arguments, images, text or browser error messages are exported. The reader requests release even on a log error and stops taking snapshots if release fails.
+
+In the isolated Chromium fixture, the animated CSS gradient on the main canvas produced `drawPaint` and `drawRect`, while both 2D content layers rejected `makeSnapshot` (no picture). Ownership identifies the canvas, not which pixels or game objects its application drew. Do not interpret missing commands or paint clips as an unchanged frame.
 
 This benchmark is not a product execution mode yet. The normal path remains: one user sentence → the unchanged Freefall planner/decider/safety/executor chain → Linux client action. Structured observation remains an input-side optimization and does not introduce a new Brain or command protocol.
 
