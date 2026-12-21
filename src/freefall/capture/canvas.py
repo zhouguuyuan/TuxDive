@@ -72,22 +72,34 @@ class CanvasVision:
         self._last = {}
 
     def observe(self, frame: Frame, snapshot: dict, viewport_xywh: tuple[int, int, int, int]) -> list[dict]:
+        view = snapshot.get("viewportCSS")
+        scale = _calibration(frame, view, viewport_xywh) if isinstance(view, dict) else None
+        crops = []
+        if scale:
+            for canvas in snapshot["canvases"][:16]:
+                box = _crop(canvas.get("viewportXYWH"), view, viewport_xywh, scale)
+                if box and canvas.get("frameId"):
+                    crops.append((canvas["frameId"], canvas["documentIndex"], canvas["backendNodeId"], box))
+        return self._observe(frame, crops, scale)
+
+    def observe_boxes(self, frame: Frame) -> list[dict]:
+        crops = [
+            (None, None, node, (x, y, x + w, y + h))
+            for node, x, y, w, h in frame.meta["canvas_boxes"]
+            if w >= 8 and h >= 8
+        ]
+        return self._observe(frame, crops, (frame.width, frame.height))
+
+    def _observe(self, frame: Frame, crops: list, scale) -> list[dict]:
         previous, self._last = self._last, {}
         mode = os.environ.get("TUXDIVE_VISUAL", "auto")
-        view = snapshot.get("viewportCSS")
-        if mode not in {"auto", "regions", "ocr"} or not isinstance(view, dict):
-            return []
-        scale = _calibration(frame, view, viewport_xywh)
-        if not scale:
+        if mode not in {"auto", "regions", "ocr"}:
             return []
         lang = os.environ.get("TUXDIVE_OCR_LANG", "eng") if mode == "ocr" else None
         gray = None
         results = []
         budget = frame.width * frame.height
-        for canvas in snapshot["canvases"][:16]:
-            box = _crop(canvas.get("viewportXYWH"), view, viewport_xywh, scale)
-            if not box or not canvas.get("frameId"):
-                continue
+        for frame_id, document, node, box in crops:
             x, y, right, bottom = box
             w, h = right - x, bottom - y
             if w * h > budget:
@@ -98,7 +110,7 @@ class CanvasVision:
                     return []
             budget -= w * h
             crop = gray.crop(box)
-            key = (canvas["frameId"], canvas["backendNodeId"], frame.meta.get("hold_generation"), box, scale, lang)
+            key = (frame_id, node, frame.meta.get("hold_generation"), box, scale, lang)
             prior = previous.get(key)
             if prior and prior[0] == crop and prior[2].get("ocr") in (None, "tesseract"):
                 small, data = prior[1], {**prior[2], "changes": []}
@@ -107,8 +119,8 @@ class CanvasVision:
             self._last[key] = crop, small, data
             results.append(
                 {
-                    "documentIndex": canvas["documentIndex"],
-                    "backendNodeId": canvas["backendNodeId"],
+                    **({"documentIndex": document} if document is not None else {}),
+                    "backendNodeId": node,
                     "xywh": [x, y, w, h],
                     **_translate(data, x, y),
                 }

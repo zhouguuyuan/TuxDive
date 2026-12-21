@@ -214,6 +214,8 @@ pub struct FrameMeta {
     pub region: Option<[f64; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canvas_boxes: Vec<[u32; 5]>,
     /// When the pixels were captured (session clock, never after the frame's
     /// ts). The brain counts a frame captured after a command's `at` as
     /// showing it, even when the frame arrives before the acknowledgement.

@@ -36,6 +36,10 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// Optional [node, x, y, width, height] estimates for the just-grabbed JPEG only.
+    fn take_canvas_boxes(&mut self) -> Vec<[u32; 5]> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

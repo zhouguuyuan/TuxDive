@@ -380,6 +380,8 @@ pub struct X11Capture {
     /// Which redirected frames hold only their app's own pixels.
     paint: RefCell<PaintTracker>,
     private_ok: bool,
+    page: std::cell::OnceCell<Option<crate::cdp::DesktopPage>>,
+    canvas_boxes: Vec<[u32; 5]>,
 }
 
 impl X11Capture {
@@ -407,7 +409,38 @@ impl X11Capture {
             redirected: RefCell::new(HashMap::new()),
             paint: RefCell::new(PaintTracker::default()),
             private_ok,
+            page: std::cell::OnceCell::new(),
+            canvas_boxes: Vec::new(),
         })
+    }
+
+    fn sample_page(
+        &mut self,
+        w: &X11Window,
+        target: TargetBinding,
+        region: [f64; 4],
+    ) -> Option<crate::cdp::PageSample> {
+        // The consent gate precedes the first private grab, not backend construction.
+        self.page.get_or_init(|| crate::cdp::DesktopPage::configured(target));
+        let slot = self.page.get_mut()?;
+        let page = slot.as_mut()?;
+        if self.x.local_pid(w.id) != Some(target.pid)
+            || self.probe.start_time(target.pid) != Some(target.start_time)
+            || self.x.conn.get_input_focus().ok()?.reply().ok()?.focus != w.id
+            || self.x.describe(w.id).as_ref() != Some(w)
+        {
+            return None;
+        }
+        match page.sample(w, region) {
+            Ok(sample) => sample,
+            Err(_) => {
+                *slot = None;
+                eprintln!(
+                    "Canvas connection lost. Continuing with normal observation; restart the session to reconnect."
+                );
+                None
+            }
+        }
     }
 
     fn owned(&self) -> Vec<Owned> {
@@ -514,6 +547,11 @@ impl X11Capture {
             if !self.paint.borrow().painted(w.frame) {
                 continue;
             }
+            let before = if sources.len() == 1 && keep == [w.rect.map(f64::from)] {
+                self.sample_page(w, target, plan.region)
+            } else {
+                None
+            };
             let visual = self
                 .x
                 .conn
@@ -538,6 +576,11 @@ impl X11Capture {
                 .image(pixmap, visual, w.offset[0] as i16, w.offset[1] as i16, cw, ch);
             let _ = self.x.conn.free_pixmap(pixmap);
             let raw = image?;
+            if let Some(first) = before
+                && self.sample_page(w, target, plan.region).as_ref() == Some(&first)
+            {
+                self.canvas_boxes = first.boxes;
+            }
             let clip = keep
                 .iter()
                 .map(|k| pixels::to_canvas(*k, plan.region, size))
@@ -626,7 +669,12 @@ impl Capture for X11Capture {
         windows::private_infos(&owned, self.target, |frame| tracked && paint.painted(frame))
     }
 
+    fn take_canvas_boxes(&mut self) -> Vec<[u32; 5]> {
+        std::mem::take(&mut self.canvas_boxes)
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        self.canvas_boxes.clear();
         // 仅整屏可直接编码根窗口。Private 始终经 Damage 校验、裁剪和黑底合成。
         if plan.keep.is_none() {
             self.display_bounds(display).ok_or("unknown display")?;

@@ -70,19 +70,24 @@ pub struct CanvasSession {
     diagnostics: bool,
 }
 
+/// Bind before sending even the page WebSocket path. Never follow redirects.
+fn verified(pid: u32, url: &str, timeout: Duration) -> Result<Observer, String> {
+    let addr = page_address(url)?;
+    let start = ProcProbe.start_time(pid).ok_or("browser PID is unavailable")?;
+    let stream = TcpStream::connect_timeout(&addr.into(), timeout).map_err(|e| format!("CDP connect: {e}"))?;
+    let local = stream.local_addr().map_err(|e| e.to_string())?;
+    check_peer(pid, addr.port(), local.port())?;
+    if ProcProbe.start_time(pid) != Some(start) {
+        return Err("browser PID changed".into());
+    }
+    Observer::handshake(url, stream, timeout)
+}
+
+pub(crate) mod desktop;
+
 impl CanvasSession {
-    /// Bind before sending even the page WebSocket path. Never follow redirects.
     pub fn connect(pid: u32, url: &str) -> Result<Self, String> {
-        let addr = page_address(url)?;
-        let start = ProcProbe.start_time(pid).ok_or("browser PID is unavailable")?;
-        let timeout = Duration::from_secs(2);
-        let stream = TcpStream::connect_timeout(&addr.into(), timeout).map_err(|e| format!("CDP connect: {e}"))?;
-        let local = stream.local_addr().map_err(|e| e.to_string())?;
-        check_peer(pid, addr.port(), local.port())?;
-        if ProcProbe.start_time(pid) != Some(start) {
-            return Err("browser PID changed".into());
-        }
-        let mut observer = Observer::handshake(url, stream, timeout)?;
+        let mut observer = verified(pid, url, Duration::from_secs(2))?;
         observer.call("LayerTree.enable", json!({}))?;
         if observer.layer_event.is_none() {
             observer.receive(None, Instant::now() + Duration::from_millis(250))?;

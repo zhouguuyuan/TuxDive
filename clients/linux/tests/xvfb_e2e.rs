@@ -136,6 +136,50 @@ fn private_observation_without_a_bus() {
 }
 
 #[test]
+#[ignore = "run via clients/linux/fixtures/canvas_fixture.py on an isolated X server"]
+fn canvas_window_binding() {
+    assert!(enabled());
+    let pid = std::env::var("CANVAS_FIXTURE_PID").unwrap().parse().unwrap();
+    let target = TargetBinding {
+        pid,
+        start_time: ProcProbe.start_time(pid).unwrap(),
+    };
+    let scope = CaptureScope::Private {
+        display: 1,
+        binding: target,
+        name: "fixture".into(),
+    };
+    let mut cap = X11Capture::new(X11::connect().unwrap(), Some(target)).unwrap();
+    let bounds = cap.display_bounds(1).unwrap();
+    wait_for("fixture paint", || plan_capture(&scope, bounds, &cap.windows()).is_ok());
+    let plan = plan_capture(&scope, bounds, &cap.windows()).unwrap();
+    let expected = vec![[
+        7,
+        (140. - plan.region[0]) as u32,
+        (200. - plan.region[1]) as u32,
+        200,
+        80,
+    ]];
+    // Check the projection against the exact painted pixels, not just the peers' geometry.
+    let (canvas, owner) = cap.grab_canvas(1, &plan).unwrap();
+    assert_eq!(owner, Some(target));
+    assert_eq!(cap.take_canvas_boxes(), expected);
+    let [_, x, y, w, h] = expected[0];
+    for (i, pixel) in canvas.rgb.chunks_exact(3).enumerate() {
+        let col = i as u32 % canvas.width;
+        let row = i as u32 / canvas.width;
+        assert_eq!(is_red(pixel), (x..x + w).contains(&col) && (y..y + h).contains(&row));
+    }
+    // Background tab, scroll during capture, different URI, stable again.
+    for boxes in [vec![], vec![], vec![], expected] {
+        let frame = cap.grab(1, &plan).unwrap();
+        assert_eq!(frame.owner, Some(target));
+        assert_eq!(cap.take_canvas_boxes(), boxes);
+        assert!(cap.take_canvas_boxes().is_empty());
+    }
+}
+
+#[test]
 fn xvfb_end_to_end() {
     if !enabled() {
         return;

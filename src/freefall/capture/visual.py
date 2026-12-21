@@ -148,17 +148,28 @@ class VisualObserver:
 
     def __init__(self):
         self._last = None
+        self._canvas = None
         self._lock = asyncio.Lock()
 
     async def observe(self, frame: Frame, platform: str | None, *, has_elements: bool = False) -> dict | None:
         mode = os.environ.get("TUXDIVE_VISUAL", "auto")
         if mode not in {"auto", "regions", "ocr"} or resolve_platform(platform) != "linux":
             return None
-        if mode == "auto" and has_elements:
-            return None
         lang = os.environ.get("TUXDIVE_OCR_LANG", "eng") if mode == "ocr" else None
         key = (frame.width, frame.height, frame.meta.get("hold_generation"), lang)
         async with self._lock:
+            if frame.meta.get("canvas_boxes"):
+                from .canvas import CanvasVision
+
+                if self._canvas is None:
+                    self._canvas = CanvasVision()
+                crops = await asyncio.to_thread(self._canvas.observe_boxes, frame)
+                if crops:
+                    self._last = None
+                    return {"source": "pixels", "canvases": crops}
+            self._canvas = None
+            if mode == "auto" and has_elements:
+                return None
             prior = None
             if self._last and self._last[0] == key:
                 _, ref, small, data = self._last
@@ -191,6 +202,9 @@ def visual_lines(data: dict | None, frame: Frame, space: str, *, text: bool = Tr
         return xywh
 
     lines = []
+    for crop in data.get("canvases", []):
+        lines.append(f"Canvas {box(crop['xywh'])}:")
+        lines.extend(visual_lines(crop, frame, space, text=text))
     for kind in ("regions", "changes"):
         if data.get(kind):
             lines.append(f"{kind}: " + " ".join(str(box(b)) for b in data[kind]))

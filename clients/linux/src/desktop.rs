@@ -145,6 +145,9 @@ fn run() -> Result<(), String> {
     };
     let monitor = require_monitor(mode, real.monitor).map_err(|e| with_cause(e, real.monitor_error))?;
     let scope = match &a.private {
+        Some(app) if std::env::var_os("TUXDIVE_CANVAS_ENDPOINT_FILE").is_some() => format!(
+            "Share only windows and accessible elements from {app}. On X11, also check the selected local browser page for Canvas geometry"
+        ),
         Some(app) => format!("Share only windows and accessible elements from {app}"),
         None => "Share the selected screen".into(),
     };

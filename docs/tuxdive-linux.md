@@ -91,7 +91,7 @@ Games, canvases and custom-drawn widgets often expose no AT-SPI tree. On Linux, 
 
 | `TUXDIVE_VISUAL` | Behavior |
 |---|---|
-| `auto` (default) | Regions and changes only when no element table is available |
+| `auto` (default) | Regions and changes when there is no element table, or inside [verified Canvas boxes](#automatic-canvas-placement-on-x11) even with a table |
 | `regions` | Regions and changes even with an element table |
 | `ocr` | Also runs local [Tesseract](https://github.com/tesseract-ocr/tesseract) (Apache-2.0) to return up to 32 words with boxes and confidence |
 | `off` | Disabled |
@@ -424,13 +424,38 @@ printf '%s\n' "$PAGE_WS_URL" | .venv/bin/tuxdive-canvas "$BROWSER_PID" | \
   TUXDIVE_VISUAL=ocr .venv/bin/python -I -m freefall.capture.canvas --viewport 20 60 1200 600 frame.jpg
 ```
 
-For replay, pass one matching JSON line per JPEG in order, with the same placement, or call `CanvasVision().observe(frame, snapshot, viewport_xywh)` on **one retained instance per page** and supply the current placement each time. The caller must verify the selected tab, timing and content origin. Aspect and bounds checks cannot distinguish a different tab or a shifted window of the same size. The normal desktop capture has no verified page-to-window binding, so it never guesses this placement. Unlike [Playwright's screenshot path](https://github.com/microsoft/playwright/blob/main/packages/playwright-core/src/server/chromium/crPage.ts), this uses measured JPEG-to-viewport ratios, not a new capture or inferred device scale.
+For replay, pass one matching JSON line per JPEG in order, with the same placement, or call `CanvasVision().observe(frame, snapshot, viewport_xywh)` on **one retained instance per page** and supply the current placement each time. The caller must verify the selected tab, timing and content origin. Aspect and bounds checks cannot distinguish a different tab or a shifted window of the same size. The live X11 Private path below checks these independently; replay does not. Unlike [Playwright's screenshot path](https://github.com/microsoft/playwright/blob/main/packages/playwright-core/src/server/chromium/crPage.ts), this uses measured JPEG-to-viewport ratios, not a new capture or inferred device scale.
 
 The output contains estimates in full JPEG pixel coordinates. Each call decodes once and analyzes up to four crops totaling at most one frame of pixels. Identical grayscale crops reuse regions and successful OCR even when other pixels changed. `TUXDIVE_VISUAL=regions` omits text; `ocr` sends only the crop to local Tesseract and prints **untrusted, potentially sensitive screen text** to stdout. Do not log it. An unavailable projection never triggers full-frame OCR. Omit `--stream` for the original single read; omit the Python stage for geometry only.
 
 Run `.venv/bin/python -I scripts/check_linux_canvas.py` with sandboxed Chromium installed. It checks PID rejection, privacy projection, two equal-sized canvases at identical document-local coordinates, nested iframe borders, scrolling, 2× scale, connection reuse and motion in matched **synthetic** JPEGs. On December 21, 2026, seven paired release-build reads of this isolated page took a median **56.16 ms one-shot vs 4.63 ms warm**. The one-shot time includes process startup, connection, subscription and the initial event drain. Both include DOM and box queries; neither includes capture, OCR or model time.
 
 A separate synthetic test alternated motion **outside** a stationary 240×100 button crop on 640×360 JPEGs (`tests/test_visual.py` fixture, English Tesseract, seven samples per path after warm-up). Median times including JPEG decode were **125.90 ms** for full-frame OCR, **106.87 ms** for fresh crop OCR and **0.84 ms** for exact crop reuse. Both OCR paths found `PLAY`; only full-frame OCR saw the external `SCORE`. These paths cover different areas; reuse does not apply to changed crop pixels.
+
+#### Automatic Canvas placement on X11
+
+This opt-in uses **one selected Chromium page** during a Private session. It needs a local browser you control, its page WebSocket URL, XRes local PIDs and a working Chromium AT-SPI bridge. Use a dedicated browser profile. Treat the endpoint like a secret: do not put it on the command line or in logs. In Bash, from the repository root after `make linux-app`:
+
+```bash
+(
+  endpoint=$(mktemp) || exit 1
+  trap 'rm -f -- "$endpoint"' EXIT
+  read -rs -p 'Selected ws://127.0.0.1:PORT/devtools/page/ID: ' page || exit 1
+  printf '\n'
+  printf '%s\n' "$page" > "$endpoint" || exit 1
+  unset page
+  TUXDIVE_CANVAS_ENDPOINT_FILE="$endpoint" .venv/bin/tuxdive
+)
+```
+
+Select the browser as the Private app, review the sharing prompt, then focus the chosen page. No viewport coordinates are needed. The client opens the file only on an eligible Private grab after consent. It must be a regular file owned by you, at most 512 bytes and inaccessible to group and others (e.g. mode `0600`). Restart the session to change pages or recover from a disconnected endpoint. To disable, quit and relaunch without `TUXDIVE_CANVAS_ENDPOINT_FILE`.
+
+- The X11 client PID, process start time, accepted loopback socket and AT-SPI application must agree. The [Chromium Linux accessibility implementation](https://chromium.googlesource.com/chromium/src/+/main/ui/accessibility/platform/ax_platform_node_auralinux.cc) supplies the active frame's `EMBEDS` relation, the web document's screen bounds and its `URI` via [AT-SPI Document](https://github.com/GNOME/at-spi2-core/blob/main/xml/Document.xml). The browser window bounds alone include the toolbar.
+- The [focused web area](https://chromium.googlesource.com/chromium/src/+/dfbe719aa3f11c5ba130b5aee75bb2b200eb2601/third_party/blink/renderer/modules/accessibility/ax_node_object.cc), page ID, document root, URL, native focus, window geometry and zoom-adjusted viewport are checked around the X11 pixmap read. The client does not enumerate tabs or take a CDP screenshot. It compares URLs locally and discards the raw DOM snapshot. Matching samples are evidence, not an atomic snapshot or proof against occlusion.
+- Only a single fully captured client with matching samples supplies `media.frame.meta.canvas_boxes`: at most 16 `[node, x, y, width, height]` estimates in the corresponding JPEG. They are **not** action targets. The Brain analyzes up to four crops, including when an AX table exists. The full authorized JPEG still reaches the model; crop OCR does not cover text outside those boxes.
+- Missing or conflicting evidence, multiple windows, unsupported scaling, screen sharing and Wayland use the normal observation policy. Private capture never expands to the whole screen. The two checks add synchronous work; the standalone timings above do not measure this path.
+
+Run `/usr/bin/python3 -I clients/linux/fixtures/canvas_fixture.py` with Cargo, Xvfb, xauth, D-Bus, AT-SPI, Python D-Bus and GI bindings for GTK 3 and Soup 3. This uses a real GTK window and X11 capture with **synthetic** AT-SPI and CDP peers. It checks painted pixels, loss of focus, scrolling, a URI mismatch and recovery on one connection. `scripts/check_linux_canvas.py` tests actual headless Chromium separately. Neither test establishes end-to-end performance or compatibility on a graphical Chromium desktop.
 
 #### Paint diagnostics
 

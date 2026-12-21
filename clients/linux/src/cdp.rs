@@ -16,6 +16,8 @@ use tungstenite::{Message, WebSocket, client};
 #[cfg(target_os = "linux")]
 mod canvas;
 #[cfg(target_os = "linux")]
+pub(crate) use canvas::desktop::{DesktopPage, PageSample};
+#[cfg(target_os = "linux")]
 pub use canvas::{CanvasSession, read_page};
 
 /// Reject remote debugging endpoints that could cross a user or host boundary.

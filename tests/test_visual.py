@@ -109,6 +109,26 @@ def snapshot():
     }
 
 
+def test_bound_canvas_reaches_prompt_without_logging_ocr(monkeypatch):
+    monkeypatch.setenv("TUXDIVE_VISUAL", "ocr")
+    monkeypatch.setattr(
+        "freefall.capture.visual._ocr",
+        lambda *_: {
+            "ocr": "tesseract",
+            "words": [{"xywh": [20, 10, 40, 20], "text": "private-screen", "confidence": 95}],
+        },
+    )
+    frame = canvas()
+    frame.meta["canvas_boxes"] = [[7, 200, 130, 240, 100]]
+    data = observe(frame, has_elements=True)
+    assert data["canvases"][0]["words"][0]["xywh"] == [220, 140, 40, 20]
+    prompt = visual_lines(data, frame, "norm1000")
+    assert prompt[0] == "Canvas [312, 361, 375, 278]:"
+    assert "private-screen" in prompt[-1]
+    assert "private-screen" not in str(visual_lines(data, frame, "norm1000", text=False))
+    assert observe(frame, platform="macos") is None
+
+
 def test_canvas_vision_requires_matched_geometry_and_does_not_reuse_stale_crops(monkeypatch):
     monkeypatch.setenv("TUXDIVE_VISUAL", "regions")
     vision, frame, tree = CanvasVision(), canvas(), snapshot()

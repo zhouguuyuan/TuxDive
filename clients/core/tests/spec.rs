@@ -120,6 +120,7 @@ fn client_payloads_fit_the_spec() {
             changed_rect: Some(vec![]),
             region: Some([0.0; 4]),
             windows: Some(1),
+            canvas_boxes: vec![[7, 0, 0, 2, 3]],
             captured: Some(0.5),
         },
     );

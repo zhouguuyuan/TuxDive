@@ -372,6 +372,11 @@ impl<T: Transport> Client<T> {
             changed_rect: None,
             region: private.then_some(plan.region),
             windows: plan.windows,
+            canvas_boxes: if private {
+                self.b.capture.take_canvas_boxes()
+            } else {
+                vec![]
+            },
             captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;

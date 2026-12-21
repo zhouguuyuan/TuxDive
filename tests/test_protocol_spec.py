@@ -246,6 +246,36 @@ def confirmed_combo(session) -> str:
     raise AssertionError(f"the gate confirms none of {DELETING_COMBOS} on {gate.platform}")
 
 
+def test_canvas_boxes_only_affect_the_matching_linux_private_frame(monkeypatch):
+    monkeypatch.setenv("TUXDIVE_VISUAL", "auto")
+
+    async def run():
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:search"), FakeWS())
+        await s.create(
+            {**DEFS["SessionCreate"]["examples"][0], "platform": "linux", "target_app": "Fixture", "capture": "app"}
+        )
+        sent = []
+        for seq in (17, 18):
+            s.media(HEADER.pack(1, 0.5, seq) + jpeg())
+        boxes = [[7, 20, 10, 80, 40]]
+        await client_says(s, "media.frame.meta", sent, seq=18, canvas_boxes=boxes)
+        f = s.ring.newest()
+        assert f is not None and f.seq == 18
+        result = await s.visual.observe(f, s.platform, has_elements=True)
+        assert result and result["canvases"][0]["xywh"] == boxes[0][1:]
+        assert all("canvas_boxes" not in old.meta for old in s.ring.latest(2) if old.seq == 17)
+        with pytest.raises(ValueError, match="outside frame"):
+            await client_says(s, "media.frame.meta", sent, seq=17, canvas_boxes=[[7, 120, 10, 80, 40]])
+        s.capture_mode = "screen"
+        s.media(HEADER.pack(1, 0.6, 19) + jpeg())
+        await client_says(s, "media.frame.meta", sent, seq=19, canvas_boxes=boxes)
+        latest = s.ring.newest()
+        assert latest is not None and "canvas_boxes" not in latest.meta
+        assert await s.visual.observe(latest, s.platform, has_elements=True) is None
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("brain_os", ["darwin", "win32"])
 def test_every_frame_of_a_fake_dry_run_session_validates(brain_os, monkeypatch):
     # Both key-name rules run on every host: the Windows one as a brain on

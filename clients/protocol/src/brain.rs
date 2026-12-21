@@ -201,6 +201,8 @@ pub struct FrameMeta {
     pub region: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_boxes: Option<Vec<[u32; 5]>>,
     /// When the pixels were captured, on the client clock of `ts` and a
     /// command result's `at` (never later than `ts`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

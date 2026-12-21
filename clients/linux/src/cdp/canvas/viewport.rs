@@ -89,8 +89,7 @@ pub(super) fn project(obs: &mut Observer, out: &mut Value) -> Result<(), String>
     if metrics(obs)?.as_ref() != Some(&view) {
         return Ok(());
     }
-    out["viewportCSS"] =
-        json!({"pageX":view.page_x,"pageY":view.page_y,"width":view.client_width,"height":view.client_height});
+    out["viewportCSS"] = json!({"pageX":view.page_x,"pageY":view.page_y,"width":view.client_width,"height":view.client_height,"zoom":view.zoom});
     for (canvas, rect) in out["canvases"].as_array_mut().unwrap().iter_mut().zip(projected) {
         if let Some(rect) = rect {
             canvas["viewportXYWH"] = json!(rect);

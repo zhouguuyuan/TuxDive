@@ -177,6 +177,62 @@ impl DbusSource {
         })
     }
 
+    /// Resolve Chromium's primary web content, not an arbitrary descendant such
+    /// as a toolbar, iframe or docked developer tools. Never follow foreign buses.
+    pub(crate) fn web_document(&mut self, app: &ObjRef, window: [i32; 4]) -> Option<(ObjRef, [i32; 4], String)> {
+        use crate::atspi::has_state;
+        const FRAME: u32 = 23;
+        const DOCUMENT_WEB: u32 = 95;
+        const ACTIVE: u32 = 1;
+        const EMBEDS: u32 = 13;
+        type Relation = (u32, Vec<(String, OwnedObjectPath)>);
+        let frames = self.children(app).ok()?;
+        let [frame] = frames.as_slice() else { return None };
+        if frame.bus != app.bus {
+            return None;
+        }
+        let guard = zbus::block_on(self.read_guard(frame)).ok()?;
+        if guard.role != FRAME || !has_state(&guard.states, ACTIVE) || !guard.readable(false) {
+            return None;
+        }
+        let extents = |path: &str| -> Option<[i32; 4]> {
+            let (x, y, w, h) = self
+                .call(&app.bus, path, COMPONENT, "GetExtents", &(COORD_SCREEN,))
+                .ok()?;
+            Some([x, y, w, h])
+        };
+        if extents(&frame.path)? != window {
+            return None;
+        }
+        let relations: Vec<Relation> = self
+            .call(&app.bus, &frame.path, ACCESSIBLE, "GetRelationSet", &())
+            .ok()?;
+        let mut embeds = relations.into_iter().filter(|r| r.0 == EMBEDS).flat_map(|r| r.1);
+        let (bus, path) = embeds.next()?;
+        if bus != app.bus || embeds.next().is_some() {
+            return None;
+        }
+        let doc = ObjRef {
+            bus,
+            path: path.to_string(),
+        };
+        let guard = zbus::block_on(self.read_guard(&doc)).ok()?;
+        if guard.role != DOCUMENT_WEB || !guard.readable(false) {
+            return None;
+        }
+        let bounds = extents(&doc.path)?;
+        let url: String = self
+            .call(
+                &app.bus,
+                &doc.path,
+                "org.a11y.atspi.Document",
+                "GetAttributeValue",
+                &("URI",),
+            )
+            .ok()?;
+        (!url.is_empty()).then_some((doc, bounds, url))
+    }
+
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
     where
         B: Serialize + DynamicType,

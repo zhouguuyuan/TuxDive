@@ -750,6 +750,20 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        # Estimates belong to exactly one Linux Private JPEG, never an action table.
+                        if self.platform == "linux" and self.private_capture and "canvas_boxes" in d:
+                            boxes = d["canvas_boxes"]
+                            if not isinstance(boxes, list) or len(boxes) > 16:
+                                raise ValueError("invalid Canvas boxes")
+                            for box in boxes:
+                                if not isinstance(box, list) or len(box) != 5 or not all(type(v) is int for v in box):
+                                    raise ValueError("invalid Canvas box")
+                                node, x, y, w, h = box
+                                if not (
+                                    0 < node <= 0xFFFFFFFF and 0 <= x < x + w <= f.width and 0 <= y < y + h <= f.height
+                                ):
+                                    raise ValueError("Canvas box outside frame")
+                            f.meta["canvas_boxes"] = boxes
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.
