@@ -389,18 +389,22 @@ The one-time `Accessibility.enable` setup took 38.327 ms in this run; the Rust a
 
 ### Canvas compositor layers (opt-in)
 
-A browser Canvas has no DOM children, but Chromium's `LayerTree` domain can expose the compositor geometry that owns it. TuxDive now provides a separate observation-only helper; it does not make this path part of the normal planner, input executor or screenshot flow:
+Canvas drawing commands do not create DOM elements. Chromium's `LayerTree` can still identify the compositor layers associated with a canvas. This standalone reader does not change the normal planner, input executor or screenshot flow:
 
 ```bash
 make linux-canvas
 # PAGE_WS_URL must be copied from the user-selected page target of a
 # browser that the user intentionally started with a loopback CDP endpoint.
-printf '%s\\n' "$PAGE_WS_URL" | .venv/bin/tuxdive-canvas "$BROWSER_PID"
+printf '%s\n' "$PAGE_WS_URL" | .venv/bin/tuxdive-canvas "$BROWSER_PID"
 ```
 
-The helper accepts only `ws://127.0.0.1:PORT/devtools/page/ID`, verifies the exact established TCP socket belongs to `BROWSER_PID`, checks `/proc/$BROWSER_PID` start time before and after connecting, enables `LayerTree`, and reads `DOMSnapshot` only to match Canvas `backendNodeId` values to compositor layers. It emits only `layerStatus`, Canvas document bounds, layer IDs, parent IDs, offsets, sizes, transforms, paint counts and `drawsContent`; it does not emit the DOM string table, labels, text, attributes, form values or debug labels. It never evaluates JavaScript, calls `Page.captureScreenshot`, sends input, follows a redirect or connects to a non-loopback host.
+The reader accepts only `ws://127.0.0.1:PORT/devtools/page/ID`. It checks the established socket against the browser PID and its start time before the WebSocket handshake. It receives a [DOM snapshot](https://github.com/ChromeDevTools/devtools-protocol/blob/master/pdl/domains/DOMSnapshot.pdl) locally, but does not output DOM text, attributes, form values, URLs or debug labels. It never evaluates JavaScript, forces a redraw, takes a screenshot, sends input or follows redirects.
 
-`layerStatus` distinguishes `available` (a layer tree event with exact `backendNodeId` ownership), `not-composited` (Chromium reported no compositor tree), and `no-event` (the target did not publish a tree during the bounded read). A Canvas without a dedicated compositor layer is not assigned one by size or position. Chromium can publish a layer event only after a paint or compositing change, so `no-event` is an honest missing-data state, not a reason to mutate the page or force a redraw. Static canvases and pages without `will-change`, transforms or other compositor requirements may therefore still need the pixel/OCR path. The helper reads the first document in the selected page; it does not flatten cross-origin frames.
+- `documents` preserves every document in the selected target's snapshot, including wrappers without canvases. `parentDocumentIndex` and `ownerBackendNodeId` come from Chromium's `contentDocumentIndex` links. The reader does not attach to separate iframe targets.
+- `canvases` carries `documentIndex`, the resolved `frameId` when available, and `documentXYWH` in that document's coordinates, **not screen coordinates**. Only exact `backendNodeId` matches populate `layerIds`. Equal sizes or positions are not evidence of ownership.
+- `layers` contains compositor geometry, parent IDs and paint counters. `layerStatus: available` means a tree arrived, not that every canvas has a layer. `not-composited` means Chromium reported no tree; `no-event` means none arrived during the bounded read. Neither displaces pixel/OCR observation.
+
+Run `.venv/bin/python -I scripts/check_linux_canvas.py` with sandboxed Chromium installed. It launches a temporary profile and checks two equal-sized canvases at identical document-local coordinates, separated by a canvas-free iframe. It also checks PID rejection and that a synthetic password value and page URL stay out of the output.
 
 This benchmark is not a product execution mode yet. The normal path remains: one user sentence → the unchanged Freefall planner/decider/safety/executor chain → Linux client action. Structured observation remains an input-side optimization and does not introduce a new Brain or command protocol.
 

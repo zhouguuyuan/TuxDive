@@ -122,38 +122,75 @@ fn map_canvas(dom: &Value, event: Option<Value>) -> Result<Value, String> {
             by_node.entry(id).or_default().push(&layer.layer_id);
         }
     }
-    // A subframe has its own document origin. Do not flatten it into the main document.
+    // Keep each document separate. A frame has its own document context; do not
+    // flatten it into the main document or infer an origin from untrusted data.
     let strings = dom["strings"].as_array().ok_or("missing DOM strings")?;
-    let doc = &dom["documents"][0];
-    let nodes = &doc["nodes"];
-    let layout = &doc["layout"];
-    let indices = layout["nodeIndex"].as_array().ok_or("missing DOM layout")?;
+    let documents = dom["documents"]
+        .as_array()
+        .filter(|docs| !docs.is_empty())
+        .ok_or("missing DOM documents")?;
+    let mut frames = Vec::with_capacity(documents.len());
     let mut canvases = Vec::new();
-    for (row, index) in indices.iter().enumerate() {
-        let Some(i) = index.as_u64().map(|n| n as usize) else {
-            continue;
-        };
-        let name = nodes["nodeName"][i]
-            .as_u64()
-            .and_then(|n| strings.get(n as usize))
-            .and_then(Value::as_str);
-        if !name.is_some_and(|name| name.eq_ignore_ascii_case("canvas")) {
-            continue;
+    for (document_index, doc) in documents.iter().enumerate() {
+        let nodes = &doc["nodes"];
+        let layout = &doc["layout"];
+        let indices = layout["nodeIndex"].as_array().ok_or("missing DOM layout")?;
+        // captureSnapshot encodes FrameId as a StringIndex, unlike Page.getFrameTree.
+        let frame_id = super::string_at(strings, &doc["frameId"]);
+        let mut frame = json!({"documentIndex": document_index});
+        if !frame_id.is_empty() {
+            frame["frameId"] = json!(frame_id);
         }
-        let Some(id) = nodes["backendNodeId"][i].as_u64() else {
-            continue;
-        };
-        let Ok(bounds) = serde_json::from_value::<[f64; 4]>(layout["bounds"][row].clone()) else {
-            continue;
-        };
-        if bounds[2] > 0.0 && bounds[3] > 0.0 {
-            canvases.push(json!({
-                "backendNodeId": id, "documentXYWH": bounds,
-                "layerIds": by_node.get(&id).map(Vec::as_slice).unwrap_or_default(),
-            }));
+        frames.push(frame);
+        for (row, index) in indices.iter().enumerate() {
+            let Some(i) = index.as_u64().map(|n| n as usize) else {
+                continue;
+            };
+            let name = nodes["nodeName"][i]
+                .as_u64()
+                .and_then(|n| strings.get(n as usize))
+                .and_then(Value::as_str);
+            if !name.is_some_and(|name| name.eq_ignore_ascii_case("canvas")) {
+                continue;
+            }
+            let Some(id) = nodes["backendNodeId"][i].as_u64() else {
+                continue;
+            };
+            let Ok(bounds) = serde_json::from_value::<[f64; 4]>(layout["bounds"][row].clone()) else {
+                continue;
+            };
+            if bounds[2] > 0.0 && bounds[3] > 0.0 {
+                let mut canvas = json!({
+                    "backendNodeId": id, "documentIndex": document_index, "documentXYWH": bounds,
+                    "layerIds": by_node.get(&id).map(Vec::as_slice).unwrap_or_default(),
+                });
+                if !frame_id.is_empty() {
+                    canvas["frameId"] = json!(frame_id);
+                }
+                canvases.push(canvas);
+            }
         }
     }
-    Ok(json!({"layerStatus":status, "canvases":canvases, "layers":layers}))
+    // RareIntegerData pairs owner node indices with child document indices.
+    // Link after collection so ordering and canvas-free wrapper frames do not matter.
+    for (parent, doc) in documents.iter().enumerate() {
+        let nodes = &doc["nodes"];
+        let links = &nodes["contentDocumentIndex"];
+        if let (Some(owners), Some(children)) = (links["index"].as_array(), links["value"].as_array()) {
+            for (owner, child) in owners.iter().zip(children) {
+                let (Some(i), Some(j)) = (owner.as_u64(), child.as_u64()) else {
+                    continue;
+                };
+                if let (Some(id), Some(frame)) =
+                    (nodes["backendNodeId"][i as usize].as_u64(), frames.get_mut(j as usize))
+                {
+                    frame["parentDocumentIndex"] = json!(parent);
+                    frame["ownerBackendNodeId"] = json!(id);
+                }
+            }
+        }
+    }
+    Ok(json!({"layerStatus":status, "documents":frames, "canvases":canvases, "layers":layers}))
 }
 
 #[cfg(test)]
@@ -163,10 +200,12 @@ mod tests {
     use tungstenite::Message;
 
     fn dom() -> Value {
-        json!({"strings":["CANVAS","INPUT","private-value"], "documents":[{
-            "nodes":{"backendNodeId":[11,12,13], "nodeName":[0,1,0]},
+        json!({"strings":["CANVAS","INPUT","private-value","main-frame","child-frame","IFRAME"], "documents":[{
+            "frameId":3,
+            "nodes":{"backendNodeId":[11,12,13,14], "nodeName":[0,1,0,5],
+                     "contentDocumentIndex":{"index":[3],"value":[1]}},
             "layout":{"nodeIndex":[1,0,2], "bounds":[[0,0,10,10],[35,20,80,30],[12,0,80,30]]}
-        }, {"nodes":{"backendNodeId":[55],"nodeName":[0]},"layout":{"nodeIndex":[0],"bounds":[[0,0,9,9]]}}]})
+        }, {"frameId":4,"nodes":{"backendNodeId":[55],"nodeName":[0]},"layout":{"nodeIndex":[0],"bounds":[[0,0,9,9]]}}]})
     }
 
     fn layer(id: &str, backend: u64) -> Value {
@@ -175,13 +214,21 @@ mod tests {
     }
 
     #[test]
-    fn matches_only_exact_owners_not_equal_sizes_or_iframes() {
+    fn preserves_subframe_identity_and_matches_only_exact_owners() {
         let mut child = layer("3", 11);
         child["parentLayerId"] = json!("2");
         let out = map_canvas(&dom(), Some(json!([layer("1", 12), layer("2", 11), child]))).unwrap();
-        assert_eq!(out["canvases"].as_array().unwrap().len(), 2);
+        assert_eq!(out["canvases"].as_array().unwrap().len(), 3);
         assert_eq!(out["canvases"][0]["layerIds"], json!(["2", "3"]));
+        assert_eq!(out["canvases"][0]["documentIndex"], 0);
+        assert_eq!(out["canvases"][0]["frameId"], "main-frame");
         assert_eq!(out["canvases"][1]["layerIds"], json!([]));
+        assert_eq!(out["canvases"][2]["documentIndex"], 1);
+        assert_eq!(out["canvases"][2]["frameId"], "child-frame");
+        assert_eq!(out["canvases"][2]["layerIds"], json!([]));
+        assert_eq!(out["documents"][1]["parentDocumentIndex"], 0);
+        assert_eq!(out["documents"][1]["ownerBackendNodeId"], 14);
+        assert_eq!(out["canvases"][2]["documentXYWH"], json!([0.0, 0.0, 9.0, 9.0]));
         assert_eq!(out["layers"][2]["parentLayerId"], "2");
         assert!(!out.to_string().contains("private-"));
     }
