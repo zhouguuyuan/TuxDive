@@ -320,8 +320,29 @@ pub struct PublishedFrame {
 }
 
 struct FramePixels {
-    raw: RawFrame,
+    raw: Arc<RawFrame>,
     encoded: OnceLock<EncodedFrame>,
+    /// 上一次发布的像素与缩放结果；不再递归持有更早的帧。
+    previous: Option<PreviousFrame>,
+    /// 发布比较阶段已经发现的源行，避免缩放缓存再扫描一次整帧。
+    changed_rows: Option<Vec<usize>>,
+    /// 已缩放的 RGB 缓存；局部变化时只更新受影响的输出行。
+    prepared: OnceLock<PreparedFrame>,
+}
+
+struct PreviousFrame {
+    raw: Arc<RawFrame>,
+    prepared: Option<PreparedFrame>,
+}
+
+#[derive(Clone)]
+struct PreparedFrame {
+    rect: [i64; 4],
+    max_w: u32,
+    width: u32,
+    height: u32,
+    color: jpeg_encoder::ColorType,
+    data: Vec<u8>,
 }
 
 struct EncodedFrame {
@@ -334,8 +355,11 @@ impl PublishedFrame {
     pub fn new(raw: RawFrame) -> Self {
         Self {
             pixels: Arc::new(FramePixels {
-                raw,
+                raw: Arc::new(raw),
                 encoded: OnceLock::new(),
+                previous: None,
+                changed_rows: None,
+                prepared: OnceLock::new(),
             }),
         }
     }
@@ -350,7 +374,8 @@ impl PublishedFrame {
         data: std::borrow::Cow<'_, [u8]>,
     ) -> Self {
         // 视频流中大量中间帧从未编码。没有可复用的 JPEG 时，避免额外扫描。
-        if let Some(last) = previous.filter(|p| p.pixels.encoded.get().is_some()) {
+        let previous_encoded = previous.filter(|p| p.pixels.encoded.get().is_some());
+        if let Some(last) = previous_encoded {
             let raw = last.raw();
             if (raw.width, raw.height, raw.stride, raw.format) == (width, height, stride, format)
                 && raw.data.len() == data.len()
@@ -363,13 +388,36 @@ impl PublishedFrame {
                 };
             }
         }
-        Self::new(RawFrame {
+        let changed_rows = previous_encoded.and_then(|last| {
+            let raw = last.raw();
+            let track = (raw.width, raw.height, raw.stride, raw.format) == (width, height, stride, format)
+                && raw.data.len() == data.len()
+                && last.pixels.prepared.get().is_some();
+            track.then(|| {
+                raw.data
+                    .chunks(stride)
+                    .zip(data.chunks(stride))
+                    .enumerate()
+                    .filter_map(|(row, (old, new))| (old != new).then_some(row))
+                    .collect()
+            })
+        });
+        let mut current = Self::new(RawFrame {
             width,
             height,
             stride,
             format,
             data: data.into_owned(),
-        })
+        });
+        if let Some(previous) = previous {
+            let pixels = Arc::get_mut(&mut current.pixels).expect("new frame has one owner");
+            pixels.previous = Some(PreviousFrame {
+                raw: Arc::clone(&previous.pixels.raw),
+                prepared: previous.pixels.prepared.get().cloned(),
+            });
+            pixels.changed_rows = changed_rows;
+        }
+        current
     }
 
     pub fn raw(&self) -> &RawFrame {
@@ -383,14 +431,121 @@ impl PublishedFrame {
             }
             return self.raw().encode(rect, max_w, owner);
         }
-        let frame = self.raw().encode(rect, max_w, owner)?;
-        // 只记第一次成功的结果；并发读者即便先完成，也不影响本次返回值。
+        if self.pixels.prepared.get().is_none() {
+            if let Some(prepared) = self.prepare_scaled(rect, max_w)? {
+                let _ = self.pixels.prepared.set(prepared);
+            }
+        }
+        let frame = if let Some(prepared) = self
+            .pixels
+            .prepared
+            .get()
+            .filter(|p| p.rect == rect && p.max_w == max_w)
+        {
+            Frame {
+                jpeg: pixels::encode_jpeg(
+                    &prepared.data,
+                    prepared.width,
+                    prepared.height,
+                    prepared.color,
+                    pixels::JPEG_QUALITY,
+                )?,
+                width: prepared.width,
+                height: prepared.height,
+                owner,
+            }
+        } else {
+            self.raw().encode(rect, max_w, owner)?
+        };
         let _ = self.pixels.encoded.set(EncodedFrame {
             rect,
             max_w,
             frame: frame.clone(),
         });
         Ok(frame)
+    }
+
+    fn prepare_scaled(&self, rect: [i64; 4], max_w: u32) -> Result<Option<PreparedFrame>, String> {
+        let raw = &self.pixels.raw;
+        let [x, y, w, h] = rect;
+        let inside =
+            x >= 0 && y >= 0 && w > 0 && h > 0 && x <= i64::from(raw.width) - w && y <= i64::from(raw.height) - h;
+        let scale = pixels::scale_factor(w as u32, max_w);
+        if !inside
+            || !(2..=4).contains(&scale)
+            || !matches!(raw.format, pixels::PixelFormat::BGRX | pixels::PixelFormat::RGBX)
+        {
+            return Ok(None);
+        }
+        raw.check_packed()?;
+        let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+        let color = if raw.format == pixels::PixelFormat::BGRX {
+            jpeg_encoder::ColorType::Bgr
+        } else {
+            jpeg_encoder::ColorType::Rgb
+        };
+        let (width, height) = (w / scale, h / scale);
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let mut data = vec![0; width * height * 3];
+        let layout_matches = self.pixels.previous.as_ref().is_some_and(|previous| {
+            let p = &previous.raw;
+            p.width == raw.width && p.height == raw.height && p.stride == raw.stride && p.format == raw.format
+        });
+        if let Some(previous) = self.pixels.previous.as_ref().filter(|_| layout_matches) {
+            if let Some(old) = previous.prepared.as_ref().filter(|p| {
+                p.rect == rect && p.max_w == max_w && p.width as usize == width && p.height as usize == height
+            }) {
+                if let Some(changed_rows) = self.pixels.changed_rows.as_ref() {
+                    data.copy_from_slice(&old.data);
+                    for row in 0..height {
+                        let start_row = y + row * scale;
+                        let end_row = start_row + scale;
+                        if changed_rows
+                            .binary_search_by(|source| {
+                                if *source < start_row {
+                                    std::cmp::Ordering::Less
+                                } else if *source >= end_row {
+                                    std::cmp::Ordering::Greater
+                                } else {
+                                    std::cmp::Ordering::Equal
+                                }
+                            })
+                            .is_ok()
+                        {
+                            let source = y + row * scale;
+                            let start = source * raw.stride + x * 4;
+                            pixels::scale::reduce_range::<4>(
+                                &raw.data[start..],
+                                w,
+                                raw.stride,
+                                scale,
+                                &mut data[row * width * 3..(row + 1) * width * 3],
+                            );
+                        }
+                    }
+                    return Ok(Some(PreparedFrame {
+                        rect,
+                        max_w,
+                        width: width as u32,
+                        height: height as u32,
+                        color,
+                        data,
+                    }));
+                }
+            }
+        }
+        let start = y * raw.stride + x * 4;
+        data.copy_from_slice(&pixels::scale::reduce::<4>(&raw.data[start..], w, h, raw.stride, scale));
+        Ok(Some(PreparedFrame {
+            rect,
+            max_w,
+            width: width as u32,
+            height: height as u32,
+            color,
+            data,
+        }))
     }
 }
 
@@ -882,6 +1037,63 @@ mod tests {
         }
         raw.data.fill(0);
         assert_ne!(raw.data, same.raw().data);
+    }
+
+    #[test]
+    fn scaled_local_changes_reuse_unchanged_output_rows_without_changing_jpeg() {
+        for format in [PixelFormat::BGRX, PixelFormat::RGBX] {
+            let old = synthetic_frame(257, 97, format, 11);
+            let previous = PublishedFrame::new(old.clone());
+            let rect = old.full_rect();
+            let first = previous.encode(rect, 128, None).unwrap();
+            assert_eq!(first.width, 85);
+            assert!(previous.pixels.prepared.get().is_some());
+            for (row, byte) in [(0, 1), (17, 53), (31, 117), (95, 211)] {
+                let mut changed = old.clone();
+                changed.data[row * changed.stride + 37 * 4 + 1] ^= byte;
+                let next = PublishedFrame::from_buffer(
+                    Some(&previous),
+                    [changed.width, changed.height],
+                    changed.stride,
+                    changed.format,
+                    changed.data.as_slice().into(),
+                );
+                let got = next.encode(rect, 128, None).unwrap();
+                let expected = changed.encode(rect, 128, None).unwrap();
+                assert_eq!(got.width, expected.width);
+                assert_eq!(got.height, expected.height);
+                assert_eq!(got.jpeg, expected.jpeg, "{format:?} row={row}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：局部缩放缓存与完整缩放的同路径对照"]
+    fn local_change_cost() {
+        for (label, w, h, cap) in [("1080p", 1920, 1080, 1280), ("4K", 3840, 2160, 1280)] {
+            let old = synthetic_frame(w, h, PixelFormat::BGRX, 0);
+            let previous = PublishedFrame::new(old.clone());
+            let rect = old.full_rect();
+            previous.encode(rect, cap, None).unwrap();
+            for (change, row) in [("first", 0), ("middle", h / 2), ("last", h - 1)] {
+                let mut new = old.clone();
+                new.data[row as usize * new.stride + 17 * 4] ^= 255;
+                pixels::compare_cost(&format!("{label} {change}"), ["full scale", "changed rows"], |reuse| {
+                    let f = PublishedFrame::from_buffer(
+                        Some(&previous),
+                        [w, h],
+                        new.stride,
+                        new.format,
+                        new.data.as_slice().into(),
+                    );
+                    if reuse {
+                        f.encode(rect, cap, None).unwrap().jpeg
+                    } else {
+                        f.raw().encode(rect, cap, None).unwrap().jpeg
+                    }
+                });
+            }
+        }
     }
 
     #[test]

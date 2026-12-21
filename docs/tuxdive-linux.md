@@ -285,6 +285,31 @@ From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --feat
 
 A late mismatch missed by the preliminary checks costs a scan **and** a copy. Unencoded intermediate frames skip comparison. These measurements include preparation from a borrowed buffer, scaling and encoding, not a live PipeWire callback, DMA-BUF synchronization, real hit rates or network traffic.
 
+### Local-change handling
+
+A changed PipeWire publication cannot safely splice JPEG bytes without changing the JPEG stream: the existing encoder has no restart boundaries, and DC predictors and Huffman state cross MCU rows. TuxDive therefore keeps the byte-exact JPEG path. When the previous publication has already produced the same packed 2×, 3× or 4× scaled crop, the exact publication comparison records the changed source rows once. The next frame clones the previous scaled RGB buffer and recomputes only output rows whose source box contains a changed row, then encodes the complete RGB buffer with the existing quality and color layout. This preserves complete-frame delivery, pixel precision and decoder compatibility.
+
+The optimization is intentionally narrow. Full-size frames already pass source rows directly to JPEG; private X11 composition still uses its black-backed canvas; unusual pixel layouts, changed dimensions/stride/format, changed crop or width cap, and missing previous scaled data take the established full path. A local change can still be slower end to end when JPEG encoding dominates, so the benchmark reports the whole path rather than claiming the scaling saving is an end-to-end multiplier.
+
+The regression test `scaled_local_changes_reuse_unchanged_output_rows_without_changing_jpeg` checks BGRx and RGBx, odd dimensions and changes in the first, middle and final source bands against a fresh encode byte-for-byte. Reproduce the alternating release benchmark from `clients/` with:
+
+```bash
+cargo test --release --locked -j1 -p freefall-linux --lib publication_cost --ignored --nocapture
+```
+
+The benchmark includes the publication comparison, row-cache preparation and complete JPEG encoding. It is an in-memory synthetic-frame measurement and excludes PipeWire synchronization, compositor delivery, network, model inference and actions. On 2026-12-20, a release build on this machine measured the same-path full-scale control versus changed-row reuse (median / p95, ms):
+
+| Frame and changed band | Full scale | Changed rows |
+|---|---:|---:|
+| 1080p, first | 8.835 / 9.142 | 8.370 / 9.086 |
+| 1080p, middle | 8.980 / 9.392 | 8.511 / 8.776 |
+| 1080p, last | 9.026 / 9.418 | 8.595 / 9.058 |
+| 4K, first | 18.352 / 18.719 | 16.444 / 16.998 |
+| 4K, middle | 18.775 / 20.909 | 16.992 / 18.524 |
+| 4K, last | 19.359 / 21.125 | 17.370 / 20.825 |
+
+These are component-path comparisons with complete JPEG encoding, not an end-to-end frame-rate claim. The measured median saving was 0.43–0.46 ms at 1080p and 1.78–1.99 ms at 4K for one changed source row; larger dirty areas naturally reduce the saving.
+
 The Python Brain also compares each immutable packet's length and JPEG bytes [in place](https://docs.python.org/3/library/stdtypes.html#bytes.startswith) before slicing. On an exact repeat it reuses the validated payload, not the observation or privacy decision. A separate local comparison with `950d04a` alternated 31 prebuilt packets per implementation using the same synthetic 1,149,626-byte JPEG. Median / p95 `Session.media` time fell from 96.2 / 147.0 to 58.1 / 93.1 µs. A separate `tracemalloc` sample during one repeat measured 1,149,803 versus 968 bytes of peak new Python allocations, excluding the incoming packet. Run `PYTHONPATH=src .venv/bin/python -m pytest tests/test_frame_receive.py` from the repository root to check exact matching, fresh metadata, guard behavior and the absence of a repeat payload slice.
 
 ### Private window composition

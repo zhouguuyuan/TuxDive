@@ -106,6 +106,18 @@ fn blocks<const C: usize, const K: usize>(data: &[u8], width: usize, height: usi
     out
 }
 
+/// 只写输出中的一段连续行。调用方提供的 data 从对应的源行开始，
+/// 因而局部变化无需重新计算前面或后面的缩放结果。
+pub(crate) fn reduce_range<const C: usize>(data: &[u8], width: usize, stride: usize, k: usize, out: &mut [u8]) {
+    let w = width / k;
+    match k {
+        2 => block_rows::<C, 2>(data, w, stride, out),
+        3 => block_rows::<C, 3>(data, w, stride, out),
+        4 => block_rows::<C, 4>(data, w, stride, out),
+        _ => unreachable!("unsupported box size"),
+    }
+}
+
 fn block_rows<const C: usize, const K: usize>(data: &[u8], w: usize, stride: usize, out: &mut [u8]) {
     for (y, dest) in out.chunks_exact_mut(w * 3).enumerate() {
         let rows = std::array::from_fn::<_, K, _>(|i| {

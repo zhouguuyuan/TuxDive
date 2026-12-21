@@ -82,7 +82,7 @@ impl RawFrame {
         }))
     }
 
-    fn check_packed(&self) -> Result<(), String> {
+    pub(crate) fn check_packed(&self) -> Result<(), String> {
         pixels::check_rows(
             self.data.len(),
             self.width as usize * 4,
