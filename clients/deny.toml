@@ -32,6 +32,10 @@ allow = [
   # Independent JPEG Group License, permissive (FSF free); jpeg-encoder, Linux client.
   "IJG",
 ]
+# 仅限当前 Linux TurboJPEG 加载器；升级时重新核对随包分发的版权及许可声明。
+exceptions = [
+  { crate = "libloading@0.8.9", allow = ["ISC"] },
+]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 
 [bans]
