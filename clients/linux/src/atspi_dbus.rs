@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
-use crate::atspi::{Change, Changes, NodeInfo, ObjRef, Source, press_action_index};
+use crate::atspi::{BATCH, Change, Changes, NodeInfo, NodeRead, ObjRef, Source, press_action_index};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -315,9 +315,8 @@ impl DbusSource {
         })
     }
 
-    async fn read_info(&self, o: &ObjRef) -> Result<NodeInfo, String> {
+    async fn read_attributes(&self, o: &ObjRef, mut info: NodeInfo) -> Result<NodeInfo, String> {
         let (b, p) = (o.bus.as_str(), o.path.as_str());
-        let mut info = self.read_guard(o).await?;
         if !info.readable(p == ROOT) {
             return Ok(info);
         }
@@ -354,6 +353,18 @@ impl DbusSource {
                 .map(|(x, y, w, h)| [x, y, w, h]);
         }
         Ok(info)
+    }
+
+    async fn read_child(&self, obj: &ObjRef, guard: NodeInfo) -> Option<NodeRead> {
+        let info = self.read_attributes(obj, guard).await.ok()?;
+        let value = if info.needs_text(false) {
+            self.call_async(&obj.bus, &obj.path, TEXT, "GetText", &(0i32, crate::atspi::MAX_TEXT))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        Some((info, value))
     }
 
     async fn connection_pid(&self, bus: &str) -> Option<u32> {
@@ -397,6 +408,33 @@ impl DbusSource {
                 .collect(),
         )
     }
+}
+
+// 同一观察内，布局变化的祖先也可能是脏节点。守卫只读状态与角色，不读控件内容。
+// 从末尾划分批次，保证所有脏节点一起在最后一批核验，避免等待更深父链时复用旧检查。
+async fn change_guards<'a, F>(
+    ancestors: &'a [ObjRef],
+    dirty: &'a [ObjRef],
+    read: impl Fn(&'a ObjRef) -> F,
+) -> Option<Vec<NodeInfo>>
+where
+    F: Future<Output = Result<NodeInfo, String>>,
+{
+    let checks: Vec<_> = ancestors.iter().filter(|o| !dirty.contains(o)).chain(dirty).collect();
+    let mut guards = Vec::with_capacity(dirty.len());
+    for batch in checks.rchunks(BATCH).rev() {
+        let results = join_all(batch.iter().copied().map(&read)).await;
+        for (&obj, result) in batch.iter().zip(results) {
+            let guard = result.ok()?;
+            if !guard.readable(obj.path == ROOT) {
+                return None;
+            }
+            if dirty.contains(obj) {
+                guards.push(guard);
+            }
+        }
+    }
+    Some(guards)
 }
 
 impl Source for DbusSource {
@@ -456,31 +494,26 @@ impl Source for DbusSource {
     }
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
-        zbus::block_on(self.read_info(o))
+        zbus::block_on(async { self.read_attributes(o, self.read_guard(o).await?).await })
     }
 
     fn ancestors_readable(&mut self, objects: &[ObjRef]) -> bool {
-        zbus::block_on(join_all(objects.iter().map(|obj| async {
-            self.read_guard(obj)
-                .await
-                .is_ok_and(|info| info.readable(obj.path == ROOT))
-        })))
-        .into_iter()
-        .all(|ok| ok)
+        zbus::block_on(change_guards(objects, &[], |obj| self.read_guard(obj))).is_some()
     }
 
-    fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<(NodeInfo, Option<String>)>> {
-        zbus::block_on(join_all(objects.iter().map(|obj| async {
-            let info = self.read_info(obj).await.ok()?;
-            let value = if info.needs_text(false) {
-                self.call_async(&obj.bus, &obj.path, TEXT, "GetText", &(0i32, crate::atspi::MAX_TEXT))
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-            Some((info, value))
-        })))
+    fn read_changes(&mut self, ancestors: &[ObjRef], dirty: &[ObjRef]) -> Option<Vec<Option<NodeRead>>> {
+        zbus::block_on(async {
+            let guards = change_guards(ancestors, dirty, |obj| self.read_guard(obj)).await?;
+            Some(join_all(dirty.iter().zip(guards).map(|(o, guard)| self.read_child(o, guard))).await)
+        })
+    }
+
+    fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<NodeRead>> {
+        zbus::block_on(join_all(
+            objects
+                .iter()
+                .map(|obj| async { self.read_child(obj, self.read_guard(obj).await.ok()?).await }),
+        ))
     }
 
     fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
@@ -548,6 +581,51 @@ impl Source for DbusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_guards_preserve_dirty_order_and_stop_before_content_on_failure() {
+        use crate::atspi::tests::{obj, showing};
+        use std::cell::RefCell;
+        let mut ancestors = vec![obj(":1.5", ROOT)];
+        ancestors.extend((1..=BATCH).map(|i| obj(":1.5", &format!("/parent{i}"))));
+        let dirty = [obj(":1.5", "/child"), ancestors[1].clone(), ancestors[3].clone()];
+        let calls = RefCell::new(Vec::new());
+        let check = |blocked: &str| {
+            zbus::block_on(change_guards(&ancestors, &dirty, |o| {
+                calls.borrow_mut().push(o.clone());
+                std::future::ready(if o.path == blocked && blocked == "/child" {
+                    Err("gone".into())
+                } else {
+                    Ok(NodeInfo {
+                        role_name: o.path.clone(),
+                        role: if o.path == blocked {
+                            crate::atspi::ROLE_PASSWORD_TEXT
+                        } else {
+                            0
+                        },
+                        states: if o.path == ROOT { vec![] } else { showing() },
+                        ..Default::default()
+                    })
+                })
+            }))
+        };
+        let guards = check("").unwrap();
+        assert_eq!(calls.borrow().len(), ancestors.len() + 1);
+        assert!(
+            ancestors
+                .iter()
+                .all(|o| calls.borrow().iter().filter(|v| *v == o).count() == 1)
+        );
+        assert_eq!(
+            guards.iter().map(|g| &g.role_name).collect::<Vec<_>>(),
+            dirty.each_ref().map(|o| &o.path)
+        );
+        calls.borrow_mut().clear();
+        assert!(check(ROOT).is_none());
+        assert!(!calls.borrow().contains(&dirty[0]));
+        assert!(check("/parent1").is_none());
+        assert!(check("/child").is_none());
+    }
 
     #[test]
     fn coalesces_only_local_changes_and_never_downgrades_a_full_refresh() {

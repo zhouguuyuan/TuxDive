@@ -208,6 +208,9 @@ pub enum Changes {
     Full,
 }
 
+/// 经过读取规则过滤的节点及其可选正文。
+pub type NodeRead = (NodeInfo, Option<String>);
+
 /// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
 /// not password text.
 pub trait Source {
@@ -236,8 +239,15 @@ pub trait Source {
     fn ancestors_readable(&mut self, _objects: &[ObjRef]) -> bool {
         false
     }
+    /// 同一轮刷新中先核验全部祖先，再请求脏对象的属性和正文。
+    fn read_changes(&mut self, ancestors: &[ObjRef], dirty: &[ObjRef]) -> Option<Vec<Option<NodeRead>>> {
+        if !ancestors.chunks(BATCH).all(|chunk| self.ancestors_readable(chunk)) {
+            return None;
+        }
+        Some(self.read_children(dirty))
+    }
     /// 仅接收已验证归属和祖先的非根节点，按原顺序保留失败项的位置。
-    fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<(NodeInfo, Option<String>)>> {
+    fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<NodeRead>> {
         objects
             .iter()
             .map(|obj| {

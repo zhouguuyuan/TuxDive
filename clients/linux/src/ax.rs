@@ -203,13 +203,10 @@ impl Snapshot {
         }
         // 祖先可能没有发出事件。先只读状态和角色，整条路径仍可见才允许请求属性和正文。
         let guards: Vec<_> = ancestors.into_iter().map(|i| self.object(i)).collect();
-        if !guards.chunks(atspi::BATCH).all(|chunk| src.ancestors_readable(chunk)) {
-            return None;
-        }
-        self.apply(positions, src.read_children(&batch))
+        self.apply(positions, src.read_changes(&guards, &batch)?)
     }
 
-    fn apply(&mut self, positions: Vec<usize>, results: Vec<Option<(atspi::NodeInfo, Option<String>)>>) -> Option<()> {
+    fn apply(&mut self, positions: Vec<usize>, results: Vec<Option<atspi::NodeRead>>) -> Option<()> {
         if results.len() != positions.len() {
             return None;
         }
