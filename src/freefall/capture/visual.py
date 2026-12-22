@@ -9,13 +9,13 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import weakref
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from ..platforms import resolve_platform
 from ..types import Frame
+from ._tesseract import OCRWorker
 
 
 _EDGE = [0] * 96 + [255] * 160
@@ -79,32 +79,22 @@ def _words(tsv: str, size: tuple[int, int]) -> list[dict]:
     return words
 
 
-def _ocr(gray: Image.Image, lang: str, psm: str = "3") -> dict:
-    # 不把外部 JPEG、文件名、令牌或模型配置传给子进程。仅传入已解码的灰度像素。
+def _ocr(gray: Image.Image, lang: str, psm: str, worker: OCRWorker) -> dict:
     exe = shutil.which("tesseract")
     if not exe:
         return {"ocr": "not-installed"}
     if not re.fullmatch(r"[a-zA-Z_]{2,20}(?:\+[a-zA-Z_]{2,20}){0,3}", lang):
         return {"ocr": "invalid-language"}
-    pgm = f"P5\n{gray.width} {gray.height}\n255\n".encode() + gray.tobytes()
     try:
-        result = subprocess.run(
-            [exe, "stdin", "stdout", "-l", lang, "--psm", psm, "-c", "tessedit_create_tsv=1"],
-            input=pgm,
-            capture_output=True,
-            timeout=float(os.environ.get("TUXDIVE_OCR_TIMEOUT", "1.5")),
-            check=True,
-            env={
-                "OMP_THREAD_LIMIT": "1",
-                "LC_ALL": "C.UTF-8",
-                **{k: os.environ[k] for k in ("TESSDATA_PREFIX",) if k in os.environ},
-            },
-        )
-    except subprocess.TimeoutExpired:
+        timeout = float(os.environ.get("TUXDIVE_OCR_TIMEOUT", "1.5"))
+        if not math.isfinite(timeout) or timeout <= 0:
+            return {"ocr": "timeout"}
+        raw = worker.read(exe, lang, psm, gray.size, gray.tobytes(), timeout)
+    except TimeoutError:
         return {"ocr": "timeout"}
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, ValueError, OverflowError):
         return {"ocr": "unavailable"}
-    return {"ocr": "tesseract", "words": _words(result.stdout.decode(errors="replace"), gray.size)}
+    return {"ocr": "tesseract", "words": _words(raw.decode(errors="replace"), gray.size)}
 
 
 def _decode(frame: Frame, *, draft: bool) -> Image.Image | None:
@@ -132,43 +122,54 @@ def _context(frame: Frame, lang: str | None):
         frame.meta.get("windows"),
         frame.meta.get("hold_generation"),
         lang,
+        os.environ.get("TESSDATA_PREFIX") if lang else None,
+        os.environ.get("TUXDIVE_OCR_ENGINE") if lang else None,
     )
 
 
-def _band(gray: Image.Image, top: int, bottom: int) -> tuple[int, int] | None:
+def _band(gray: Image.Image, top: int, bottom: int, words: list[dict]) -> tuple[int, int] | None:
     # 保留整行上下文，只有穿过连续的纯色行才切分，避免切开旧词或刚出现的新词。
     if bottom - top >= gray.height // 2:
         return None
 
-    def cut(edge, direction):
+    # 中文词框可能伸入空白行。变化行上的旧词必须整词包含，邻行仍由合并时的跨界检查保护。
+    first, last = top, bottom
+    for word in words:
+        _, y, _, h = word["xywh"]
+        if y < bottom and y + h > top:
+            first, last = min(first, y), max(last, y + h)
+
+    def cut(edge, direction, extent):
         for margin in range(12, 77, 4):
             y = edge + direction * margin
             if y <= 0 or y >= gray.height:
                 return max(0, min(y, gray.height))
+            if (y - extent) * direction < 0:
+                continue
             start = y if direction < 0 else y - 4
             lo, hi = gray.crop((0, start, gray.width, start + 4)).getextrema()
             if lo == hi:
                 return y
         return None
 
-    first, last = cut(top, -1), cut(bottom, 1)
+    first, last = cut(top, -1, first), cut(bottom, 1, last)
     if first is None or last is None or last - first > gray.height // 2:
         return None
     return first, last
 
 
-def _read_words(gray: Image.Image, lang: str, prior) -> dict:
+def _read_words(gray: Image.Image, lang: str, prior, worker: OCRWorker) -> dict:
     if not prior or prior[1].get("ocr") != "tesseract":
-        return _ocr(gray, lang)
+        return _ocr(gray, lang, "3", worker)
     old, data = prior
     words = data["words"]
     # 缩略图的变化阈值及客户端的 changed_rect 都可能漏报，必须检查 OCR 的全部输入。
     changed = ImageChops.difference(old, gray).getbbox()
     if not changed:
         return {"ocr": "tesseract", "words": words}
-    band = _band(gray, changed[1], changed[3])
+    band = _band(gray, changed[1], changed[3], words)
     if not band or len(words) == _WORD_LIMIT:
-        return _ocr(gray, lang)
+        return _ocr(gray, lang, "3", worker)
     top, bottom = band
     above, below = [], []
     for word in words:
@@ -178,23 +179,23 @@ def _read_words(gray: Image.Image, lang: str, prior) -> dict:
         elif y >= bottom:
             below.append(word)
         elif y < top or y + h > bottom:
-            return _ocr(gray, lang)
+            return _ocr(gray, lang, "3", worker)
     crop = gray.crop((0, top, gray.width, bottom))
     lo, hi = crop.getextrema()
     if lo != hi:
-        update = _ocr(crop, lang, "11")
+        update = _ocr(crop, lang, "11", worker)
         if update["ocr"] != "tesseract":
             return update
         kept = len(above) + len(below)
         if kept + len(update["words"]) >= _WORD_LIMIT or (not update["words"] and kept < len(words)):
-            return _ocr(gray, lang)
+            return _ocr(gray, lang, "3", worker)
         for word in update["words"]:
             x, y, w, h = word["xywh"]
             above.append({**word, "xywh": [x, y + top, w, h]})
     return {"ocr": "tesseract", "words": above + below}
 
 
-def _extract(frame: Frame, lang: str | None, prior):
+def _extract(frame: Frame, lang: str | None, prior, worker: OCRWorker):
     gray = _decode(frame, draft=not lang)
     if gray is None:
         return None
@@ -206,10 +207,18 @@ def _extract(frame: Frame, lang: str | None, prior):
         lang,
         prior[1] if prior else None,
         (old, prior[2]) if old is not None else None,
+        worker,
     )
 
 
-def _analyze(gray: Image.Image, size: tuple[int, int], lang: str | None, previous: Image.Image | None, prior_ocr=None):
+def _analyze(
+    gray: Image.Image,
+    size: tuple[int, int],
+    lang: str | None,
+    previous: Image.Image | None,
+    prior_ocr,
+    worker: OCRWorker,
+):
     scale = min(1, 288 / max(size))
     small = gray.resize((max(1, round(size[0] * scale)), max(1, round(size[1] * scale))), Image.Resampling.BILINEAR)
     edges = small.filter(ImageFilter.FIND_EDGES)
@@ -220,36 +229,59 @@ def _analyze(gray: Image.Image, size: tuple[int, int], lang: str | None, previou
         diff = ImageChops.difference(previous, small).point(_CHANGE)
         data["changes"] = _regions(diff.filter(ImageFilter.MaxFilter(3)), size)
     if lang:
-        data.update(_read_words(gray, lang, prior_ocr))
+        data.update(_read_words(gray, lang, prior_ocr, worker))
     return data, small
 
 
 class VisualObserver:
-    """One observer per consumer; no frame data in global caches or on disk."""
+    """Serialize one session's observations; no global or on-disk frame cache."""
 
     def __init__(self):
         self._last = None
         self._canvas = None
         self._lock = asyncio.Lock()
+        self._worker: OCRWorker | None = OCRWorker()
+
+    def close(self):
+        if self._worker is not None:
+            self._worker.close()
+            self._worker = None
+        self._last = self._canvas = None
+
+    def reset(self):
+        # to_thread 取消后仍可能运行。旧线程只能持有已撤销的 worker。
+        if self._worker is not None:
+            self.close()
+            self._worker = OCRWorker()
 
     async def observe(self, frame: Frame, platform: str | None, *, has_elements: bool = False) -> dict | None:
         mode = os.environ.get("TUXDIVE_VISUAL", "auto")
         lang = os.environ.get("TUXDIVE_OCR_LANG", "eng") if mode == "ocr" else None
         key = _context(frame, lang)
+        worker = self._worker
         async with self._lock:
+            if worker is None or worker is not self._worker:
+                return None
             if mode not in {"auto", "regions", "ocr"} or resolve_platform(platform) != "linux":
-                self._last = self._canvas = None
+                self.reset()
                 return None
             if frame.meta.get("canvas_boxes"):
                 from .canvas import CanvasVision
 
                 if self._canvas is None:
-                    self._canvas = CanvasVision()
-                crops = await asyncio.to_thread(self._canvas.observe_boxes, frame)
+                    self._canvas = CanvasVision(worker)
+                try:
+                    crops = await asyncio.to_thread(self._canvas.observe_boxes, frame)
+                except asyncio.CancelledError:
+                    self.reset()
+                    raise
+                if worker is not self._worker:
+                    return None
                 if crops:
                     self._last = None
                     return {"source": "pixels", "canvases": crops}
             self._canvas = None
+            worker.bind(key)
             if mode == "auto" and has_elements:
                 self._last = None
                 return None
@@ -258,14 +290,20 @@ class VisualObserver:
                 _, ref, small, data = self._last
                 old = ref()
                 if old is not None:
-                    if old is frame:
+                    if old is frame and data.get("ocr") in (None, "tesseract"):
                         return data
                     if old.jpeg == frame.jpeg and data.get("ocr") in (None, "tesseract"):
                         repeated = {**data, "changes": []}
                         self._last = (key, weakref.ref(frame), small, repeated)
                         return repeated
                     prior = old, small, data
-            result = await asyncio.to_thread(_extract, frame, lang, prior)
+            try:
+                result = await asyncio.to_thread(_extract, frame, lang, prior, worker)
+            except asyncio.CancelledError:
+                self.reset()
+                raise
+            if worker is not self._worker:
+                return None
             if not result:
                 self._last = None
                 return None

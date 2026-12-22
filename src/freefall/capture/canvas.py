@@ -13,6 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 from ..types import Frame
+from ._tesseract import OCRWorker
 from .visual import _analyze, _context, _decode
 
 
@@ -66,9 +67,10 @@ def _translate(data, x, y):
 
 
 class CanvasVision:
-    """One instance per selected page. The caller binds the visible viewport to each frame."""
+    """One instance per selected page, borrowing the session worker or owning an offline one."""
 
-    def __init__(self):
+    def __init__(self, worker: OCRWorker | None = None):
+        self._worker = worker or OCRWorker()
         self._last = {}
         self._context = None
 
@@ -95,9 +97,11 @@ class CanvasVision:
         previous, self._last = self._last, {}
         mode = os.environ.get("TUXDIVE_VISUAL", "auto")
         if mode not in {"auto", "regions", "ocr"}:
+            self._worker.bind(None)
             return []
         lang = os.environ.get("TUXDIVE_OCR_LANG", "eng") if mode == "ocr" else None
         context = _context(frame, lang)
+        self._worker.bind((context, crops, scale))
         if context != self._context:
             previous = {}
         self._context = context
@@ -121,7 +125,12 @@ class CanvasVision:
                 small, data = prior[1], {**prior[2], "changes": []}
             else:
                 data, small = _analyze(
-                    crop, crop.size, lang, prior[1] if prior else None, (prior[0], prior[2]) if prior else None
+                    crop,
+                    crop.size,
+                    lang,
+                    prior[1] if prior else None,
+                    (prior[0], prior[2]) if prior else None,
+                    self._worker,
                 )
             self._last[key] = crop, small, data
             results.append(

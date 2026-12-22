@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import struct
 import sys
 import time
@@ -470,6 +471,7 @@ class Session:
         target = data.get("target_app")
         if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
             raise ValueError("invalid target_app")
+        self.visual.reset()
         self.target_app = target if isinstance(target, str) and target.strip() else None
         capture = data.get("capture")
         if capture is not None and capture not in ("screen", "app"):
@@ -1049,6 +1051,9 @@ class Session:
                 draw_visible="draw.visible" in self.capabilities and not self.local,
             ),
         )
+        if os.environ.get("TUXDIVE_VISUAL") == "ocr" and resolve_platform(self.platform) == "linux":
+            # 同一授权会话的规划和 MCP 观察串行复用引擎，不让各轮任务另起进程。
+            b.visual = self.visual
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
@@ -1177,6 +1182,7 @@ class Session:
             raise ValueError("invalid frames_held")
         if self.frames_held is None:
             self._frame_generation += 1
+            self.visual.reset()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
@@ -1724,6 +1730,7 @@ class Session:
 
     async def close(self):
         self._closing = True
+        self.visual.close()
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
@@ -1775,6 +1782,10 @@ class Session:
                 await self.fresh()
                 f = self.ring.newest()
                 visual = await self.visual.observe(f, self.platform)
+                if self._closing:
+                    raise ValueError("session closed")
+                if self.frame_hold(f):
+                    raise ValueError(self.held_message())
                 return dict(
                     jpeg=f.b64(),
                     seq=f.seq,

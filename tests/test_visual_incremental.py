@@ -31,7 +31,7 @@ def calls(monkeypatch):
     monkeypatch.setenv("TUXDIVE_VISUAL", "ocr")
     monkeypatch.setenv("TUXDIVE_OCR_LANG", "eng")
 
-    def read(image, lang, psm="3"):
+    def read(image, lang, psm, worker):
         seen.append((image.size, lang, psm))
         words = [word("static", 20), word("old", 170)] if psm == "3" else [word("new", 16)]
         return {"ocr": "tesseract", "words": words}
@@ -91,14 +91,16 @@ def test_exact_pixel_diff_rejects_risky_cuts_and_saturated_results(calls):
     gray.putpixel((10, 150), 254)  # 缩略图会漏掉这个变化。
 
     def check(words):
-        return visual._read_words(gray, "eng", (old, {"ocr": "tesseract", "words": words}))
+        return visual._read_words(gray, "eng", (old, {"ocr": "tesseract", "words": words}), visual.OCRWorker())
 
     check([])
     assert calls[-1][2] == "11"
+    check([{"xywh": [8, 146, 40, 18]}])  # 旧词触及变化行，下一处空白可完整包住它。
+    assert calls[-1] == ((400, 29), "eng", "11")
     check([word("overlap", 136)])
     check([word("limit", 10)] * 32)
     check([word("limit", 10)] * 31)
-    assert [c[2] for c in calls] == ["11", "3", "3", "11", "3"]
+    assert [c[2] for c in calls] == ["11", "11", "3", "3", "11", "3"]
     for im in (gray, old):
         ImageDraw.Draw(im).line((50, 0, 50, 299), fill=0)
     check([])
