@@ -11,8 +11,9 @@
 //!   under it is walked or listed.
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use freefall_client_core::plan::Mapping;
 use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 
 /// AT-SPI role name (Accessible.GetRoleName) to a normalized role. The second
@@ -184,11 +185,24 @@ impl NodeInfo {
     }
 }
 
-/// 事件只用于定位需要重新读取的对象，不把信号正文当作控件数据。
+/// 只定位脏路径；同一路径收到多种通知时保留约束更强的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Change {
+    Object,
+    Leaf,
+    /// 仅当该对象确实在本次替换的旧或新子树内时才能局部处理。
+    Member,
+    Branch,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub enum Changes {
     Clean,
-    Objects(Vec<String>),
+    Local {
+        paths: Vec<(String, Change)>,
+        // GTK 会伴随 ChildrenChanged 广播 Cache 信号。只有结构刷新才能覆盖它。
+        cache_changed: bool,
+    },
     #[default]
     Full,
 }
@@ -324,12 +338,19 @@ pub fn target_apps(
     Ok(out)
 }
 
+enum Scope<'a> {
+    Full {
+        probe: &'a dyn ProcessProbe,
+        buses: HashMap<String, bool>,
+    },
+    // 局部遍历只接受原连接，且路径不能重复或与保留的树重叠。
+    Branch(HashSet<String>),
+}
+
 struct Walk<'a> {
     src: &'a mut dyn Source,
     target: TargetBinding,
-    probe: &'a dyn ProcessProbe,
-    /// Every bus name met so far, and whether it is the target's.
-    buses: HashMap<String, bool>,
+    scope: Scope<'a>,
     region: [f64; 4],
     frame: [u32; 2],
     nodes: usize,
@@ -341,12 +362,15 @@ impl Walk<'_> {
     /// misbehaving toolkit): it is walked only when that connection's pid
     /// is the target too.
     fn owned_by_target(&mut self, bus: &str) -> bool {
-        if let Some(ok) = self.buses.get(bus) {
+        let Scope::Full { probe, buses } = &mut self.scope else {
+            return false;
+        };
+        if let Some(ok) = buses.get(bus) {
             return *ok;
         }
         let ok = self.src.pid(bus) == Some(self.target.pid)
-            && self.probe.start_time(self.target.pid) == Some(self.target.start_time);
-        self.buses.insert(bus.to_string(), ok);
+            && probe.start_time(self.target.pid) == Some(self.target.start_time);
+        buses.insert(bus.to_string(), ok);
         ok
     }
 
@@ -359,6 +383,10 @@ impl Walk<'_> {
         value: Option<String>,
     ) -> Option<AxNode> {
         let child_count = info.child_count;
+        let local = matches!(self.scope, Scope::Branch(_));
+        if local && (self.nodes >= MAX_NODES || (info.needs_text(false) && value.is_none())) {
+            return None;
+        }
         let mut a = info.into_node(value, depth == 0, self.target, self.region, self.frame)?;
         let index = self.listed.len();
         self.listed.push(Listed {
@@ -370,12 +398,28 @@ impl Walk<'_> {
             obj: obj.clone(),
             child_count,
         });
-        if child_count == Some(0) || depth == MAX_DEPTH || self.nodes == MAX_NODES {
+        // 即使新计数为零，也核对发出结构事件的容器的实际子列表。
+        let branch_root = local && parent.is_none();
+        if (child_count == Some(0) && !branch_root) || depth == MAX_DEPTH || self.nodes == MAX_NODES {
             return Some(a);
         }
         // 每个对象最多同时发送三个请求。先核对归属并扣除本批预算，
         // 再按原顺序递归；嵌套遍历不能透支已在途的节点。
-        let mut children = self.src.children(obj).unwrap_or_default().into_iter();
+        let children = match self.src.children(obj) {
+            Ok(children) => children,
+            Err(_) if local => return None,
+            Err(_) => return Some(a),
+        };
+        if let Scope::Branch(seen) = &mut self.scope
+            && (usize::try_from(child_count?).ok()? != children.len()
+                || self.nodes + children.len() >= MAX_NODES
+                || children
+                    .iter()
+                    .any(|c| c.bus != obj.bus || !seen.insert(c.path.clone())))
+        {
+            return None;
+        }
+        let mut children = children.into_iter();
         while self.nodes < MAX_NODES {
             let limit = BATCH.min(MAX_NODES - self.nodes);
             let batch: Vec<_> = children
@@ -388,16 +432,46 @@ impl Walk<'_> {
             }
             self.nodes += batch.len();
             let results = self.src.read_children(&batch);
+            if local && batch.len() != results.len() {
+                return None;
+            }
             for (child, result) in batch.iter().zip(results) {
                 if let Some((info, value)) = result
                     && let Some(c) = self.node(child, depth + 1, Some(index), info, value)
                 {
                     a.children.push(c);
+                } else if local {
+                    return None;
                 }
             }
         }
         Some(a)
     }
+}
+
+/// 与全量读取共用深度、先序遍历和权限检查。只有完整、无歧义的子树才能拼回快照。
+pub(crate) fn walk_branch(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    mapping: Mapping,
+    obj: &ObjRef,
+    depth: usize,
+    retained: usize,
+    seen: HashSet<String>,
+) -> Option<(AxNode, Vec<Listed>)> {
+    let info = src.info(obj).ok()?;
+    let value = info.needs_text(false).then(|| src.text(obj, MAX_TEXT)).flatten();
+    let mut walk = Walk {
+        src,
+        target,
+        scope: Scope::Branch(seen),
+        region: mapping.region,
+        frame: mapping.frame,
+        nodes: retained + 1,
+        listed: Vec::new(),
+    };
+    let node = walk.node(obj, depth, None, info, value)?;
+    Some((node, walk.listed))
 }
 
 /// Walk the target's applications into nodes (rects in frame pixels), and
@@ -410,7 +484,8 @@ pub fn read_tree(
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
-    Ok(walk_apps(src, target, probe, region, frame, &apps))
+    let (roots, listed, _) = walk_apps(src, target, probe, region, frame, &apps);
+    Ok((roots, listed))
 }
 
 pub(crate) fn walk_apps(
@@ -420,13 +495,12 @@ pub(crate) fn walk_apps(
     region: [f64; 4],
     frame: [u32; 2],
     apps: &[ObjRef],
-) -> (Vec<AxNode>, Vec<Listed>) {
+) -> (Vec<AxNode>, Vec<Listed>, usize) {
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
         src,
         target,
-        probe,
-        buses,
+        scope: Scope::Full { probe, buses },
         region,
         frame,
         nodes: 0,
@@ -445,7 +519,7 @@ pub(crate) fn walk_apps(
             }
         }
     }
-    (roots, w.listed)
+    (roots, w.listed, w.nodes)
 }
 
 /// The listed object an element of the table refers to (same role, title,

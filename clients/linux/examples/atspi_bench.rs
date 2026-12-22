@@ -132,7 +132,7 @@ fn main() {
     let frame_count = repeats.min(5);
     let (frame_updates, ax_elements_bytes, deltas) = frame_updates(ax, target, region, trigger.clone(), frame_count);
     let observer = AtspiAx::new(DbusSource::connect().expect("无障碍总线不可用"), Box::new(ProcProbe));
-    let (changed_observe, changed_full) = changed_updates(
+    let (changed_observe, changed_full, incremental) = changed_updates(
         observer,
         target,
         region,
@@ -148,10 +148,20 @@ fn main() {
             "listed_nodes": expected.1.len(), "elements": elements.len(),
             "full": timings(times), "hits": timings(hits),
             "change_seen_ms": change_seen_ms, "frame_updates_ms": frame_updates,
-            "changed_observe": timings(changed_observe), "changed_full": timings(changed_full),
+            "update": update_kind(), "incremental": incremental, "changed_observe": timings(changed_observe), "changed_full": timings(changed_full),
             "ax_elements_bytes": ax_elements_bytes, "ax_deltas": deltas,
         })
     );
+}
+
+#[cfg(target_os = "linux")]
+fn update_kind() -> String {
+    let kind = std::env::var("TUXDIVE_BENCH_UPDATE").unwrap_or_else(|_| "label".into());
+    assert!(matches!(
+        kind.as_str(),
+        "label" | "text" | "state" | "children" | "reflow"
+    ));
+    kind
 }
 
 #[cfg(target_os = "linux")]
@@ -163,7 +173,7 @@ fn changed_updates(
     trigger: &str,
     first_revision: usize,
     count: usize,
-) -> (Vec<f64>, Vec<f64>) {
+) -> (Vec<f64>, Vec<f64>, usize) {
     use freefall_client_core::backend::Accessibility;
     use freefall_client_core::privacy::element_table;
     use freefall_linux::atspi::read_tree;
@@ -174,7 +184,12 @@ fn changed_updates(
         .observe(target, region, frame)
         .expect("初始观察失败")
         .expect("初始观察未执行完整读取");
-    let initial_title = format!("Updated{}", first_revision - 1);
+    let kind = update_kind();
+    let initial_title = if kind == "label" {
+        format!("Updated{}", first_revision - 1)
+    } else {
+        "Updated".into()
+    };
     let initial_elements = element_table(&initial, target, frame).0;
     assert!(
         initial_elements
@@ -196,7 +211,12 @@ fn changed_updates(
         std::fs::File::create_new(format!("{trigger}{revision}")).expect("无法通知合成窗口");
         let deadline = Instant::now() + Duration::from_secs(1);
         while !std::path::Path::new(&marker).exists() || !ax.frame_pending().expect("合成窗口事件订阅失效") {
-            assert!(Instant::now() < deadline, "未及时收到绘制和变更通知：{revision}");
+            assert!(
+                Instant::now() < deadline,
+                "等待更新超时：{revision}，已绘制={}，事件待处理={:?}",
+                std::path::Path::new(&marker).exists(),
+                ax.frame_pending()
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         // 同一绘制版本交替先后次序，不把通知和布局时间算进读取时间。
@@ -219,15 +239,19 @@ fn changed_updates(
         }
         assert!(trees[0] == trees[1], "变化观察与完整读取的整棵树不一致：{revision}");
         let elements = element_table(&trees[0], target, frame).0;
-        assert!(
-            elements
+        let odd = revision % 2 == 1;
+        let matches = match kind.as_str() {
+            "text" => elements.iter().any(|e| e.value.as_deref() == Some(&expected_title)),
+            "state" => elements
                 .iter()
-                .any(|e| e.title.as_deref() == Some(expected_title.as_str())),
-            "未读到新标签：{revision}"
-        );
+                .any(|e| e.title.as_deref() == Some(&initial_title) && e.enabled.unwrap_or(true) != odd),
+            "children" | "reflow" => elements.iter().any(|e| e.title.as_deref() == Some("Extra")) == odd,
+            _ => elements.iter().any(|e| e.title.as_deref() == Some(&expected_title)),
+        };
+        assert!(matches, "未读到预期变化：{revision}");
         assert!(!elements.iter().any(|e| e.value.as_deref() == Some("bench-secret")));
     }
-    (observed_ms, full_ms)
+    (observed_ms, full_ms, ax.incremental_reads())
 }
 
 /// 合成截图和内存接收端，使用真实 GTK 事件、任务循环、归属检查和元素表序列化。
@@ -279,6 +303,7 @@ fn frame_updates(
         let mut times = Vec::new();
         let mut bytes = Vec::new();
         let mut store = freefall_lines::elements::ElementStore::default();
+        let kind = update_kind();
         let mut deltas = 0;
         let mut offered = false;
         let mut started = Instant::now();
@@ -311,11 +336,25 @@ fn frame_updates(
                             .iter()
                             .any(|(_, row)| row.get("value").and_then(Value::as_str) == Some("bench-secret"))
                     );
-                    if table
-                        .elements
-                        .iter()
-                        .any(|(_, row)| row.get("title").and_then(Value::as_str) == Some(&title))
-                    {
+                    let rows = &table.elements;
+                    let has_title = |name: &str| {
+                        rows.iter()
+                            .any(|(_, row)| row.get("title").and_then(Value::as_str) == Some(name))
+                    };
+                    let odd = revision % 2 == 1;
+                    let received = match kind.as_str() {
+                        _ if revision == 0 => has_title("Updated"),
+                        "text" => rows
+                            .iter()
+                            .any(|(_, row)| row.get("value").and_then(Value::as_str) == Some(&title)),
+                        "state" => rows.iter().any(|(_, row)| {
+                            row.get("title").and_then(Value::as_str) == Some("Updated")
+                                && row.get("enabled").and_then(Value::as_bool).unwrap_or(true) != odd
+                        }),
+                        "children" | "reflow" => has_title("Updated") && has_title("Extra") == odd,
+                        _ => has_title(&title),
+                    };
+                    if received {
                         bytes.push(text.len());
                         break;
                     }

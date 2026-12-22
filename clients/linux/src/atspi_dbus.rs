@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
-use crate::atspi::{Changes, NodeInfo, ObjRef, Source, press_action_index};
+use crate::atspi::{Change, Changes, NodeInfo, ObjRef, Source, press_action_index};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -36,41 +36,74 @@ fn e<E: std::fmt::Display>(err: E) -> String {
 
 use std::sync::{Arc, Mutex};
 
-// 只信任订阅目标的对象路径。属性事件只看属性名，不使用信号携带的新值。
-fn local_change(msg: &zbus::Message) -> Option<String> {
+// 只读取事件类型、路径和细分名称。Cache 正文、文本、状态值和子对象都不是可信数据。
+#[derive(Debug, PartialEq)]
+enum Event {
+    Path(String, Change),
+    Cache,
+}
+
+fn local_change(msg: &zbus::Message) -> Option<Event> {
     let header = msg.header();
-    if header.interface()?.as_str() != "org.a11y.atspi.Event.Object" {
-        return None;
-    }
-    match header.member()?.as_str() {
-        "BoundsChanged" | "VisibleDataChanged" => {}
-        "PropertyChange" => {
-            let body = msg.body();
-            let (key, _) = body.data().deserialize::<&str>().ok()?;
-            if !matches!(key, "accessible-name" | "accessible-description") {
-                return None;
-            }
-        }
+    let member = header.member()?.as_str();
+    match header.interface()?.as_str() {
+        "org.a11y.atspi.Cache" if matches!(member, "AddAccessible" | "RemoveAccessible") => return Some(Event::Cache),
+        "org.a11y.atspi.Event.Object" => {}
         _ => return None,
     }
-    header.path().map(ToString::to_string)
+    let scope = match member {
+        "BoundsChanged" | "VisibleDataChanged" => Change::Object,
+        _ => {
+            let body = msg.body();
+            let (detail, _) = body.data().deserialize::<&str>().ok()?;
+            match (member, detail) {
+                ("PropertyChange", "accessible-name" | "accessible-description") => Change::Object,
+                ("TextChanged", "insert" | "delete")
+                | ("TextCaretMoved" | "TextSelectionChanged", "")
+                | ("StateChanged", "enabled" | "sensitive") => Change::Leaf,
+                ("StateChanged", "showing" | "visible" | "defunct" | "has-tooltip")
+                | ("PropertyChange", "widget" | "accessible-parent") => Change::Member,
+                ("ChildrenChanged", "add" | "remove") => Change::Branch,
+                _ => return None,
+            }
+        }
+    };
+    Some(Event::Path(header.path()?.to_string(), scope))
 }
 
-fn record_change(changes: &mut Changes, path: Option<String>) {
-    let Some(path) = path else {
-        *changes = Changes::Full;
+fn record_change(changes: &mut Changes, event: Option<Event>) {
+    if *changes == Changes::Clean {
+        *changes = Changes::Local {
+            paths: Vec::new(),
+            cache_changed: false,
+        };
+    }
+    let Changes::Local { paths, cache_changed } = changes else {
         return;
     };
-    match changes {
-        Changes::Full => {}
-        Changes::Clean => *changes = Changes::Objects(vec![path]),
-        Changes::Objects(paths) if paths.contains(&path) => {}
-        Changes::Objects(paths) if paths.len() < crate::atspi::BATCH => paths.push(path),
-        Changes::Objects(_) => *changes = Changes::Full,
+    match event {
+        None => *changes = Changes::Full,
+        Some(Event::Cache) => *cache_changed = true,
+        Some(Event::Path(path, scope)) => {
+            if let Some((_, previous)) = paths.iter_mut().find(|(p, _)| *p == path) {
+                // 容器本身也发生挂接变化时，旧父链不能作为局部刷新的依据。
+                if matches!(
+                    (*previous, scope),
+                    (Change::Member, Change::Branch) | (Change::Branch, Change::Member)
+                ) {
+                    *changes = Changes::Full;
+                } else {
+                    *previous = (*previous).max(scope);
+                }
+            } else if paths.len() < crate::atspi::BATCH {
+                paths.push((path, scope));
+            } else {
+                *changes = Changes::Full;
+            }
+        }
     }
 }
 
-// 每个目标仅保留一个批次。结构变化、未知事件和溢出一律要求重新遍历。
 struct Watch {
     bus: String,
     connection: Connection,
@@ -534,18 +567,51 @@ mod tests {
         let mut changes = Changes::Clean;
         record_change(&mut changes, event("PropertyChange", "accessible-name"));
         record_change(&mut changes, event("BoundsChanged", ""));
-        assert_eq!(changes, Changes::Objects(vec!["/button".into()]));
+        let expected = |scope| Changes::Local {
+            paths: vec![("/button".into(), scope)],
+            cache_changed: false,
+        };
+        assert_eq!(changes, expected(Change::Object));
         for (member, detail) in [
-            ("ChildrenChanged", "add"),
-            ("StateChanged", "showing"),
-            ("PropertyChange", "accessible-role"),
             ("TextChanged", "insert"),
+            ("TextChanged", "delete"),
+            ("TextCaretMoved", ""),
+            ("TextSelectionChanged", ""),
+            ("StateChanged", "enabled"),
+            ("StateChanged", "sensitive"),
+        ] {
+            assert_eq!(event(member, detail), Some(Event::Path("/button".into(), Change::Leaf)));
+            record_change(&mut changes, event(member, detail));
+            assert_eq!(changes, expected(Change::Leaf));
+        }
+        let mut branch = Changes::Clean;
+        for detail in ["add", "remove"] {
+            record_change(&mut branch, event("ChildrenChanged", detail));
+            assert_eq!(branch, expected(Change::Branch));
+        }
+        record_change(&mut branch, Some(Event::Path("/child".into(), Change::Member)));
+        record_change(&mut branch, Some(Event::Cache));
+        record_change(&mut branch, event("BoundsChanged", ""));
+        assert_eq!(
+            branch,
+            Changes::Local {
+                paths: vec![("/button".into(), Change::Branch), ("/child".into(), Change::Member)],
+                cache_changed: true,
+            }
+        );
+        record_change(&mut branch, event("StateChanged", "showing"));
+        assert_eq!(branch, Changes::Full);
+        for (member, detail) in [
+            ("ChildrenChanged", "reorder"),
+            ("StateChanged", "focused"),
+            ("PropertyChange", "accessible-role"),
+            ("TextChanged", "unknown"),
             ("Other", ""),
         ] {
             assert_eq!(event(member, detail), None);
         }
         for i in 0..crate::atspi::BATCH {
-            record_change(&mut changes, Some(format!("/node{i}")));
+            record_change(&mut changes, Some(Event::Path(format!("/node{i}"), Change::Object)));
         }
         record_change(&mut changes, event("VisibleDataChanged", ""));
         assert_eq!(changes, Changes::Full);

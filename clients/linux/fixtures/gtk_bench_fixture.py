@@ -37,12 +37,26 @@ def main():
         entry.set_text(f"value {i}")
         grid.attach(entry, 1, i, 1, 1)
         grid.attach(Gtk.Button(label=f"Action {i}"), 2, i, 1, 1)
+    update = os.environ.get("TUXDIVE_BENCH_UPDATE", "label")
+    extra = Gtk.Box()
+    toggle = Gtk.Button(label="Extra")
+    if update in ("children", "reflow"):
+        extra.set_size_request(120, 48)
+        if update == "reflow":
+            grid.attach(extra, 2, a.rows, 1, 1)
     secret = Gtk.Entry()
     secret.set_visibility(False)
     secret.set_text("bench-secret")
     grid.attach(secret, 1, a.rows, 1, 1)
     scroll.add(grid)
-    win.add(scroll)
+    if update == "children":
+        # 固定高度的工具栏，与触发表单重排的 reflow 场景分开测量。
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        layout.pack_start(extra, False, False, 0)
+        layout.pack_start(scroll, True, True, 0)
+        win.add(layout)
+    else:
+        win.add(scroll)
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
 
@@ -62,6 +76,7 @@ def main():
         nonlocal revision
         suffix = str(revision) if revision else ""
         trigger = a.ready + ".change" + suffix
+        editing = revision > 0
         if os.path.exists(trigger):
             # 改名通知可能早于布局。只给基准提供同一版本的绘制边界，不延迟生产端的事件。
             def painted(clock):
@@ -70,7 +85,21 @@ def main():
                     pass
 
             handler = win.get_frame_clock().connect("after-paint", painted)
-            grid.get_child_at(2, 0).set_label("Updated" + suffix)
+            if update == "text" and editing:
+                grid.get_child_at(1, 0).set_text("Updated" + suffix)
+            elif update == "state" and editing:
+                button = grid.get_child_at(2, 0)
+                button.set_sensitive(not button.get_sensitive())
+            elif update in ("children", "reflow") and editing:
+                if toggle.get_parent() is None:
+                    extra.add(toggle)
+                    toggle.show()
+                else:
+                    extra.remove(toggle)
+            else:
+                grid.get_child_at(2, 0).set_label("Updated" + suffix)
+            # 状态或正文改变不一定自动安排新帧，显式请求用于配对比较的绘制边界。
+            win.queue_draw()
             revision += 1
         return True
 

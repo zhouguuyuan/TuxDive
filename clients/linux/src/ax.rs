@@ -3,22 +3,23 @@
 //! EditableText). Generic over the D-Bus seam so it is tested on any OS.
 
 use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::plan::Mapping;
 use freefall_client_core::privacy::{AxNode, ProcessProbe, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 
-use crate::atspi::{self, Changes, Listed, PRESS_ACTIONS, Source};
+use crate::atspi::{self, Change, Changes, Listed, PRESS_ACTIONS, Source};
 
 use std::time::{Duration, Instant};
 
 struct Snapshot {
     target: TargetBinding,
     app: atspi::ObjRef,
-    region: [f64; 4],
-    frame: [u32; 2],
+    mapping: Mapping,
     since: Instant,
     roots: Vec<AxNode>,
     // 与树的先序遍历一一对应；不保留第二份控件内容或可执行对象表。
     objects: Vec<ObservedObject>,
+    visited: usize, // 包含隐藏和受保护节点，不能只按可见对象计费。
 }
 
 struct ObservedObject {
@@ -27,16 +28,136 @@ struct ObservedObject {
     parent: Option<usize>,
 }
 
+impl From<Listed> for ObservedObject {
+    fn from(l: Listed) -> Self {
+        Self {
+            path: l.obj.path,
+            child_count: l.child_count,
+            parent: l.parent,
+        }
+    }
+}
+
 impl Snapshot {
-    fn refresh(&mut self, src: &mut dyn Source, paths: Vec<String>) -> Option<()> {
+    fn unique(&self, path: &str) -> Option<usize> {
+        let mut hits = self.objects.iter().enumerate().filter(|(_, o)| o.path == path);
+        let (index, _) = hits.next()?;
+        (index != 0 && hits.next().is_none()).then_some(index)
+    }
+
+    fn object(&self, index: usize) -> atspi::ObjRef {
+        atspi::ObjRef {
+            bus: self.app.bus.clone(),
+            path: self.objects[index].path.clone(),
+        }
+    }
+
+    // 先确认从根到容器的每条边仍存在。信号中提到的新对象绝不直接作为查询目标。
+    fn branch(&mut self, src: &mut dyn Source, paths: &mut Vec<(String, Change)>, index: usize) -> Option<()> {
+        if self.visited >= atspi::MAX_NODES {
+            return None;
+        }
+        let mut chain = vec![index];
+        while let Some(parent) = self.objects[*chain.last()?].parent {
+            chain.push(parent);
+        }
+        let depth = chain.len() - 1;
+        if depth >= atspi::MAX_DEPTH {
+            return None;
+        }
+        for edge in chain.windows(2).rev() {
+            let parent = self.object(edge[1]);
+            if !src.ancestors_readable(std::slice::from_ref(&parent)) {
+                return None;
+            }
+            let children = src.children(&parent).ok()?;
+            let child = self.object(edge[0]);
+            if children.iter().filter(|c| **c == child).count() != 1
+                || self.objects[edge[1]].child_count != i32::try_from(children.len()).ok()
+            {
+                return None;
+            }
+        }
+        // 先序表中的后代连续，且父索引不小于子树根。保守地只退还实际列出的节点预算。
+        let end = index
+            + 1
+            + self.objects[index + 1..]
+                .iter()
+                .take_while(|o| o.parent.is_some_and(|p| p >= index))
+                .count();
+        let retained = self.visited.checked_sub(end - index)?;
+        let mut seen = std::collections::HashSet::with_capacity(self.objects.len());
+        if self.objects.iter().any(|o| !seen.insert(o.path.clone())) {
+            return None;
+        }
+        for old in &self.objects[index + 1..end] {
+            seen.remove(&old.path);
+        }
+        let (node, listed) = atspi::walk_branch(
+            src,
+            self.target,
+            self.mapping,
+            &self.object(index),
+            depth,
+            retained,
+            seen,
+        )?;
+        let mut offset = index;
+        let previous = preorder_node(&mut self.roots, &mut offset)?;
+        if previous.role != node.role || previous.dialog != node.dialog {
+            return None;
+        }
+        // 增删时子控件也会发出属性和可见性通知。只消去确实被这次替换覆盖的路径。
+        paths.retain(|(path, _)| {
+            !self.objects[index..end].iter().any(|o| o.path == *path) && !listed.iter().any(|l| l.obj.path == *path)
+        });
+        *previous = node;
+        let new_end = index + listed.len();
+        self.visited = retained + listed.len();
+        for item in &mut self.objects[end..] {
+            if let Some(parent) = &mut item.parent
+                && *parent >= end
+            {
+                *parent = *parent - end + new_end;
+            }
+        }
+        let parent = self.objects[index].parent;
+        self.objects.splice(
+            index..end,
+            listed.into_iter().map(|l| {
+                let mut item = ObservedObject::from(l);
+                item.parent = item.parent.map(|p| p + index).or(parent);
+                item
+            }),
+        );
+        Some(())
+    }
+
+    fn refresh(&mut self, src: &mut dyn Source, mut paths: Vec<(String, Change)>, cache_changed: bool) -> Option<()> {
+        let mut branches = paths.iter().filter(|(_, scope)| *scope == Change::Branch);
+        if let Some((path, _)) = branches.next() {
+            if branches.next().is_some() {
+                return None;
+            }
+            let index = self.unique(path)?;
+            self.branch(src, &mut paths, index)?;
+            if paths.is_empty() {
+                return Some(());
+            }
+        } else if cache_changed {
+            return None;
+        }
         // 只允许上一轮确实可见、且在同一连接上唯一出现的对象。未知路径不可直接查询。
         let mut batch = Vec::with_capacity(paths.len());
         let mut positions = Vec::with_capacity(paths.len());
         let mut ancestors = Vec::new();
-        for path in paths {
-            let mut hits = self.objects.iter().enumerate().filter(|(_, o)| o.path == path);
-            let (index, object) = hits.next()?;
-            if index == 0 || hits.next().is_some() || object.child_count.is_none() {
+        for (path, scope) in paths {
+            let index = self.unique(&path)?;
+            let object = &self.objects[index];
+            if scope == Change::Member
+                || object.child_count.is_none()
+                || (scope == Change::Leaf && object.child_count != Some(0))
+            {
                 return None;
             }
             let mut parent = object.parent;
@@ -54,13 +175,7 @@ impl Snapshot {
             });
         }
         // 祖先可能没有发出事件。先只读状态和角色，整条路径仍可见才允许请求属性和正文。
-        let guards: Vec<_> = ancestors
-            .into_iter()
-            .map(|i| atspi::ObjRef {
-                bus: self.app.bus.clone(),
-                path: self.objects[i].path.clone(),
-            })
-            .collect();
+        let guards: Vec<_> = ancestors.into_iter().map(|i| self.object(i)).collect();
         if !guards.chunks(atspi::BATCH).all(|chunk| src.ancestors_readable(chunk)) {
             return None;
         }
@@ -73,7 +188,7 @@ impl Snapshot {
             if info.child_count != self.objects[index].child_count || (info.needs_text(false) && value.is_none()) {
                 return None;
             }
-            let mut node = info.into_node(value, false, self.target, self.region, self.frame)?;
+            let mut node = info.into_node(value, false, self.target, self.mapping.region, self.mapping.frame)?;
             let old = preorder_node(&mut self.roots, &mut index)?;
             if node.role != old.role || node.dialog != old.dialog {
                 return None;
@@ -101,6 +216,7 @@ fn preorder_node<'a>(nodes: &'a mut [AxNode], index: &mut usize) -> Option<&'a m
 
 pub struct AtspiAx<S: Source> {
     snapshot: Option<Snapshot>,
+    incremental_reads: usize,
     pub src: S,
     probe: Box<dyn ProcessProbe>,
     /// Objects behind the last tree read (the session re-reads right before acting).
@@ -109,9 +225,15 @@ pub struct AtspiAx<S: Source> {
 }
 
 impl<S: Source> AtspiAx<S> {
+    /// 仅计入完整通过核验并返回给观察者的局部刷新，不含静态命中。
+    pub fn incremental_reads(&self) -> usize {
+        self.incremental_reads
+    }
+
     pub fn new(src: S, probe: Box<dyn ProcessProbe>) -> Self {
         AtspiAx {
             snapshot: None,
+            incremental_reads: 0,
             src,
             probe,
             listed: Vec::new(),
@@ -144,7 +266,7 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         } else {
             self.src.stop_watching();
         }
-        let (roots, listed) = atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
+        let (roots, listed, _) = atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)
@@ -178,43 +300,36 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         if let Some(mut snapshot) = previous.filter(|s| {
             s.target == target
                 && s.app == *app
-                && s.region == region
-                && s.frame == frame
+                && s.mapping == (Mapping { region, frame })
                 && s.since.elapsed() < Duration::from_secs(2)
         }) {
-            match changes {
+            let refreshed = match changes {
                 Changes::Clean => {
                     self.snapshot = Some(snapshot);
                     return Ok(None);
                 }
-                Changes::Objects(paths) => {
-                    if snapshot.refresh(&mut self.src, paths).is_some() {
-                        return Ok(Some(self.snapshot.insert(snapshot).roots.as_slice().into()));
-                    }
-                }
-                Changes::Full => {}
+                Changes::Local { paths, cache_changed } => snapshot.refresh(&mut self.src, paths, cache_changed),
+                Changes::Full => None,
+            };
+            if refreshed.is_some() {
+                self.incremental_reads += 1;
+                return Ok(Some(self.snapshot.insert(snapshot).roots.as_slice().into()));
             }
         }
         let since = Instant::now();
-        let (roots, listed) = atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
+        let (roots, listed, visited) =
+            atspi::walk_apps(&mut self.src, target, self.probe.as_ref(), region, frame, &apps);
         if roots.is_empty() || listed.iter().any(|l| l.obj.bus != app.bus) {
             return Ok(Some(roots.into()));
         }
         let snapshot = self.snapshot.insert(Snapshot {
             target,
             app: app.clone(),
-            region,
-            frame,
+            mapping: Mapping { region, frame },
             since,
+            visited,
             roots,
-            objects: listed
-                .into_iter()
-                .map(|l| ObservedObject {
-                    path: l.obj.path,
-                    child_count: l.child_count,
-                    parent: l.parent,
-                })
-                .collect(),
+            objects: listed.into_iter().map(ObservedObject::from).collect(),
         });
         Ok(Some(snapshot.roots.as_slice().into()))
     }
@@ -250,6 +365,173 @@ mod tests {
     use crate::atspi::tests::{Alive, FakeBus, obj};
     use freefall_client_core::privacy::element_table;
     use std::collections::HashMap;
+
+    fn objects(paths: Vec<String>) -> Changes {
+        Changes::Local {
+            paths: paths.into_iter().map(|p| (p, Change::Object)).collect(),
+            cache_changed: false,
+        }
+    }
+
+    const TARGET: TargetBinding = TargetBinding { pid: 10, start_time: 7 };
+    const REGION: [f64; 4] = [100., 100., 400., 300.];
+    const FRAME: [u32; 2] = [400, 300];
+
+    fn local(paths: &[(&str, Change)]) -> Changes {
+        Changes::Local {
+            paths: paths.iter().map(|(p, c)| (p.to_string(), *c)).collect(),
+            cache_changed: paths.iter().any(|(_, c)| *c == Change::Branch),
+        }
+    }
+
+    fn node(path: &str) -> atspi::ObjRef {
+        obj(":1.5", path)
+    }
+
+    fn form() -> AtspiAx<FakeBus> {
+        let mut bus = FakeBus::fixture();
+        bus.pids.remove(":1.7");
+        bus.nodes.get_mut(&node("/w")).unwrap().1 = vec![node("/panel"), node("/tail"), node("/pw"), node("/hidden")];
+        bus.add(node("/panel"), "panel", 39, "", [0; 4], vec![], None);
+        bus.add(node("/row"), "panel", 39, "", [0; 4], vec![node("/name")], None);
+        bus.add(node("/tail"), "panel", 39, "", [0; 4], vec![node("/go")], None);
+        for (info, kids, _) in bus.nodes.values_mut() {
+            info.child_count = Some(kids.len() as i32);
+        }
+        let mut ax = AtspiAx::new(bus, Box::new(Alive(HashMap::from([(10, 7)]))));
+        ax.observe(TARGET, REGION, FRAME).unwrap().unwrap();
+        ax.src.info_reads.clear();
+        ax.src.text_reads.clear();
+        ax
+    }
+
+    fn edit_panel(ax: &mut AtspiAx<FakeBus>, children: Vec<atspi::ObjRef>) {
+        let (info, kids, _) = ax.src.nodes.get_mut(&node("/panel")).unwrap();
+        info.child_count = Some(children.len() as i32);
+        *kids = children;
+        ax.src.pending = local(&[("/panel", Change::Branch)]);
+    }
+
+    #[test]
+    fn nested_insert_edit_remove_and_shifted_sibling_match_full_reads() {
+        let mut ax = form();
+        let since = ax.snapshot.as_ref().unwrap().since;
+        let visited = ax.snapshot.as_ref().unwrap().visited;
+        for insert in [true, false] {
+            edit_panel(&mut ax, if insert { vec![node("/row")] } else { vec![] });
+            ax.src.nodes.get_mut(&node("/w")).unwrap().0.extents = Some([100, 100, 300 + i32::from(insert), 250]);
+            ax.src.pending = local(&[
+                ("/row", Change::Member),
+                ("/panel", Change::Branch),
+                ("/w", Change::Object),
+            ]);
+            let tree = ax.observe(TARGET, REGION, FRAME).unwrap().unwrap().into_owned();
+            assert!(!ax.src.info_reads.contains(&node("/tail")));
+            assert!(!ax.src.info_reads.contains(&node("/go")));
+            assert_eq!(ax.src.text_reads.len(), usize::from(insert));
+            let snap = ax.snapshot.as_ref().unwrap();
+            assert_eq!(snap.visited, visited + 2 * usize::from(insert));
+            assert_eq!(snap.since, since);
+            let (full, listed) = atspi::read_tree(&mut ax.src, TARGET, ax.probe.as_ref(), REGION, FRAME).unwrap();
+            assert_eq!(tree, full);
+            assert_eq!(snap.objects.len(), listed.len());
+            for (o, l) in snap.objects.iter().zip(listed) {
+                assert_eq!(
+                    (&o.path, o.parent, o.child_count),
+                    (&l.obj.path, l.parent, l.child_count)
+                );
+            }
+            ax.src.info_reads.clear();
+            ax.src.text_reads.clear();
+            let go = &mut ax.src.nodes.get_mut(&node("/go")).unwrap().0;
+            go.states[0] ^= (1 << atspi::state::ENABLED) | (1 << atspi::state::SENSITIVE);
+            ax.src.pending = if insert {
+                ax.src.nodes.get_mut(&node("/name")).unwrap().2 = Some("New".into());
+                local(&[("/name", Change::Leaf), ("/go", Change::Leaf)])
+            } else {
+                local(&[("/go", Change::Leaf)])
+            };
+            let updated = ax.observe(TARGET, REGION, FRAME).unwrap().unwrap().into_owned();
+            assert_eq!(ax.src.info_reads.len(), 1 + usize::from(insert));
+            assert_eq!(
+                updated,
+                atspi::read_tree(&mut ax.src, TARGET, ax.probe.as_ref(), REGION, FRAME)
+                    .unwrap()
+                    .0
+            );
+            ax.src.info_reads.clear();
+            ax.src.text_reads.clear();
+            assert!(ax.observe(TARGET, REGION, FRAME).unwrap().is_none());
+        }
+        assert_eq!(ax.incremental_reads(), 4);
+    }
+
+    #[test]
+    fn unsafe_or_incomplete_changes_discard_the_whole_patch() {
+        for children in [
+            vec![node("/pw")],
+            vec![node("/row"), node("/row")],
+            vec![obj(":1.9", "/b")],
+            vec![node("/missing")],
+        ] {
+            let mut ax = form();
+            edit_panel(&mut ax, children);
+            ax.observe(TARGET, REGION, FRAME).unwrap().unwrap();
+            assert_eq!(ax.incremental_reads(), 0);
+            assert!(ax.src.info_reads.contains(&node("/tail")));
+            assert!(!ax.src.info_reads.contains(&node("/pw/inner")));
+            assert!(!ax.src.info_reads.contains(&obj(":1.9", "/b")));
+            assert!(!ax.src.text_reads.contains(&node("/pw")));
+        }
+        for changes in [
+            local(&[("/tail", Change::Leaf)]),
+            local(&[("/go", Change::Member)]),
+            local(&[("/panel", Change::Branch), ("/tail", Change::Branch)]),
+            local(&[("/panel", Change::Branch), ("/pw/inner", Change::Member)]),
+            Changes::Local {
+                paths: vec![],
+                cache_changed: true,
+            },
+        ] {
+            let mut ax = form();
+            edit_panel(&mut ax, vec![node("/row")]);
+            ax.src.pending = changes;
+            let tree = ax.observe(TARGET, REGION, FRAME).unwrap().unwrap().into_owned();
+            assert_eq!(ax.incremental_reads(), 0);
+            assert!(ax.src.info_reads.contains(&node("/tail")));
+            assert!(!ax.src.info_reads.contains(&node("/pw/inner")));
+            assert_eq!(
+                tree,
+                atspi::read_tree(&mut ax.src, TARGET, ax.probe.as_ref(), REGION, FRAME)
+                    .unwrap()
+                    .0
+            );
+        }
+    }
+
+    #[test]
+    fn branch_requires_live_ancestry_and_room_for_the_entire_tree() {
+        for protected in [true, false] {
+            let mut ax = form();
+            edit_panel(&mut ax, vec![node("/row")]);
+            let (window, kids, _) = ax.src.nodes.get_mut(&node("/w")).unwrap();
+            if protected {
+                window.role = atspi::ROLE_PASSWORD_TEXT;
+            } else {
+                kids[0] = node("/pw");
+            }
+            ax.observe(TARGET, REGION, FRAME).unwrap().unwrap();
+            assert_eq!(ax.incremental_reads(), 0);
+            assert!(!ax.src.info_reads.contains(&node("/panel")));
+            assert!(ax.src.text_reads.is_empty());
+        }
+        let mut ax = form();
+        ax.snapshot.as_mut().unwrap().visited = atspi::MAX_NODES - 1;
+        edit_panel(&mut ax, vec![node("/row")]);
+        ax.observe(TARGET, REGION, FRAME).unwrap().unwrap();
+        assert_eq!(ax.incremental_reads(), 0);
+        assert!(ax.src.info_reads.contains(&node("/tail")));
+    }
 
     #[test]
     fn registry_loss_clears_observed_controls_but_never_allows_stale_actions() {
@@ -337,7 +619,7 @@ mod tests {
         ax.src.text_reads.clear();
         ax.src.nodes.get_mut(&go).unwrap().0.name = "Continue".into();
         ax.src.nodes.get_mut(&window).unwrap().0.extents = Some([120, 130, 260, 150]);
-        ax.src.pending = Changes::Objects(vec!["/go".into(), "/w".into()]);
+        ax.src.pending = objects(vec!["/go".into(), "/w".into()]);
         let updated = ax.observe(t, r, f).unwrap().unwrap();
         assert!(matches!(updated, std::borrow::Cow::Borrowed(_)));
         let updated = updated.into_owned();
@@ -352,14 +634,14 @@ mod tests {
 
         // 未知路径不能直接读取，必须从根开始，且密码子节点始终不可访问。
         ax.src.info_reads.clear();
-        ax.src.pending = Changes::Objects(vec!["/pw/inner".into()]);
+        ax.src.pending = objects(vec!["/pw/inner".into()]);
         assert_eq!(ax.observe(t, r, f).unwrap().unwrap(), updated);
         assert!(ax.src.info_reads.contains(&window));
         assert!(!ax.src.info_reads.contains(&obj(":1.5", "/pw/inner")));
 
         ax.src.info_reads.clear();
         ax.src.nodes.get_mut(&go).unwrap().0.role = atspi::ROLE_PASSWORD_TEXT;
-        ax.src.pending = Changes::Objects(vec!["/go".into()]);
+        ax.src.pending = objects(vec!["/go".into()]);
         let safe = ax.observe(t, r, f).unwrap().unwrap().into_owned();
         assert!(ax.src.info_reads.contains(&window));
         assert!(
@@ -376,7 +658,7 @@ mod tests {
             ax.src.info_reads.clear();
             ax.src.text_reads.clear();
             ax.src.nodes.get_mut(&window).unwrap().0.role = atspi::ROLE_PASSWORD_TEXT;
-            ax.src.pending = Changes::Objects(paths);
+            ax.src.pending = objects(paths);
             let protected = ax.observe(t, r, f).unwrap().unwrap().into_owned();
             assert!(!ax.src.info_reads.contains(&obj(":1.5", "/name")));
             assert!(ax.src.text_reads.is_empty());
