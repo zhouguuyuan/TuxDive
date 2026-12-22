@@ -123,6 +123,23 @@ Run `.venv/bin/python -I -m pytest tests/test_visual.py tests/test_visual_increm
 
 The benchmark rejects worker restarts or silent CLI fallback. It compares all returned words, boxes and rounded confidence between engines for each matching path, and words and boxes between full and incremental paths. These samples do not establish general accuracy parity. Dense changes may require a full pass plus the cost of comparison.
 
+### Overlap visual analysis with AT-SPI
+
+During an active Linux planning task the app sends the authorized JPEG, then frame metadata (including any verified Canvas boxes), then its accessibility table. Once metadata passes validation, the server can analyze those pixels while the client reads AT-SPI. The selected frame gets priority at turn start. In `auto`, a target with an expected element table skips speculative full-frame analysis; verified Canvas crops still qualify. `off` never computes previews. Set `TUXDIVE_VISUAL_PREFETCH=0` before launch to return to on-demand analysis, for example to avoid spending CPU on unconsumed frames.
+
+There is one background reader and one replaceable pending slot, not a FIFO of old screenshots. This follows the latest-frame principle in [aiortc's unbuffered MediaRelay](https://github.com/aiortc/aiortc/pull/498) (BSD-3-Clause) without adding a WebRTC dependency. [Python asyncio](https://docs.python.org/3/library/asyncio-task.html) runs the reader; cancellation also revokes the worker because cancelling a thread await does not stop native OCR. Task exit drops pending previews, and a capture hold clears observation history. A preview must match the selected frame object, JPEG, sequence, capture context, Canvas boxes and OCR settings. Only consumed observations advance motion and OCR history. The planner still waits for its normal table, and the original screenshot and action checks are unchanged.
+
+Run `.venv/bin/python -I -m pytest tests/test_visual_prefetch.py` and `.venv/bin/python -I scripts/bench_linux_ocr.py --pipeline` with the resident OCR prerequisites above. The test exercises a real session turn with a simulated client and provider. The benchmark alternates both paths on synthetic 1280×720 menus and compares the entire observation, including motion, words, boxes and confidence. The table delays are **injected**, not measurements of AT-SPI. Median milliseconds over nine warm samples per path on 2026-12-22 (Ryzen 7 7435H):
+
+| Menu | Injected table delay | Total serial → overlap | Remaining after table serial → overlap |
+|---|---:|---:|---:|
+| English | 0 | 20.26 → 20.29 | 20.25 → 20.25 |
+| Chinese + English | 0 | 30.00 → 29.86 | 29.99 → 29.83 |
+| English | 30 | 49.63 → 30.53 | 19.43 → 0.05 |
+| Chinese + English | 30 | 58.80 → 30.70 | 28.60 → 0.03 |
+
+With the table already available and no lead time, overlap saves essentially nothing. The benchmark includes the element store wait and visual processing but excludes capture, transport, real accessibility traversal and model inference.
+
 ## Experimental structured observation
 
 Linux has no universal compositor API that exposes every application's internal DOM. Wayland deliberately keeps application contents opaque. Native GTK/Qt applications and browsers can expose semantics through AT-SPI2, while browser-only integrations can use a separately authorized CDP endpoint. These are not replacements for pixels in canvas/custom-rendered applications.

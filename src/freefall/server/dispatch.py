@@ -638,7 +638,19 @@ class SessionBrain(Brain):
                 await self.report(t)
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
+    def prefetch(self, frame, *, selected=False):
+        if not isinstance(self.executor, WireSink) or resolve_platform(self.cfg.platform) != "linux" or frame is None:
+            return
+        s = self.executor.s
+        if s._closing or s.stopping or s.guard_tripped() or (self.frame_ready and not self.frame_ready(frame)):
+            return
+        if self.cfg.app_client and not frame.meta.get("meta_received"):
+            return
+        self.visual.prefetch(frame, selected=selected, expect_elements=self.elements is not None)
+
     async def _turn(self, turn):
+        # 不改变上游选帧和等表规则；在同一事件循环中，先让视觉计算与等表并行。
+        self.prefetch(self.ring.newest(), selected=True)
         result = await super()._turn(turn)
         await self.report_updates()
         return result

@@ -782,6 +782,8 @@ class Session:
                         # The JPEG comes first: until this arrives, _settle
                         # cannot tell whether the frame says when it was captured.
                         f.meta["meta_received"] = True
+                        if f is self.ring.newest() and isinstance(self.planning, SessionBrain):
+                            self.planning.prefetch(f)
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
@@ -1183,6 +1185,8 @@ class Session:
         if self.frames_held is None:
             self._frame_generation += 1
             self.visual.reset()
+            if isinstance(self.planning, SessionBrain) and self.planning.visual is not self.visual:
+                self.planning.visual.reset()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
@@ -1271,6 +1275,8 @@ class Session:
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
                 finally:
+                    if isinstance(self.planning, SessionBrain):
+                        self.planning.visual.stop_prefetch()
                     self.planning = None
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)

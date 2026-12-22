@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import math
 import os
 import re
 import shutil
 import weakref
+from copy import copy
+from typing import NamedTuple
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
@@ -233,19 +236,48 @@ def _analyze(
     return data, small
 
 
+class _Inputs(NamedTuple):
+    mode: str
+    lang: str | None
+    context: tuple
+    seq: int
+    boxes: list | None
+    jpeg: bytes
+
+
+def _inputs(frame: Frame):
+    mode = os.environ.get("TUXDIVE_VISUAL", "auto")
+    lang = os.environ.get("TUXDIVE_OCR_LANG", "eng") if mode == "ocr" else None
+    return _Inputs(mode, lang, _context(frame, lang), frame.seq, frame.meta.get("canvas_boxes"), frame.jpeg)
+
+
 class VisualObserver:
-    """Serialize one session's observations; no global or on-disk frame cache."""
+    """One serialized worker, one speculative result, and at most one waiting frame."""
 
     def __init__(self):
         self._last = None
         self._canvas = None
         self._lock = asyncio.Lock()
         self._worker: OCRWorker | None = OCRWorker()
+        self._runner: asyncio.Task | None = None
+        self._selected = self._pending = self._active = self._ready = None
+
+    def stop_prefetch(self):
+        if self._active is not None and self._worker is not None:
+            # 同步撤销后台线程的工作权；不能等取消回调去关闭下一次观察的引擎。
+            self._worker.close()
+            self._worker = OCRWorker()
+            self._canvas = None
+        self._selected = self._pending = self._active = self._ready = None
+        if self._runner is not None:
+            self._runner.cancel()
+            self._runner = None
 
     def close(self):
         if self._worker is not None:
             self._worker.close()
             self._worker = None
+        self.stop_prefetch()
         self._last = self._canvas = None
 
     def reset(self):
@@ -254,62 +286,127 @@ class VisualObserver:
             self.close()
             self._worker = OCRWorker()
 
+    def prefetch(self, frame: Frame, *, selected=False, expect_elements=False):
+        # 仅由 Linux 会话在元数据校验后调用。已选中的帧优先于后续推送。
+        if self._worker is None or os.environ.get("TUXDIVE_VISUAL_PREFETCH") == "0":
+            return
+        if selected:
+            self._selected = frame
+            self._pending = None
+        elif self._selected is not None and frame is not self._selected:
+            return
+        inputs = _inputs(frame)
+        if inputs.mode not in {"regions", "ocr"} and not (
+            inputs.mode == "auto" and (inputs.boxes or not expect_elements)
+        ):
+            return
+        if self._active is frame or (self._ready and self._ready[0] is frame and self._ready[1] == inputs):
+            return
+        self._pending = frame, inputs
+        if self._runner is None:
+            self._runner = asyncio.create_task(self._drain())
+
+    async def _drain(self):
+        try:
+            while self._pending is not None:
+                async with self._lock:
+                    if self._pending is None or self._worker is None:
+                        break
+                    frame, inputs = self._pending
+                    self._pending = None
+                    if inputs != _inputs(frame):
+                        continue
+                    self._active = frame
+                    result = await self._prepare(frame, inputs, self._worker)
+                    self._active = None
+                    if inputs == _inputs(frame):
+                        self._ready = frame, inputs, result
+        except Exception as exc:
+            # 非必需的预取失败时仍走按需路径；日志不能包含屏幕内容。
+            logging.getLogger(__name__).warning("Visual prefetch failed: %s", type(exc).__name__)
+            self._ready = None
+        finally:
+            if self._runner is asyncio.current_task():
+                self._runner = None
+                self._active = None
+
     async def observe(self, frame: Frame, platform: str | None, *, has_elements: bool = False) -> dict | None:
-        mode = os.environ.get("TUXDIVE_VISUAL", "auto")
-        lang = os.environ.get("TUXDIVE_OCR_LANG", "eng") if mode == "ocr" else None
-        key = _context(frame, lang)
         worker = self._worker
         async with self._lock:
             if worker is None or worker is not self._worker:
                 return None
-            if mode not in {"auto", "regions", "ocr"} or resolve_platform(platform) != "linux":
+            if self._selected is frame:
+                self._selected = None
+            if self._pending and self._pending[0] is frame:
+                self._pending = None
+            ready, self._ready = self._ready, None
+            inputs = _inputs(frame)
+            generation = frame.meta.get("hold_generation")
+            if inputs.mode not in {"auto", "regions", "ocr"} or resolve_platform(platform) != "linux":
                 self.reset()
                 return None
-            if frame.meta.get("canvas_boxes"):
+            if inputs.mode == "auto" and has_elements and not inputs.boxes:
+                worker.bind(None)
+                self._last = self._canvas = None
+                return None
+            if ready and ready[0] is frame and ready[1] == inputs:
+                result = ready[2]
+            else:
+                result = await self._prepare(frame, inputs, worker, has_elements=has_elements)
+                # JPEG 可先于窗口/Canvas 元数据到达。只对同一授权代次的迟到元数据重算一次。
+                latest = _inputs(frame)
+                if (
+                    worker is self._worker
+                    and inputs != latest
+                    and inputs.mode == latest.mode
+                    and generation == frame.meta.get("hold_generation")
+                ):
+                    inputs = latest
+                    result = await self._prepare(frame, inputs, worker, has_elements=has_elements)
+            if worker is not self._worker or inputs != _inputs(frame):
+                return None
+            data, last, canvas = result
+            if inputs.mode == "auto" and has_elements and canvas is None:
+                self._last = self._canvas = None
+                return None
+            # 只有实际消费的观察才能成为下一次运动检测和增量识别的基准。
+            self._last, self._canvas = last, canvas
+            return data
+
+    async def _prepare(self, frame, inputs: _Inputs, worker, *, has_elements=False):
+        key = inputs.context
+        try:
+            if inputs.boxes:
                 from .canvas import CanvasVision
 
-                if self._canvas is None:
-                    self._canvas = CanvasVision(worker)
-                try:
-                    crops = await asyncio.to_thread(self._canvas.observe_boxes, frame)
-                except asyncio.CancelledError:
-                    self.reset()
-                    raise
-                if worker is not self._worker:
-                    return None
+                # CanvasVision 在每次观察时换入新字典，旧裁剪只读。
+                canvas = copy(self._canvas) if self._canvas is not None else CanvasVision(worker)
+                crops = await asyncio.to_thread(canvas.observe_boxes, frame)
                 if crops:
-                    self._last = None
-                    return {"source": "pixels", "canvases": crops}
-            self._canvas = None
+                    return {"source": "pixels", "canvases": crops}, None, canvas
             worker.bind(key)
-            if mode == "auto" and has_elements:
-                self._last = None
-                return None
+            if inputs.mode == "auto" and has_elements:
+                return None, None, None
             prior = None
             if self._last and self._last[0] == key:
                 _, ref, small, data = self._last
                 old = ref()
                 if old is not None:
                     if old is frame and data.get("ocr") in (None, "tesseract"):
-                        return data
+                        return data, self._last, None
                     if old.jpeg == frame.jpeg and data.get("ocr") in (None, "tesseract"):
                         repeated = {**data, "changes": []}
-                        self._last = (key, weakref.ref(frame), small, repeated)
-                        return repeated
+                        return repeated, (key, weakref.ref(frame), small, repeated), None
                     prior = old, small, data
-            try:
-                result = await asyncio.to_thread(_extract, frame, lang, prior, worker)
-            except asyncio.CancelledError:
+            result = await asyncio.to_thread(_extract, frame, inputs.lang, prior, worker)
+        except asyncio.CancelledError:
+            if worker is self._worker:
                 self.reset()
-                raise
-            if worker is not self._worker:
-                return None
-            if not result:
-                self._last = None
-                return None
-            data, small = result
-            self._last = (key, weakref.ref(frame), small, data)
-            return data
+            raise
+        if not result:
+            return None, None, None
+        data, small = result
+        return data, (key, weakref.ref(frame), small, data), None
 
 
 def visual_lines(data: dict | None, frame: Frame, space: str, *, text: bool = True) -> list[str]:
