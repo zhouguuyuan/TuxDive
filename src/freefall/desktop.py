@@ -20,7 +20,7 @@ def desktop_config(demo=False):
     )
 
 
-NO_APP = "No single open app matches this task. Name the app in your task, or close unrelated instances."
+NO_APP = "No single open app matches this task. Open the relevant window or describe the task more specifically."
 
 
 async def select_app(request, cfg, choose=None):
@@ -39,16 +39,20 @@ async def select_app(request, cfg, choose=None):
 
 
 async def brain(demo, *, automatic=False):
-    from .cli import exit_with_app
-    from .server import Hub, listen, take_owner_token, ws_logger
+    from ._owner import take_owner_token
 
     token = take_owner_token()
     if not token:
         raise RuntimeError("Start the session from TuxDive")
+    # 先移除身份凭据，再让网关查询与服务模块加载并行。每次任务仍重新确认网关状态。
+    discovery = None if demo else asyncio.get_running_loop().run_in_executor(None, gateway)
+    from .cli import exit_with_app
+    from .server import Hub, listen, ws_logger
+
     cfg = desktop_config(demo)
     target = None
-    if not demo:
-        os.environ["TUXDIVE_ORCHESTRA_URL"] = gateway().removesuffix("/v1")
+    if discovery is not None:
+        os.environ["TUXDIVE_ORCHESTRA_URL"] = (await discovery).removesuffix("/v1")
         if automatic:
             # 在 exit_with_app 接管 stdin 之前读取界面发来的唯一一行请求。
             request = json.loads(sys.stdin.buffer.readline())

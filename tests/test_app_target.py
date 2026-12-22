@@ -33,6 +33,33 @@ def test_local_match_needs_no_model():
     assert local_target("用 Firefox 打开，再贴到 gedit", APPS) is None
 
 
+@pytest.mark.parametrize(
+    "task,name",
+    [
+        ("帮我看看这个网页上的文章讲了什么", "firefox"),
+        ("Summarize this WEB PAGE", "firefox"),
+        ("读一下最新的邮件", "thunderbird"),
+        ("检查电子表格里的公式", "soffice.bin"),
+        ("解释命令行里的错误", "ptyxis"),
+        ("看看微信里谁回复了我", "wechat"),
+    ],
+)
+def test_clear_task_skips_model(monkeypatch, task, name):
+    monkeypatch.setattr(app_target, "get_decider", lambda *_: pytest.fail("unexpected model call"))
+    target = App(20, 2, (name,))
+    assert asyncio.run(choose_app(task, CFG, lambda: [GEDIT, target])) is target
+
+
+def test_local_hints_must_agree():
+    browsers = [FIREFOX, App(21, 3, ("chrome",))]
+    assert local_target("总结网页", browsers) is None
+    assert local_target("总结Firefox里的网页", browsers) is FIREFOX
+    assert local_target("把网页内容贴到 gedit", APPS) is None
+    assert local_target("把这个网页用邮件发给我", APPS) is None
+    assert local_target("check the webpagebuilder", APPS) is None
+    assert local_target("打开微信", [App(22, 4, ("slack",))]) is None
+
+
 def test_model_chooses_among_open_app_names_only(monkeypatch):
     seen = decider(monkeypatch, "gimp-2.10 / GNU Image Manipulation Program", probabilities=None)
     assert asyncio.run(infer_app("帮我修一下这张照片的红眼", APPS, CFG)) is GIMP

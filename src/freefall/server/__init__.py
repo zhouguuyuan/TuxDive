@@ -23,6 +23,8 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from .._owner import OWNER_TOKEN_ENV as OWNER_TOKEN_ENV
+from .._owner import take_owner_token
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -44,22 +46,12 @@ def socket_path(port):
     return directory / f"control-{port}.sock"
 
 
-# The app that starts this brain puts a fresh random token here (public
-# #958). Read once and removed from the environment, so programs the brain
-# starts never inherit it; never logged, never written anywhere.
-OWNER_TOKEN_ENV = "FREEFALL_OWNER_TOKEN"
-
 # The token itself never crosses the socket. The app sends a fresh nonce and
 # HMAC(token, APP_ROLE + nonce); the brain answers HMAC(token, BRAIN_ROLE +
 # nonce) in session.created. Each side proves it holds the token, and the
 # two labels keep one side's proof from being replayed as the other's.
 OWNER_APP_ROLE = b"freefall owner app\n"
 OWNER_BRAIN_ROLE = b"freefall owner brain\n"
-
-
-def take_owner_token() -> str | None:
-    token = os.environ.pop(OWNER_TOKEN_ENV, None)
-    return token if token and len(token) >= 32 else None
 
 
 def owner_proof(token: str, role: bytes, nonce: str) -> str:

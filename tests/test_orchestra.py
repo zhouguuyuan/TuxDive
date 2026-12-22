@@ -38,7 +38,7 @@ def test_discovery(monkeypatch):
 
     def locate(args, **kw):
         assert args == ["/tmp/praxismesh", "orchestra", "status"]
-        assert kw["stderr"] is orchestra.subprocess.DEVNULL
+        assert kw["stdin"] is kw["stderr"] is orchestra.subprocess.DEVNULL
         return '{"status":"ready","running":true,"url":"http://127.0.0.1:8888"}'
 
     monkeypatch.setattr(orchestra.subprocess, "check_output", locate)
@@ -53,7 +53,7 @@ def test_discovery_falls_back_only_when_praxismesh_is_missing(monkeypatch):
 
     def locate(args, **kw):
         assert args == ["orchestra", "url"]
-        assert kw["stderr"] is orchestra.subprocess.DEVNULL
+        assert kw["stdin"] is kw["stderr"] is orchestra.subprocess.DEVNULL
         return "http://127.0.0.1:8888/\n"
 
     monkeypatch.setattr(orchestra.subprocess, "check_output", locate)
@@ -93,6 +93,32 @@ def test_discovery_adds_local_bin_to_command_search(monkeypatch):
         "name": "praxismesh",
         "path": "/usr/bin:" + orchestra.os.path.expanduser("~/.local/bin"),
     }
+
+
+def test_discovery_overlaps_setup_without_inheriting_owner_token(monkeypatch):
+    import os
+    import threading
+
+    from freefall import desktop
+
+    started, configured = threading.Event(), threading.Event()
+    monkeypatch.setenv("FREEFALL_OWNER_TOKEN", "x" * 64)
+
+    def discover():
+        started.set()
+        assert "FREEFALL_OWNER_TOKEN" not in os.environ
+        assert configured.wait(3)
+        raise ConfigError("gateway not ready")
+
+    def configure(demo):
+        assert started.wait(3)
+        configured.set()
+        return desktop_config(demo)
+
+    monkeypatch.setattr(desktop, "gateway", discover)
+    monkeypatch.setattr(desktop, "desktop_config", configure)
+    with pytest.raises(ConfigError, match="gateway not ready"):
+        asyncio.run(desktop.brain(False, automatic=True))
 
 
 def test_desktop_roles(monkeypatch):

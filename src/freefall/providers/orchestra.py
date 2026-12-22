@@ -33,7 +33,9 @@ def _validated_gateway(url: object) -> str:
 
 def _legacy_gateway() -> str:
     try:
-        url = subprocess.check_output(["orchestra", "url"], text=True, timeout=4, stderr=subprocess.DEVNULL).strip()
+        url = subprocess.check_output(
+            ["orchestra", "url"], text=True, timeout=4, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).strip()
     except (OSError, subprocess.SubprocessError) as exc:
         raise ConfigError("Cannot locate Orchestra. Check orchestra url or set TUXDIVE_ORCHESTRA_URL.") from exc
     return _validated_gateway(url)
@@ -42,7 +44,7 @@ def _legacy_gateway() -> str:
 def _praxismesh_gateway(command: str) -> str:
     try:
         output = subprocess.check_output(
-            [command, "orchestra", "status"], text=True, timeout=4, stderr=subprocess.DEVNULL
+            [command, "orchestra", "status"], text=True, timeout=4, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ConfigError("Cannot query PraxisMesh Orchestra status.") from exc

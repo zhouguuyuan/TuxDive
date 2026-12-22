@@ -47,19 +47,34 @@ APPS = {
     "PDF viewer": ("evince", "papers", "okular", "atril"),
     "terminal": ("gnome-terminal-server", "gnome-terminal", "kgx", "ptyxis", "konsole", "kitty", "alacritty"),
     "system settings": ("gnome-control-center", "systemsettings", "xfce4-settings-manager"),
+    "wechat": ("wechat",),
 }
+# “链接”“表格”等跨应用内容不能单独确定目标；产品名也不能映射到同类的另一款软件。
 ALIASES = {
     "浏览器": "web browser",
     "browser": "web browser",
+    "网页": "web browser",
+    "网站": "web browser",
+    "website": "web browser",
+    "webpage": "web browser",
+    "web page": "web browser",
     "文本编辑器": "text editor",
     "记事本": "text editor",
     "代码编辑器": "code editor",
     "文件管理器": "file manager",
     "计算器": "calculator",
     "邮箱": "email",
+    "邮件": "email",
     "日历": "calendar",
     "终端": "terminal",
+    "命令行": "terminal",
+    "command line": "terminal",
     "系统设置": "system settings",
+    "电子表格": "office suite",
+    "spreadsheet": "office suite",
+    "幻灯片": "office suite",
+    "演示文稿": "office suite",
+    "微信": "wechat",
 }
 GENERIC = {"python", "python3", "java", "electron", "gjs", "code", "idea", "files", "main", "app"}
 # 桌面基础组件不是任务目标；comm 名称最长 15 字符，故按前缀匹配。
@@ -102,7 +117,8 @@ def open_apps() -> list[App]:
 
 def mentioned(task: str, name: str) -> bool:
     # 允许“用Firefox查找”，不把 chrome 匹配到 chromedriver。
-    return re.search(r"(?<![a-z0-9_])" + re.escape(name.casefold()) + r"(?![a-z0-9_])", task) is not None
+    name = name.casefold()
+    return name in task and re.search(r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])", task) is not None
 
 
 def only(matches: list[App]) -> App | None:
@@ -113,14 +129,15 @@ def local_target(task: str, apps: list[App]) -> App | None:
     """任务直接点名应用，或只提到一种应用类别时，无需调用模型。"""
     text = task.casefold()
     direct = [app for app in apps if any(len(n) >= 3 and mentioned(text, n) for n in app.names)]
-    if direct:
-        return only(direct)
     roles = {role for phrase, role in ALIASES.items() if mentioned(text, phrase)}
     roles.update(role for role in APPS if mentioned(text, role))
-    if len(roles) != 1:
+    if not roles:
+        return only(direct)
+    if len(roles) != 1 or len(direct) > 1:
         return None
+    # 明确点名可以消解同类应用的歧义，但不能覆盖冲突的类别线索。
     (role,) = roles
-    return only([app for app in apps if any(n.casefold() in APPS[role] for n in app.names)])
+    return only([app for app in direct or apps if any(n.casefold() in APPS[role] for n in app.names)])
 
 
 def label(app: App) -> str:
