@@ -291,6 +291,10 @@ impl<S: Source> Accessibility for AtspiAx<S> {
         self.src.change_pending()
     }
 
+    fn frame_wake(&self) -> Option<&freefall_client_core::transport::FrameWake> {
+        self.src.change_wake()
+    }
+
     fn live_frame(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.snapshot = None;
         self.last_target = None;

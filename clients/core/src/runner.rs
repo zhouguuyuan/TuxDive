@@ -369,33 +369,33 @@ struct ChangePacer {
 }
 
 impl ChangePacer {
-    /// 返回下次检查前最多可等多久；零表示已到采集时刻，仍须先处理消息。
-    fn wait<T: Transport>(&mut self, now: Duration, c: &Client<T>) -> Duration {
+    /// 返回最长等待时间及是否允许帧提示打断等待。零表示可以采集，仍须先处理消息。
+    fn wait<T: Transport>(&mut self, now: Duration, c: &Client<T>) -> (Duration, bool) {
         let poll = Duration::from_millis(100);
         let Some(pending) = c.frame_pending() else {
             self.align_until = None;
             self.follow_until = Duration::ZERO;
-            return poll;
+            return (poll, false);
         };
         if now < self.next {
-            return poll.min(self.next - now);
+            return (poll.min(self.next - now), false);
         }
         if !pending {
             // 纯语义变化已发出。若合成器稍后补上新画面，不必再等第二个 AX 事件。
             if now < self.follow_until && c.frame_advanced() == Some(true) {
-                return Duration::ZERO;
+                return (Duration::ZERO, false);
             }
-            return Duration::from_millis(25);
+            return (Duration::from_millis(25), true);
         }
         if c.frame_advanced() != Some(false) {
             self.align_until = None;
-            return Duration::ZERO;
+            return (Duration::ZERO, false);
         }
         // 事件可能领先于合成。在同一事件上只等待一次，不阻塞停止、命令或查询。
         let until = self
             .align_until
             .get_or_insert_with(|| now.saturating_add(Duration::from_millis(32)));
-        until.saturating_sub(now).min(Duration::from_millis(4))
+        (until.saturating_sub(now).min(Duration::from_millis(4)), false)
     }
 
     fn captured(&mut self, finished: Duration) {
@@ -435,8 +435,8 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let wait = changes.wait(before, c);
-        let event = c.pump(remaining.min(wait))?;
+        let (wait, interruptible) = changes.wait(before, c);
+        let event = c.pump_with_frame_wake(remaining.min(wait), interruptible)?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -460,7 +460,7 @@ fn wait_for_task<T: Transport>(
             break;
         }
         // 等待期间也可能收到变化。无事件仍按一秒刷新，采集被拒绝时不因旧标志频繁重试。
-        let changed = changes.wait(now, c).is_zero();
+        let changed = changes.wait(now, c).0.is_zero();
         if changed || now.saturating_sub(last_frame) >= Duration::from_secs(1) {
             let sent = c.capture_once()?;
             last_frame = elapsed();
@@ -952,6 +952,70 @@ mod tests {
             )
             .unwrap();
             assert_eq!(*h.grabs.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn an_event_between_check_and_sleep_wakes_only_an_idle_private_task() {
+        use crate::backend::{Accessibility, AxAction};
+        use crate::privacy::AxNode;
+        use crate::protocol::{AxElement, encode, ev};
+        use crate::transport::{FrameWake, mem_pair};
+        use serde_json::json;
+        use std::cell::Cell;
+
+        struct Event {
+            pending: Cell<bool>,
+            wake: FrameWake,
+        }
+        impl Accessibility for Event {
+            fn frame_pending(&self) -> Option<bool> {
+                Some(self.pending.get())
+            }
+            fn frame_wake(&self) -> Option<&FrameWake> {
+                // 首次检查没有变化，开始阻塞之前收到事件。
+                self.pending.set(true);
+                self.wake.notify();
+                Some(&self.wake)
+            }
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
+                self.pending.set(false);
+                Ok(Vec::new())
+            }
+            fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+                unreachable!()
+            }
+        }
+        for done_first in [false, true] {
+            let (transport, mut brain) = mem_pair();
+            let (mut b, h) = fakes::backends(Some(FAKE_TARGET));
+            b.ax = Box::new(Event {
+                pending: Cell::new(false),
+                wake: FrameWake::default(),
+            });
+            let mut cfg = ClientConfig::new("test");
+            cfg.scope = CaptureScope::Private {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Fixture".into(),
+            };
+            let mut client = Client::new(cfg, transport, b);
+            // 在首次等待前或采集完成后的下一轮结束任务，后者仍在限频期内。
+            let done_at = if done_first { 1 } else { 4 };
+            let mut tick = 0;
+            let elapsed = || {
+                tick += 1;
+                if tick == done_at {
+                    let task = json!({"task_id":1,"state":"done","title":"test"});
+                    brain
+                        .send_text(encode(ev::TASK_UPDATED, Some("s"), 0., 1, &task))
+                        .unwrap();
+                }
+                Duration::from_millis(tick)
+            };
+            wait_for_task(&mut client, Duration::from_secs(1), elapsed, |_| {}).unwrap();
+            assert_eq!(*h.grabs.borrow(), u32::from(!done_first));
+            assert_eq!(client.frame_pending(), Some(done_first));
         }
     }
 

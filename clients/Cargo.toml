@@ -33,6 +33,8 @@ fancy-regex = { version = "=0.20.2", default-features = false, features = ["std"
 # The brain owner token and nonces (the owner proof). Already locked through
 # tungstenite (rand), so it adds no crate.
 getrandom = "=0.4.4"
+# 同时等待消息和帧提示，并优先接收已排队的消息。
+crossbeam-channel = "=0.5.17"
 
 [profile.release]
 lto = true

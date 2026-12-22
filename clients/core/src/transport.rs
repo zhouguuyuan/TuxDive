@@ -6,8 +6,9 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded, select_biased, unbounded};
 
 use tungstenite::{Message, WebSocket};
 
@@ -20,11 +21,52 @@ pub enum Incoming {
     Closed,
 }
 
+/// 每个订阅只保留一个提示。两端一起持有，事件线程退出不会让断开的通道一直就绪。
+#[derive(Clone)]
+pub struct FrameWake {
+    tx: Sender<()>,
+    rx: Receiver<()>,
+}
+
+impl Default for FrameWake {
+    fn default() -> Self {
+        let (tx, rx) = bounded(1);
+        Self { tx, rx }
+    }
+}
+
+impl FrameWake {
+    pub fn notify(&self) {
+        let _ = self.tx.try_send(());
+    }
+
+    /// 消费变化时同步移除未被等待者取走的提示。
+    pub fn clear(&self) {
+        let _ = self.rx.try_recv();
+    }
+}
+
+fn receive<T>(rx: &Receiver<T>, timeout: Duration, wake: Option<&FrameWake>) -> Result<T, RecvTimeoutError> {
+    let Some(wake) = wake else {
+        return rx.recv_timeout(timeout);
+    };
+    // 停止、任务结束和断线优先。提示只可缩短等待，不是协议消息。
+    select_biased! {
+        recv(rx) -> msg => msg.map_err(|_| RecvTimeoutError::Disconnected),
+        recv(wake.rx) -> _ => Err(RecvTimeoutError::Timeout),
+        default(timeout) => Err(RecvTimeoutError::Timeout),
+    }
+}
+
 pub trait Transport {
     fn send_text(&mut self, text: String) -> Result<(), String>;
     fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String>;
     /// None when nothing arrived within `timeout`.
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String>;
+    /// 仅在任务允许被帧提示唤醒时使用；不支持的传输仍按原超时接收。
+    fn recv_or_wake(&mut self, timeout: Duration, _wake: Option<&FrameWake>) -> Result<Option<Incoming>, String> {
+        self.recv(timeout)
+    }
     /// The reason the brain gave when it closed the connection, if any.
     fn close_reason(&self) -> Option<String> {
         None
@@ -103,7 +145,7 @@ struct Pipe {
 impl Pipe {
     fn new(tcp: TcpStream) -> io::Result<Pipe> {
         let mut reader = tcp.try_clone()?;
-        let (tx, rx) = sync_channel(PIPE_CHUNKS);
+        let (tx, rx) = bounded(PIPE_CHUNKS);
         std::thread::Builder::new()
             .name("brain-socket-reader".into())
             .spawn(move || {
@@ -131,16 +173,17 @@ impl Pipe {
         })
     }
 
-    /// Wait up to `timeout` for bytes (or the end of the stream) to read.
-    fn wait(&mut self, timeout: Duration) {
+    /// 超时或帧提示打断等待时返回 false，不丢弃未拼完的 WebSocket 帧。
+    fn wait(&mut self, timeout: Duration, wake: Option<&FrameWake>) -> bool {
         if self.pos < self.buf.len() || self.done {
-            return;
+            return true;
         }
-        match self.rx.recv_timeout(timeout) {
+        match receive(&self.rx, timeout, wake) {
             Ok(next) => self.take(next),
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => return false,
             Err(RecvTimeoutError::Disconnected) => self.take(Err(reader_gone())),
         }
+        true
     }
 
     fn take(&mut self, next: io::Result<Vec<u8>>) {
@@ -249,9 +292,12 @@ impl Transport for WsTransport {
         self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+        self.recv_or_wake(timeout, None)
+    }
+    fn recv_or_wake(&mut self, timeout: Duration, mut wake: Option<&FrameWake>) -> Result<Option<Incoming>, String> {
         // At least 1 ms, as when recv waited with SO_RCVTIMEO: bytes the brain
         // already sent still get read by a zero-timeout recv.
-        let deadline = deadline_after(timeout.max(Duration::from_millis(1)));
+        let mut deadline = deadline_after(timeout.max(Duration::from_millis(1)));
         loop {
             return match self.ws.read() {
                 Ok(Message::Text(t)) => Ok(Some(Incoming::Text(t.as_str().to_string()))),
@@ -268,7 +314,12 @@ impl Transport for WsTransport {
                     if left.is_zero() {
                         return Ok(None);
                     }
-                    self.ws.get_mut().wait(left);
+                    if !self.ws.get_mut().wait(left, wake) && wake.is_some() {
+                        // 提示不能抢在读线程前面。按零超时接收的规则再给已发送的消息 1 ms，
+                        // 不延长原截止时间，也不被第二个提示反复打断。
+                        deadline = deadline.min(deadline_after(Duration::from_millis(1)));
+                        wake = None;
+                    }
                     continue;
                 }
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
@@ -291,8 +342,8 @@ pub struct MemTransport {
 
 /// (client end, brain end).
 pub fn mem_pair() -> (MemTransport, MemTransport) {
-    let (a_tx, a_rx) = channel();
-    let (b_tx, b_rx) = channel();
+    let (a_tx, a_rx) = unbounded();
+    let (b_tx, b_rx) = unbounded();
     (MemTransport { tx: a_tx, rx: b_rx }, MemTransport { tx: b_tx, rx: a_rx })
 }
 
@@ -304,7 +355,10 @@ impl Transport for MemTransport {
         self.tx.send(Incoming::Binary(bytes)).map_err(|_| "peer gone".into())
     }
     fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
-        match self.rx.recv_timeout(timeout) {
+        self.recv_or_wake(timeout, None)
+    }
+    fn recv_or_wake(&mut self, timeout: Duration, wake: Option<&FrameWake>) -> Result<Option<Incoming>, String> {
+        match receive(&self.rx, timeout, wake) {
             Ok(m) => Ok(Some(m)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Ok(Some(Incoming::Closed)),
@@ -330,10 +384,10 @@ mod tests {
 
     /// A pipe whose reader thread is replaced by `feed`: what it sends is what
     /// the reader would have handed over.
-    fn pipe_fed_by(feed: impl FnOnce(std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>)) -> Pipe {
+    fn pipe_fed_by(feed: impl FnOnce(Sender<io::Result<Vec<u8>>>)) -> Pipe {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel(PIPE_CHUNKS);
+        let (tx, rx) = bounded(PIPE_CHUNKS);
         feed(tx);
         Pipe {
             tcp,
@@ -352,7 +406,7 @@ mod tests {
         // taken by `recv` as "nothing yet" and waited on forever.
         for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::Interrupted] {
             let mut pipe = pipe_fed_by(|tx| tx.send(Err(io::Error::from(kind))).unwrap());
-            pipe.wait(Duration::from_millis(100));
+            pipe.wait(Duration::from_millis(100), None);
             let e = pipe.read(&mut [0u8; 8]).unwrap_err();
             assert_eq!(e.kind(), ErrorKind::Other, "{kind:?}");
             assert!(e.to_string().starts_with("brain socket reader:"), "{e}");
@@ -360,7 +414,7 @@ mod tests {
         // Any other kind is kept, so tungstenite still reads a reset after a
         // close as the connection closing.
         let mut pipe = pipe_fed_by(|tx| tx.send(Err(io::Error::from(ErrorKind::ConnectionReset))).unwrap());
-        pipe.wait(Duration::from_millis(100));
+        pipe.wait(Duration::from_millis(100), None);
         let e = pipe.read(&mut [0u8; 8]).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::ConnectionReset);
         assert!(e.to_string().starts_with("brain socket reader:"), "{e}");
@@ -372,21 +426,21 @@ mod tests {
         let e = pipe.read(&mut [0u8; 8]).unwrap_err();
         assert!(e.to_string().contains("brain socket reader"), "{e}");
         let mut waited = pipe_fed_by(drop);
-        waited.wait(Duration::from_millis(100));
+        waited.wait(Duration::from_millis(100), None);
         assert!(waited.read(&mut [0u8; 8]).is_err());
     }
 
     #[test]
     fn a_clean_end_of_stream_reads_as_zero_bytes() {
         let mut pipe = pipe_fed_by(|tx| tx.send(Ok(Vec::new())).unwrap());
-        pipe.wait(Duration::from_millis(100));
+        pipe.wait(Duration::from_millis(100), None);
         assert_eq!(pipe.read(&mut [0u8; 8]).unwrap(), 0);
     }
 
     #[test]
     fn the_reader_queue_is_bounded() {
         // Backpressure: a brain that floods the socket waits on TCP, not on memory.
-        let (tx, _rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(PIPE_CHUNKS);
+        let (tx, _rx) = bounded::<io::Result<Vec<u8>>>(PIPE_CHUNKS);
         for _ in 0..PIPE_CHUNKS {
             tx.try_send(Ok(vec![0])).unwrap();
         }
@@ -410,6 +464,53 @@ mod tests {
             serve(tungstenite::accept(s).unwrap());
         });
         (url, handle)
+    }
+
+    #[test]
+    fn wake_coalesces_and_never_precedes_a_queued_message_or_disconnect() {
+        let (mut client, mut peer) = mem_pair();
+        let wake = FrameWake::default();
+        for _ in 0..100 {
+            wake.notify();
+        }
+        let wait = Duration::from_secs(1);
+        peer.send_text("stop".into()).unwrap();
+        assert_eq!(
+            client.recv_or_wake(wait, Some(&wake)).unwrap(),
+            Some(Incoming::Text("stop".into()))
+        );
+        assert_eq!(wake.rx.len(), 1);
+        assert_eq!(client.recv_or_wake(wait, Some(&wake)).unwrap(), None);
+        assert!(wake.rx.is_empty());
+        wake.notify();
+        wake.clear();
+        assert!(wake.rx.is_empty());
+        wake.notify();
+        drop(peer);
+        assert_eq!(client.recv_or_wake(wait, Some(&wake)).unwrap(), Some(Incoming::Closed));
+    }
+
+    #[test]
+    fn ws_wake_interrupts_a_partial_frame_without_losing_bytes() {
+        let wake = FrameWake::default();
+        let notify = wake.clone();
+        let (resume, paused) = bounded(1);
+        let wait = Duration::from_secs(3);
+        let (url, brain) = brain(move |mut ws| {
+            // 未掩码的服务端文本帧，前半段不能被当作完整的消息。
+            ws.get_mut().write_all(b"\x81\x04st").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            notify.notify();
+            paused.recv_timeout(wait).unwrap();
+            ws.get_mut().write_all(b"op").unwrap();
+        });
+        let mut t = WsTransport::connect(&url, wait).unwrap();
+        let start = Instant::now();
+        assert_eq!(t.recv_or_wake(wait, Some(&wake)).unwrap(), None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        resume.send(()).unwrap();
+        assert_eq!(t.recv(wait).unwrap(), Some(Incoming::Text("stop".into())));
+        brain.join().unwrap();
     }
 
     #[test]

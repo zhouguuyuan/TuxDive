@@ -58,6 +58,10 @@ pub trait Accessibility {
     fn frame_pending(&self) -> Option<bool> {
         None
     }
+    /// 仅用于打断等待，是否需要采集仍以 frame_pending 为准。
+    fn frame_wake(&self) -> Option<&crate::transport::FrameWake> {
+        None
+    }
     /// 控制模式的帧必须实时读取；与单次查询分开，避免查询消耗帧通知。
     fn live_frame(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.tree(target, region, frame)

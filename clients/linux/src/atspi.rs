@@ -261,6 +261,9 @@ pub trait Source {
     fn change_pending(&self) -> Option<bool> {
         None
     }
+    fn change_wake(&self) -> Option<&freefall_client_core::transport::FrameWake> {
+        None
+    }
     fn stop_watching(&mut self) {}
     /// 首次订阅、无法订阅或事件流中断时不得复用旧表。
     fn changes(&mut self, _bus: &str) -> Changes {

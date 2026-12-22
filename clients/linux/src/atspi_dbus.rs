@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use freefall_client_core::transport::FrameWake;
 use futures_util::future::{join, join_all, join3};
 use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
@@ -124,6 +125,7 @@ struct Watch {
     bus: String,
     connection: Connection,
     dirty: Arc<Mutex<Changes>>,
+    wake: FrameWake,
     reader: std::thread::JoinHandle<()>,
 }
 
@@ -151,6 +153,8 @@ impl Watch {
             .map_err(e)?;
         let dirty = Arc::new(Mutex::new(Changes::Clean));
         let flag = dirty.clone();
+        let wake = FrameWake::default();
+        let notify = wake.clone();
         let reader = std::thread::Builder::new()
             .name("atspi-events".into())
             .spawn(move || {
@@ -158,7 +162,11 @@ impl Watch {
                     let Ok(msg) = result else { break };
                     let mut pending = flag.lock().unwrap();
                     if *pending != Changes::Full {
+                        let first = *pending == Changes::Clean;
                         record_change(&mut pending, local_change(&msg));
+                        if first {
+                            notify.notify();
+                        }
                     }
                 }
             })
@@ -167,6 +175,7 @@ impl Watch {
             bus: bus.into(),
             connection,
             dirty,
+            wake,
             reader,
         })
     }
@@ -476,6 +485,10 @@ impl Source for DbusSource {
         (!watch.reader.is_finished()).then(|| *watch.dirty.lock().unwrap() != Changes::Clean)
     }
 
+    fn change_wake(&self) -> Option<&FrameWake> {
+        Some(&self.watch.as_ref()?.wake)
+    }
+
     fn stop_watching(&mut self) {
         self.watch = None;
     }
@@ -487,7 +500,10 @@ impl Source for DbusSource {
             if w.reader.is_finished() {
                 return Changes::Full;
             }
-            return std::mem::replace(&mut *w.dirty.lock().unwrap(), Changes::Clean);
+            // 在同一把锁内消费提示和变化，不能清掉下一批的唤醒。
+            let mut dirty = w.dirty.lock().unwrap();
+            w.wake.clear();
+            return std::mem::replace(&mut *dirty, Changes::Clean);
         }
         if self.unsupported.as_deref() != Some(bus) {
             self.watch = Watch::start(&self.address, bus).ok();

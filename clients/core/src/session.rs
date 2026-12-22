@@ -462,9 +462,18 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.pump_with_frame_wake(timeout, false)
+    }
+
+    pub(crate) fn pump_with_frame_wake(
+        &mut self,
+        timeout: Duration,
+        interruptible: bool,
+    ) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
-        let text = match self.t.recv(timeout)? {
+        let wake = if interruptible { self.b.ax.frame_wake() } else { None };
+        let text = match self.t.recv_or_wake(timeout, wake)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
