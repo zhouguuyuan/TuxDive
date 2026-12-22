@@ -1,6 +1,9 @@
 //! 只向量化行转换。编码器的全局 simd 特性还会更换 DCT，不能保证 JPEG 字节一致。
 use jpeg_encoder::{ColorType, Encoder, ImageBuffer, JpegColorType, rgb_to_ycbcr};
 
+#[cfg(target_os = "linux")]
+mod turbo;
+
 struct Rows<'a> {
     data: &'a [u8],
     width: u16,
@@ -17,26 +20,43 @@ pub(crate) fn encode(
     color: ColorType,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
-        return Err("frame too large for JPEG".into());
-    };
-    let channels = match color {
-        ColorType::Rgb | ColorType::Bgr => 3,
-        ColorType::Rgba | ColorType::Bgra => 4,
-        _ => return Err("unsupported JPEG input layout".into()),
-    };
-    let row = usize::from(width) * channels;
-    let stride = stride.unwrap_or(row);
-    super::check_rows(data.len(), row, usize::from(height), stride)?;
-    let mut out = Vec::new();
-    Encoder::new(&mut out, quality)
-        .encode_image(Rows {
+    let rows = Rows::new(data, width, height, stride, color)?;
+    #[cfg(target_os = "linux")]
+    if quality == super::JPEG_QUALITY {
+        if let Some(jpeg) = turbo::try_encode(&rows, quality) {
+            return Ok(jpeg);
+        }
+    }
+    encode_rust(rows, quality)
+}
+
+impl<'a> Rows<'a> {
+    fn new(data: &'a [u8], width: u32, height: u32, stride: Option<usize>, color: ColorType) -> Result<Self, String> {
+        let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
+            return Err("frame too large for JPEG".into());
+        };
+        let channels = match color {
+            ColorType::Rgb | ColorType::Bgr => 3,
+            ColorType::Rgba | ColorType::Bgra => 4,
+            _ => return Err("unsupported JPEG input layout".into()),
+        };
+        let row = usize::from(width) * channels;
+        let stride = stride.unwrap_or(row);
+        super::check_rows(data.len(), row, usize::from(height), stride)?;
+        Ok(Self {
             data,
             width,
             height,
             stride,
             color,
         })
+    }
+}
+
+fn encode_rust(rows: Rows<'_>, quality: u8) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    Encoder::new(&mut out, quality)
+        .encode_image(rows)
         .map_err(|e| format!("jpeg: {e}"))?;
     Ok(out)
 }
@@ -129,7 +149,8 @@ mod tests {
                 for p in bgra.chunks_exact(4) {
                     data.extend_from_slice(&[p[red], p[1], p[2 - red], p[3]][..channels]);
                 }
-                let got = encode(&data, w.into(), h.into(), None, color, JPEG_QUALITY).unwrap();
+                let rows = Rows::new(&data, w.into(), h.into(), None, color).unwrap();
+                let got = encode_rust(rows, JPEG_QUALITY).unwrap();
                 assert!(got == expected, "{w}x{h} {color:?}");
             }
         }
@@ -142,7 +163,8 @@ mod tests {
         let crop = &data[5..];
         let mut packed = crop[..94 * 4].to_vec();
         packed.extend_from_slice(&crop[stride..]);
-        let render = |data: &[u8], stride| encode(data, 94, 2, Some(stride), Bgra, JPEG_QUALITY);
+        let render =
+            |data: &[u8], stride| Rows::new(data, 94, 2, Some(stride), Bgra).and_then(|r| encode_rust(r, JPEG_QUALITY));
         assert_eq!(render(crop, stride).unwrap(), original(&packed, 94, 2, Bgra));
         assert!(render(&crop[..crop.len() - 1], stride).is_err());
         assert!(render(crop, 94 * 4 - 1).is_err());
@@ -172,7 +194,7 @@ mod tests {
                 ["original", "rows"],
                 |rows| {
                     if rows {
-                        encode(&data, w, h, None, color, JPEG_QUALITY).unwrap()
+                        encode_rust(Rows::new(&data, w, h, None, color).unwrap(), JPEG_QUALITY).unwrap()
                     } else {
                         original(&data, w as u16, h as u16, color)
                     }

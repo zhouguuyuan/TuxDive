@@ -515,6 +515,7 @@ dependencies = [
  "freefall-lines",
  "futures-util",
  "jpeg-encoder",
+ "libloading",
  "pipewire",
  "serde",
  "serde_json",

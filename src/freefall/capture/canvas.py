@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 from ..types import Frame
-from .visual import _analyze, _decode
+from .visual import _analyze, _context, _decode
 
 
 def _calibration(frame: Frame, view: dict, placement: tuple[int, int, int, int]):
@@ -70,6 +70,7 @@ class CanvasVision:
 
     def __init__(self):
         self._last = {}
+        self._context = None
 
     def observe(self, frame: Frame, snapshot: dict, viewport_xywh: tuple[int, int, int, int]) -> list[dict]:
         view = snapshot.get("viewportCSS")
@@ -96,6 +97,10 @@ class CanvasVision:
         if mode not in {"auto", "regions", "ocr"}:
             return []
         lang = os.environ.get("TUXDIVE_OCR_LANG", "eng") if mode == "ocr" else None
+        context = _context(frame, lang)
+        if context != self._context:
+            previous = {}
+        self._context = context
         gray = None
         results = []
         budget = frame.width * frame.height
@@ -110,12 +115,14 @@ class CanvasVision:
                     return []
             budget -= w * h
             crop = gray.crop(box)
-            key = (frame_id, node, frame.meta.get("hold_generation"), box, scale, lang)
+            key = (frame_id, document, node, box, scale)
             prior = previous.get(key)
             if prior and prior[0] == crop and prior[2].get("ocr") in (None, "tesseract"):
                 small, data = prior[1], {**prior[2], "changes": []}
             else:
-                data, small = _analyze(crop, crop.size, lang, prior[1] if prior else None)
+                data, small = _analyze(
+                    crop, crop.size, lang, prior[1] if prior else None, (prior[0], prior[2]) if prior else None
+                )
             self._last[key] = crop, small, data
             results.append(
                 {

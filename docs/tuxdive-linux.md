@@ -100,6 +100,14 @@ OCR is optional and local: `sudo apt install tesseract-ocr tesseract-ocr-chi-sim
 
 Deeper layers can expose more, but each needs an app-specific opt-in: browser canvases through [CDP](https://github.com/ChromeDevTools/devtools-protocol) and libraries such as the [PixiJS accessibility layer](https://github.com/pixijs/pixijs/blob/dev/src/accessibility/AccessibilitySystem.ts), engines such as [Godot](https://github.com/godotengine/godot) through their scene and accessibility APIs, and GPU tools such as [RenderDoc](https://github.com/baldurk/renderdoc) through injection. GPU captures show draw calls and textures, not labels or roles, and injection can conflict with anti-cheat and app integrity. TuxDive does not inject into other processes.
 
+### Incremental OCR
+
+With `TUXDIVE_VISUAL=ocr`, both the frame observer and verified Canvas crops compare every decoded grayscale pixel with the previous observation. A thumbnail or `changed_rect` can miss small text edits. The full-frame observer only re-decodes a previous JPEG while the session still holds that frame; it does not keep a second screen history. Canvas comparisons stay inside the matched crop. Changes to display, region, window rectangles, hold generation, dimensions, language or Canvas identity invalidate reuse.
+
+A local edit is read as a full-width strip within the authorized image. The cut must cross four uniform rows on each interior edge, with 12–76 pixels of context, and cover at most half the image. Old words inside the strip are discarded, including when a label is erased. A uniform strip needs no OCR. The [Tesseract sparse-text mode](https://github.com/tesseract-ocr/tessdoc/blob/main/ImproveQuality.md) reads the other strips, with boxes translated back to JPEG coordinates. Unsafe cuts, crossing words, saturated word lists and ambiguous empty replacements fall back to normal recognition of the entire authorized input. Engine failures report status, not old words. OCR is still an estimate: segmentation and confidence can differ from a full pass. Region and motion detection continue to use the whole thumbnail.
+
+Run `.venv/bin/python -m pytest tests/test_visual.py tests/test_visual_incremental.py` and `.venv/bin/python -I scripts/bench_linux_ocr.py` with English Tesseract data and DejaVu Sans Bold. On 2026-12-21 (Ryzen 7 7435H), alternating the score in a synthetic 1280×720 menu gave **166.87 ms** median for fresh observation versus **109.73 ms** for incremental observation over nine samples each, after warm-up. The benchmark checks every returned word and bounding box, not confidence. It includes JPEG decoding and the local process, not capture or inference. Dense scenes may require a full pass plus the cost of comparison. Use `TUXDIVE_VISUAL=regions` to omit OCR.
+
 ## Experimental structured observation
 
 Linux has no universal compositor API that exposes every application's internal DOM. Wayland deliberately keeps application contents opaque. Native GTK/Qt applications and browsers can expose semantics through AT-SPI2, while browser-only integrations can use a separately authorized CDP endpoint. These are not replacements for pixels in canvas/custom-rendered applications.
@@ -268,6 +276,27 @@ On 2026-12-21 (Ryzen 7 7435H), the earlier 69-size, four-layout comparison had *
 | 1280×720 crop of padded 1080p BGRx, including original canvas copy | 13.63 / 13.96 | 11.23 / 11.42 |
 
 Reserving a quarter byte per pixel did not help consistently. [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) 3.2.0 (IJG/BSD-style licenses), tested separately through Pillow with preconverted RGB, took 7.29 ms median on the detailed 1080p pattern and 3.77 ms on the block pattern. Both JPEGs decoded successfully but differed from the originals at quality 70 with 4:2:0 sampling. It would also add native dependencies to the Rust client. [VA-API](https://github.com/intel/libva) (MIT) failed to initialize on this host's NVIDIA render node; no hardware timing was possible. [NVENC](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html) does not output JPEG, and [nvJPEG](https://docs.nvidia.com/cuda/nvjpeg/index.html) would require an additional proprietary CUDA library. No extra runtime is required for the row adapter.
+
+### Optional TurboJPEG on Linux
+
+The byte-identical Rust encoder remains the default. For faster encoding with **different JPEG bytes**, install the distribution's `libturbojpeg.so.0` (Ubuntu: `sudo apt install libturbojpeg0`) and start a new session:
+
+```bash
+TUXDIVE_JPEG=turbo .venv/bin/tuxdive
+# Verify selection and the four input layouts with the runtime installed:
+TUXDIVE_JPEG=turbo cargo test --locked -j1 --manifest-path clients/Cargo.toml -p freefall-linux --lib turbo_layouts_and_selection -- --ignored --nocapture
+```
+
+Unset `TUXDIVE_JPEG` and relaunch to revert. The first quality-70 encode reads the setting. [libloading](https://docs.rs/libloading/0.8.9/libloading/struct.Library.html) (ISC, already in the lockfile) resolves the system [TurboJPEG ABI](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/src/turbojpeg.h) without linking or bundling the codec. `tjCompress2` accepts validated RGB, BGR, RGBx or BGRx rows with a pitch and encodes 4:2:0 at quality 70. A missing library or symbol selects Rust; an encoder failure retries that frame in Rust. Each condition warns once on stderr. No raw pixels leave the capture process for encoding.
+
+On 2026-12-21, the release `Canvas::jpeg` API was measured with pre-rendered 1280×720 RGB frames and Ubuntu libturbojpeg 2.1.5 on a Ryzen 7 7435H. Two warm processes alternated 21 calls each; timing includes native buffer transfer but excludes rendering, IPC, decoding and OCR. Values are Rust → TurboJPEG. Pillow decoded both versions. Tesseract found the six expected labels per frame with either encoder, ignoring spaces; it also read some Canvas lines as extra characters in both versions. These four synthetic inputs do not establish general quality parity.
+
+| Input | Median ms | p95 ms | JPEG bytes | RGB PSNR dB |
+|---|---:|---:|---:|---:|
+| English UI, 17 px | 5.70 → 1.40 | 6.34 → 2.09 | 20,248 → 20,241 | 42.92 → 42.95 |
+| Chinese UI, 20 px | 5.82 → 1.38 | 6.51 → 1.94 | 19,971 → 19,929 | 43.03 → 43.03 |
+| Colored HUD, 26 px | 5.64 → 1.39 | 6.33 → 1.97 | 23,871 → 23,624 | 38.95 → 39.25 |
+| Canvas, 20 px and one-pixel lines | 6.16 → 1.66 | 7.18 → 2.05 | 55,138 → 52,819 | 32.93 → 33.21 |
 
 ### Shared Linux scaling path
 
