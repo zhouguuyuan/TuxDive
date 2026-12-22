@@ -11,6 +11,7 @@
 //!   under it is walked or listed.
 //! - Hidden subtrees (no SHOWING state) are skipped, and the walk is capped.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use freefall_client_core::plan::Mapping;
@@ -344,7 +345,7 @@ enum Scope<'a> {
         buses: HashMap<String, bool>,
     },
     // 局部遍历只接受原连接，且路径不能重复或与保留的树重叠。
-    Branch(HashSet<String>),
+    Branch(HashSet<Cow<'a, str>>),
 }
 
 struct Walk<'a> {
@@ -415,7 +416,7 @@ impl Walk<'_> {
                 || self.nodes + children.len() >= MAX_NODES
                 || children
                     .iter()
-                    .any(|c| c.bus != obj.bus || !seen.insert(c.path.clone())))
+                    .any(|c| c.bus != obj.bus || !seen.insert(Cow::Owned(c.path.clone()))))
         {
             return None;
         }
@@ -454,13 +455,11 @@ pub(crate) fn walk_branch(
     src: &mut dyn Source,
     target: TargetBinding,
     mapping: Mapping,
-    obj: &ObjRef,
+    (obj, info, value): (&ObjRef, NodeInfo, Option<String>),
     depth: usize,
     retained: usize,
-    seen: HashSet<String>,
+    seen: HashSet<Cow<'_, str>>,
 ) -> Option<(AxNode, Vec<Listed>)> {
-    let info = src.info(obj).ok()?;
-    let value = info.needs_text(false).then(|| src.text(obj, MAX_TEXT)).flatten();
     let mut walk = Walk {
         src,
         target,
@@ -666,6 +665,7 @@ pub mod tests {
         pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
         pub text_reads: Vec<ObjRef>,
         pub info_reads: Vec<ObjRef>,
+        pub guard_batches: Vec<Vec<ObjRef>>,
         pub acted: Vec<(String, ObjRef)>,
     }
 
@@ -865,6 +865,7 @@ pub mod tests {
             self.pids.get(bus).copied()
         }
         fn ancestors_readable(&mut self, objects: &[ObjRef]) -> bool {
+            self.guard_batches.push(objects.to_vec());
             objects.iter().all(|o| {
                 self.nodes
                     .get(o)

@@ -65,15 +65,19 @@ impl Snapshot {
         if depth >= atspi::MAX_DEPTH {
             return None;
         }
-        for edge in chain.windows(2).rev() {
-            let parent = self.object(edge[1]);
-            if !src.ancestors_readable(std::slice::from_ref(&parent)) {
-                return None;
-            }
-            let children = src.children(&parent).ok()?;
-            let child = self.object(edge[0]);
-            if children.iter().filter(|c| **c == child).count() != 1
-                || self.objects[edge[1]].child_count != i32::try_from(children.len()).ok()
+        // 只对上次可见的祖先并发读取状态和角色；子列表仍须沿实时父链逐层核验。
+        chain.reverse();
+        let lineage: Vec<_> = chain.iter().map(|&i| self.object(i)).collect();
+        if !lineage[..depth]
+            .chunks(atspi::BATCH)
+            .all(|batch| src.ancestors_readable(batch))
+        {
+            return None;
+        }
+        for (edge, &parent) in lineage.windows(2).zip(&chain) {
+            let children = src.children(&edge[0]).ok()?;
+            if children.iter().filter(|c| **c == edge[1]).count() != 1
+                || self.objects[parent].child_count != i32::try_from(children.len()).ok()
             {
                 return None;
             }
@@ -86,18 +90,41 @@ impl Snapshot {
                 .take_while(|o| o.parent.is_some_and(|p| p >= index))
                 .count();
         let retained = self.visited.checked_sub(end - index)?;
+        // GTK 常同时通知容器及其多级祖先的布局变化。复用刚核验的父链，合为一批。
+        let mut positions = Vec::new();
+        let mut batch = Vec::new();
+        for (i, obj) in chain.into_iter().zip(lineage).skip(1) {
+            if i == index {
+                batch.push(obj);
+            } else if let Some(pos) = paths
+                .iter()
+                .position(|(p, scope)| *scope == Change::Object && *p == obj.path)
+            {
+                self.unique(&obj.path)?;
+                paths.swap_remove(pos);
+                positions.push(i);
+                batch.push(obj);
+            }
+        }
+        let mut results = src.read_children(&batch);
+        let (info, value) = results.pop()??;
+        self.apply(positions, results)?;
         let mut seen = std::collections::HashSet::with_capacity(self.objects.len());
-        if self.objects.iter().any(|o| !seen.insert(o.path.clone())) {
+        if self
+            .objects
+            .iter()
+            .any(|o| !seen.insert(std::borrow::Cow::Borrowed(o.path.as_str())))
+        {
             return None;
         }
         for old in &self.objects[index + 1..end] {
-            seen.remove(&old.path);
+            seen.remove(old.path.as_str());
         }
         let (node, listed) = atspi::walk_branch(
             src,
             self.target,
             self.mapping,
-            &self.object(index),
+            (batch.last()?, info, value),
             depth,
             retained,
             seen,
@@ -179,13 +206,19 @@ impl Snapshot {
         if !guards.chunks(atspi::BATCH).all(|chunk| src.ancestors_readable(chunk)) {
             return None;
         }
-        let results = src.read_children(&batch);
+        self.apply(positions, src.read_children(&batch))
+    }
+
+    fn apply(&mut self, positions: Vec<usize>, results: Vec<Option<(atspi::NodeInfo, Option<String>)>>) -> Option<()> {
         if results.len() != positions.len() {
             return None;
         }
         for (mut index, result) in positions.into_iter().zip(results) {
             let (info, value) = result?;
-            if info.child_count != self.objects[index].child_count || (info.needs_text(false) && value.is_none()) {
+            if info.child_count.is_none()
+                || info.child_count != self.objects[index].child_count
+                || (info.needs_text(false) && value.is_none())
+            {
                 return None;
             }
             let mut node = info.into_node(value, false, self.target, self.mapping.region, self.mapping.frame)?;
@@ -464,6 +497,39 @@ mod tests {
             assert!(ax.observe(TARGET, REGION, FRAME).unwrap().is_none());
         }
         assert_eq!(ax.incremental_reads(), 4);
+    }
+
+    #[test]
+    fn layout_changes_share_the_branch_guard_batch_but_not_unrelated_siblings() {
+        let mut ax = form();
+        edit_panel(&mut ax, vec![node("/row")]);
+        ax.src.pending = local(&[("/w", Change::Object), ("/panel", Change::Branch)]);
+        ax.observe(TARGET, REGION, FRAME).unwrap().unwrap();
+        let root = node("/org/a11y/atspi/accessible/root");
+        assert_eq!(ax.src.guard_batches, [vec![root.clone(), node("/w")]]);
+        assert_eq!(
+            ax.src.info_reads,
+            [node("/w"), node("/panel"), node("/row"), node("/name")]
+        );
+
+        ax.src.guard_batches.clear();
+        edit_panel(&mut ax, vec![]);
+        ax.src.nodes.get_mut(&node("/go")).unwrap().0.name = "Refresh".into();
+        ax.src.pending = local(&[
+            ("/panel", Change::Branch),
+            ("/w", Change::Object),
+            ("/go", Change::Object),
+        ]);
+        let updated = ax.observe(TARGET, REGION, FRAME).unwrap().unwrap().into_owned();
+        assert_eq!(ax.src.guard_batches.len(), 2);
+        assert!(ax.src.guard_batches[1].contains(&node("/tail")));
+        assert_eq!(
+            updated,
+            atspi::read_tree(&mut ax.src, TARGET, ax.probe.as_ref(), REGION, FRAME)
+                .unwrap()
+                .0
+        );
+        assert_eq!(ax.incremental_reads(), 2);
     }
 
     #[test]
