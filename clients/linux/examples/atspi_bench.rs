@@ -203,6 +203,14 @@ fn changed_updates(
             .any(|e| e.value.as_deref() == Some("bench-secret"))
     );
 
+    // 确认改名真的触发了整列重排，而不只是收到了标签通知。
+    let resize = kind == "label" && std::env::var("TUXDIVE_BENCH_RESIZE").as_deref() == Ok("1");
+    let button_width = |rows: &[freefall_client_core::protocol::AxElement]| {
+        rows.iter()
+            .find(|e| e.title.as_deref() == Some("Action 1"))
+            .map(|e| e.w)
+    };
+    let mut last_width = resize.then(|| button_width(&initial_elements).expect("整列重排基准需要至少两行可见按钮"));
     let mut observed_ms = Vec::with_capacity(count);
     let mut full_ms = Vec::with_capacity(count);
     for revision in first_revision..first_revision + count {
@@ -249,6 +257,11 @@ fn changed_updates(
             _ => elements.iter().any(|e| e.title.as_deref() == Some(&expected_title)),
         };
         assert!(matches, "未读到预期变化：{revision}");
+        if let Some(width) = &mut last_width {
+            let current = button_width(&elements).expect("重排后第二行按钮消失");
+            assert_ne!(*width, current, "第二行按钮宽度未变化：{revision}");
+            *width = current;
+        }
         assert!(!elements.iter().any(|e| e.value.as_deref() == Some("bench-secret")));
     }
     (observed_ms, full_ms, ax.incremental_reads())

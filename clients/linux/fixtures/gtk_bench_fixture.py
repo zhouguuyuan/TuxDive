@@ -103,7 +103,11 @@ def main():
                 else:
                     extra.remove(toggle)
             else:
-                grid.get_child_at(2, 0).set_label("Updated" + suffix)
+                button = grid.get_child_at(2, 0)
+                button.set_label("Updated" + suffix)
+                if update == "label" and os.environ.get("TUXDIVE_BENCH_RESIZE") == "1":
+                    # 同一列的按钮随首行一起变宽或收窄，触发一组真实的布局通知。
+                    button.set_size_request(172 if revision % 2 else 128, -1)
             # 状态或正文改变不一定自动安排新帧，显式请求用于配对比较的绘制边界。
             win.queue_draw()
             revision += 1

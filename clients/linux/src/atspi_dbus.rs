@@ -52,7 +52,8 @@ fn local_change(msg: &zbus::Message) -> Option<Event> {
         _ => return None,
     }
     let scope = match member {
-        "BoundsChanged" | "VisibleDataChanged" => Change::Object,
+        "BoundsChanged" => Change::Bounds,
+        "VisibleDataChanged" => Change::Object,
         _ => {
             let body = msg.body();
             let (detail, _) = body.data().deserialize::<&str>().ok()?;
@@ -71,6 +72,9 @@ fn local_change(msg: &zbus::Message) -> Option<Event> {
     Some(Event::Path(header.path()?.to_string(), scope))
 }
 
+// 一列控件和几层容器可能一起重排。额外两批只容纳纯布局通知，不放宽结构事件的上限。
+const MAX_LAYOUT_PATHS: usize = 3 * BATCH;
+
 fn record_change(changes: &mut Changes, event: Option<Event>) {
     if *changes == Changes::Clean {
         *changes = Changes::Local {
@@ -82,7 +86,10 @@ fn record_change(changes: &mut Changes, event: Option<Event>) {
         return;
     };
     match event {
-        None => *changes = Changes::Full,
+        None => {
+            *changes = Changes::Full;
+            return;
+        }
         Some(Event::Cache) => *cache_changed = true,
         Some(Event::Path(path, scope)) => {
             if let Some((_, previous)) = paths.iter_mut().find(|(p, _)| *p == path) {
@@ -92,15 +99,24 @@ fn record_change(changes: &mut Changes, event: Option<Event>) {
                     (Change::Member, Change::Branch) | (Change::Branch, Change::Member)
                 ) {
                     *changes = Changes::Full;
-                } else {
-                    *previous = (*previous).max(scope);
+                    return;
                 }
-            } else if paths.len() < crate::atspi::BATCH {
+                *previous = (*previous).max(scope);
+            } else if paths.len() < MAX_LAYOUT_PATHS {
                 paths.push((path, scope));
             } else {
                 *changes = Changes::Full;
+                return;
             }
         }
+    }
+    // 也检查已存在路径的升级，以及最后才到的 Cache 通知，结果不依赖事件顺序。
+    if paths.len() > BATCH
+        && (*cache_changed
+            || paths.iter().any(|(_, c)| matches!(c, Change::Branch | Change::Member))
+            || paths.iter().filter(|(_, c)| *c != Change::Bounds).count() > BATCH)
+    {
+        *changes = Changes::Full;
     }
 }
 
@@ -646,6 +662,43 @@ mod tests {
         assert!(!calls.borrow().contains(&dirty[0]));
         assert!(check("/parent1").is_none());
         assert!(check("/child").is_none());
+    }
+
+    #[test]
+    fn extra_batches_only_accept_layout_paths_even_after_coalescing() {
+        let path = |i: usize, change| Some(Event::Path(format!("/item{i}"), change));
+        let layout = || {
+            let mut changes = Changes::Clean;
+            for i in 0..MAX_LAYOUT_PATHS {
+                record_change(&mut changes, path(i, Change::Bounds));
+            }
+            changes
+        };
+        let mut changes = layout();
+        for i in 0..BATCH {
+            record_change(&mut changes, path(i, Change::Object));
+            record_change(&mut changes, path(i, Change::Bounds));
+        }
+        assert!(matches!(&changes, Changes::Local { paths, .. } if paths.len() == MAX_LAYOUT_PATHS));
+        record_change(&mut changes, path(BATCH, Change::Leaf));
+        assert_eq!(changes, Changes::Full);
+        for event in [
+            path(MAX_LAYOUT_PATHS, Change::Bounds),
+            path(0, Change::Branch),
+            path(0, Change::Member),
+            Some(Event::Cache),
+            None,
+        ] {
+            let mut changes = layout();
+            record_change(&mut changes, event);
+            assert_eq!(changes, Changes::Full);
+        }
+        let mut changes = Changes::Clean;
+        record_change(&mut changes, path(0, Change::Branch));
+        for i in 1..=BATCH {
+            record_change(&mut changes, path(i, Change::Bounds));
+        }
+        assert_eq!(changes, Changes::Full);
     }
 
     #[test]

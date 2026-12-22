@@ -98,7 +98,7 @@ impl Snapshot {
                 batch.push(obj);
             } else if let Some(pos) = paths
                 .iter()
-                .position(|(p, scope)| *scope == Change::Object && *p == obj.path)
+                .position(|(p, scope)| matches!(scope, Change::Bounds | Change::Object) && *p == obj.path)
             {
                 self.unique(&obj.path)?;
                 paths.swap_remove(pos);
@@ -108,7 +108,7 @@ impl Snapshot {
         }
         let mut results = src.read_for_walk(&batch, atspi::Expansion::Branch);
         let (info, value) = results.pop()??;
-        self.apply(positions, results)?;
+        self.apply(&positions, results)?;
         let mut seen = std::collections::HashSet::with_capacity(self.objects.len());
         if self
             .objects
@@ -175,9 +175,8 @@ impl Snapshot {
             return None;
         }
         // 只允许上一轮确实可见、且在同一连接上唯一出现的对象。未知路径不可直接查询。
-        let mut batch = Vec::with_capacity(paths.len());
+        let mut dirty = Vec::with_capacity(paths.len());
         let mut positions = Vec::with_capacity(paths.len());
-        let mut ancestors = Vec::new();
         for (path, scope) in paths {
             let index = self.unique(&path)?;
             let object = &self.objects[index];
@@ -187,30 +186,36 @@ impl Snapshot {
             {
                 return None;
             }
-            let mut parent = object.parent;
-            while let Some(i) = parent {
-                if ancestors.contains(&i) {
-                    break;
-                }
-                ancestors.push(i);
-                parent = self.objects[i].parent;
-            }
             positions.push(index);
-            batch.push(atspi::ObjRef {
+            dirty.push(atspi::ObjRef {
                 bus: self.app.bus.clone(),
                 path,
             });
         }
-        // 祖先可能没有发出事件。先只读状态和角色，整条路径仍可见才允许请求属性和正文。
-        let guards: Vec<_> = ancestors.into_iter().map(|i| self.object(i)).collect();
-        self.apply(positions, src.read_changes(&guards, &batch)?)
+        // 每批重新核验祖先，不沿用上一批的可见性。任一批失败，observe 会丢弃整个快照。
+        for (indices, batch) in positions.chunks(atspi::BATCH).zip(dirty.chunks(atspi::BATCH)) {
+            let mut ancestors = Vec::new();
+            for &index in indices {
+                let mut parent = self.objects[index].parent;
+                while let Some(i) = parent {
+                    if ancestors.contains(&i) {
+                        break;
+                    }
+                    ancestors.push(i);
+                    parent = self.objects[i].parent;
+                }
+            }
+            let guards: Vec<_> = ancestors.into_iter().map(|i| self.object(i)).collect();
+            self.apply(indices, src.read_changes(&guards, batch)?)?;
+        }
+        Some(())
     }
 
-    fn apply(&mut self, positions: Vec<usize>, results: Vec<Option<atspi::NodeRead>>) -> Option<()> {
+    fn apply(&mut self, positions: &[usize], results: Vec<Option<atspi::NodeRead>>) -> Option<()> {
         if results.len() != positions.len() {
             return None;
         }
-        for (mut index, result) in positions.into_iter().zip(results) {
+        for (mut index, result) in positions.iter().copied().zip(results) {
             let (info, value) = result?;
             if info.child_count.is_none()
                 || info.child_count != self.objects[index].child_count
@@ -527,6 +532,54 @@ mod tests {
                 .0
         );
         assert_eq!(ax.incremental_reads(), 2);
+    }
+
+    #[test]
+    fn wide_layout_rechecks_each_batch_and_discards_a_partial_patch() {
+        let mut ax = form();
+        let buttons: Vec<_> = (0..=2 * atspi::BATCH).map(|i| node(&format!("/button{i}"))).collect();
+        for button in &buttons {
+            ax.src
+                .add(button.clone(), "push button", 43, "Button", [0; 4], vec![], None);
+            ax.src.nodes.get_mut(button).unwrap().0.child_count = Some(0);
+        }
+        edit_panel(&mut ax, buttons.clone());
+        ax.src.pending = Changes::Full;
+        ax.observe(TARGET, REGION, FRAME).unwrap().unwrap();
+        let since = ax.snapshot.as_ref().unwrap().since;
+        let layout = || Changes::Local {
+            paths: buttons.iter().map(|o| (o.path.clone(), Change::Bounds)).collect(),
+            cache_changed: false,
+        };
+        ax.src.info_reads.clear();
+        for (i, button) in buttons.iter().enumerate() {
+            ax.src.nodes.get_mut(button).unwrap().0.extents = Some([110, 110 + i as i32, 160, 20]);
+        }
+        ax.src.pending = layout();
+        let tree = ax.observe(TARGET, REGION, FRAME).unwrap().unwrap().into_owned();
+        assert_eq!(ax.src.info_reads, buttons);
+        assert_eq!(ax.src.guard_batches.len(), 3);
+        assert!(ax.src.guard_batches.iter().all(|batch| batch.contains(&node("/panel"))));
+        assert_eq!(ax.snapshot.as_ref().unwrap().since, since);
+        assert_eq!(
+            tree,
+            atspi::read_tree(&mut ax.src, TARGET, ax.probe.as_ref(), REGION, FRAME)
+                .unwrap()
+                .0
+        );
+
+        // 最后一批失效，必须回到根读取。未发通知的另一分支也应出现在新结果中。
+        ax.src.nodes.get_mut(&node("/go")).unwrap().0.name = "Changed".into();
+        ax.src.nodes.get_mut(buttons.last().unwrap()).unwrap().0.states.clear();
+        ax.src.pending = layout();
+        let tree = ax.observe(TARGET, REGION, FRAME).unwrap().unwrap().into_owned();
+        assert_eq!(ax.incremental_reads(), 1);
+        assert_eq!(
+            tree,
+            atspi::read_tree(&mut ax.src, TARGET, ax.probe.as_ref(), REGION, FRAME)
+                .unwrap()
+                .0
+        );
     }
 
     #[test]

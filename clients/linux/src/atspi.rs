@@ -191,6 +191,8 @@ impl NodeInfo {
 /// 只定位脏路径；同一路径收到多种通知时保留约束更强的范围。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Change {
+    /// 仅收到坐标变化。与其他通知合并时，必须保留更强的约束。
+    Bounds,
     Object,
     Leaf,
     /// 仅当该对象确实在本次替换的旧或新子树内时才能局部处理。
