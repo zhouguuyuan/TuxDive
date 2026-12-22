@@ -106,7 +106,7 @@ impl Snapshot {
                 batch.push(obj);
             }
         }
-        let mut results = src.read_children(&batch);
+        let mut results = src.read_for_walk(&batch, atspi::Expansion::Branch);
         let (info, value) = results.pop()??;
         self.apply(positions, results)?;
         let mut seen = std::collections::HashSet::with_capacity(self.objects.len());
@@ -569,6 +569,21 @@ mod tests {
                     .unwrap()
                     .0
             );
+        }
+    }
+
+    #[test]
+    fn branch_checks_the_batched_list_without_retrying_a_failed_or_inconsistent_read() {
+        for list in [Err("gone".into()), Ok(vec![]), Ok(vec![obj(":1.9", "/b")])] {
+            let mut ax = form();
+            // 若丢弃已收到的结果重查，FakeBus 会返回正常的 /row 并错误地接受补丁。
+            edit_panel(&mut ax, vec![node("/row")]);
+            ax.src.nodes.get_mut(&node("/panel")).unwrap().0.children = Some(list);
+            ax.observe(TARGET, REGION, FRAME).unwrap().unwrap();
+            assert_eq!(ax.incremental_reads(), 0);
+            assert!(ax.src.info_reads.contains(&node("/tail")));
+            assert!(!ax.src.info_reads.contains(&node("/row")));
+            assert!(!ax.src.info_reads.contains(&obj(":1.9", "/b")));
         }
     }
 

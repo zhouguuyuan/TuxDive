@@ -54,9 +54,15 @@ def main():
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         layout.pack_start(extra, False, False, 0)
         layout.pack_start(scroll, True, True, 0)
-        win.add(layout)
     else:
-        win.add(scroll)
+        layout = scroll
+    # 保持表单内容不变，单独测量深层容器的串行等待。
+    if os.environ.get("TUXDIVE_BENCH_NESTED") == "1":
+        for _ in range(14):
+            parent = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            parent.pack_start(layout, True, True, 0)
+            layout = parent
+    win.add(layout)
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
 

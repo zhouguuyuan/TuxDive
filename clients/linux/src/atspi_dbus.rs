@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
-use crate::atspi::{BATCH, Change, Changes, NodeInfo, NodeRead, ObjRef, Source, press_action_index};
+use crate::atspi::{BATCH, Change, Changes, Expansion, NodeInfo, NodeRead, ObjRef, Source, press_action_index};
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -315,7 +315,7 @@ impl DbusSource {
         })
     }
 
-    async fn read_attributes(&self, o: &ObjRef, mut info: NodeInfo) -> Result<NodeInfo, String> {
+    async fn read_attributes(&self, o: &ObjRef, mut info: NodeInfo, expand: Expansion) -> Result<NodeInfo, String> {
         let (b, p) = (o.bus.as_str(), o.path.as_str());
         if !info.readable(p == ROOT) {
             return Ok(info);
@@ -346,17 +346,34 @@ impl DbusSource {
             };
         }
         if info.has(COMPONENT) {
-            info.extents = self
-                .call_async::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                .await
-                .ok()
-                .map(|(x, y, w, h)| [x, y, w, h]);
+            let bounds = self.call_async::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,));
+            let result = if expand.needs_list(info.child_count) {
+                // 子列表与屏幕坐标互不依赖。先发子列表，避免它排在可能阻塞的坐标请求后面。
+                let (children, result) = join(self.read_child_refs(o), bounds).await;
+                info.children = Some(children);
+                result
+            } else {
+                bounds.await
+            };
+            info.extents = result.ok().map(|(x, y, w, h)| [x, y, w, h]);
         }
         Ok(info)
     }
 
-    async fn read_child(&self, obj: &ObjRef, guard: NodeInfo) -> Option<NodeRead> {
-        let info = self.read_attributes(obj, guard).await.ok()?;
+    async fn read_child_refs(&self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
+        let kids: Vec<(String, OwnedObjectPath)> =
+            self.call_async(&o.bus, &o.path, ACCESSIBLE, "GetChildren", &()).await?;
+        Ok(kids
+            .into_iter()
+            .map(|(bus, path)| ObjRef {
+                bus,
+                path: path.as_str().to_string(),
+            })
+            .collect())
+    }
+
+    async fn read_child(&self, obj: &ObjRef, guard: NodeInfo, expand: Expansion) -> Option<NodeRead> {
+        let info = self.read_attributes(obj, guard, expand).await.ok()?;
         let value = if info.needs_text(false) {
             self.call_async(&obj.bus, &obj.path, TEXT, "GetText", &(0i32, crate::atspi::MAX_TEXT))
                 .await
@@ -494,7 +511,10 @@ impl Source for DbusSource {
     }
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
-        zbus::block_on(async { self.read_attributes(o, self.read_guard(o).await?).await })
+        zbus::block_on(async {
+            self.read_attributes(o, self.read_guard(o).await?, Expansion::None)
+                .await
+        })
     }
 
     fn ancestors_readable(&mut self, objects: &[ObjRef]) -> bool {
@@ -504,27 +524,28 @@ impl Source for DbusSource {
     fn read_changes(&mut self, ancestors: &[ObjRef], dirty: &[ObjRef]) -> Option<Vec<Option<NodeRead>>> {
         zbus::block_on(async {
             let guards = change_guards(ancestors, dirty, |obj| self.read_guard(obj)).await?;
-            Some(join_all(dirty.iter().zip(guards).map(|(o, guard)| self.read_child(o, guard))).await)
+            let reads = dirty
+                .iter()
+                .zip(guards)
+                .map(|(o, guard)| self.read_child(o, guard, Expansion::None));
+            Some(join_all(reads).await)
         })
     }
 
     fn read_children(&mut self, objects: &[ObjRef]) -> Vec<Option<NodeRead>> {
-        zbus::block_on(join_all(
-            objects
-                .iter()
-                .map(|obj| async { self.read_child(obj, self.read_guard(obj).await.ok()?).await }),
-        ))
+        self.read_for_walk(objects, Expansion::None)
+    }
+
+    fn read_for_walk(&mut self, objects: &[ObjRef], expand: Expansion) -> Vec<Option<NodeRead>> {
+        let src = &*self;
+        zbus::block_on(join_all(objects.iter().enumerate().map(|(i, obj)| async move {
+            let guard = src.read_guard(obj).await.ok()?;
+            src.read_child(obj, guard, expand.for_index(i, objects.len())).await
+        })))
     }
 
     fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
-        let kids: Vec<(String, OwnedObjectPath)> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetChildren", &())?;
-        Ok(kids
-            .into_iter()
-            .map(|(bus, path)| ObjRef {
-                bus,
-                path: path.as_str().to_string(),
-            })
-            .collect())
+        zbus::block_on(self.read_child_refs(o))
     }
 
     fn text(&mut self, o: &ObjRef, max: i32) -> Option<String> {

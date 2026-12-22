@@ -144,6 +144,8 @@ pub struct NodeInfo {
     pub child_count: Option<i32>,
     /// Component.GetExtents in screen coordinates, when it has Component.
     pub extents: Option<[i32; 4]>,
+    /// 本次遍历与坐标一起读取的子列表。失败不重试，由遍历决定截断或回退。
+    pub children: Option<Result<Vec<ObjRef>, String>>,
 }
 
 impl NodeInfo {
@@ -211,6 +213,34 @@ pub enum Changes {
 /// 经过读取规则过滤的节点及其可选正文。
 pub type NodeRead = (NodeInfo, Option<String>);
 
+/// 每批只允许为一个确定会展开的节点取子列表。
+#[derive(Clone, Copy)]
+pub enum Expansion {
+    None,
+    /// 深度优先遍历下一个节点，已知叶子无需展开。
+    First,
+    /// 结构更新批次的最后一个节点。即使报告零个子节点也要核实删除。
+    Branch,
+}
+
+impl Expansion {
+    pub(crate) fn for_index(self, index: usize, len: usize) -> Self {
+        match self {
+            Self::First if index == 0 => self,
+            Self::Branch if index + 1 == len => self,
+            _ => Self::None,
+        }
+    }
+
+    pub(crate) fn needs_list(self, count: Option<i32>) -> bool {
+        match self {
+            Self::None => false,
+            Self::First => count != Some(0),
+            Self::Branch => true,
+        }
+    }
+}
+
 /// The D-Bus side of AT-SPI. The walk calls `text` only for nodes that are
 /// not password text.
 pub trait Source {
@@ -260,6 +290,10 @@ pub trait Source {
                 Some((info, value))
             })
             .collect()
+    }
+    /// 允许为本批下一个确定要展开的节点同步取子列表，不提前读取子节点内容。
+    fn read_for_walk(&mut self, objects: &[ObjRef], _expand: Expansion) -> Vec<Option<NodeRead>> {
+        self.read_children(objects)
     }
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
     /// Text interface contents, at most `max` characters.
@@ -390,10 +424,11 @@ impl Walk<'_> {
         obj: &ObjRef,
         depth: usize,
         parent: Option<usize>,
-        info: NodeInfo,
+        mut info: NodeInfo,
         value: Option<String>,
     ) -> Option<AxNode> {
         let child_count = info.child_count;
+        let children = info.children.take();
         let local = matches!(self.scope, Scope::Branch(_));
         if local && (self.nodes >= MAX_NODES || (info.needs_text(false) && value.is_none())) {
             return None;
@@ -410,13 +445,17 @@ impl Walk<'_> {
             child_count,
         });
         // 即使新计数为零，也核对发出结构事件的容器的实际子列表。
-        let branch_root = local && parent.is_none();
-        if (child_count == Some(0) && !branch_root) || depth == MAX_DEPTH || self.nodes == MAX_NODES {
+        let expansion = if local && parent.is_none() {
+            Expansion::Branch
+        } else {
+            Expansion::First
+        };
+        if !expansion.needs_list(child_count) || depth == MAX_DEPTH || self.nodes == MAX_NODES {
             return Some(a);
         }
         // 每个对象最多同时发送三个请求。先核对归属并扣除本批预算，
         // 再按原顺序递归；嵌套遍历不能透支已在途的节点。
-        let children = match self.src.children(obj) {
+        let children = match children.unwrap_or_else(|| self.src.children(obj)) {
             Ok(children) => children,
             Err(_) if local => return None,
             Err(_) => return Some(a),
@@ -442,7 +481,13 @@ impl Walk<'_> {
                 break;
             }
             self.nodes += batch.len();
-            let results = self.src.read_children(&batch);
+            // 深度优先：首个子树可能耗尽余量，其余兄弟尚不能提前展开。
+            let expand = if depth + 1 < MAX_DEPTH && self.nodes < MAX_NODES {
+                Expansion::First
+            } else {
+                Expansion::None
+            };
+            let results = self.src.read_for_walk(&batch, expand);
             if local && batch.len() != results.len() {
                 return None;
             }
@@ -726,6 +771,7 @@ pub mod tests {
                 interfaces,
                 child_count: None,
                 extents: Some(ext),
+                children: None,
             };
             self.nodes.insert(o, (info, kids, text.map(str::to_string)));
         }
@@ -974,6 +1020,21 @@ pub mod tests {
         };
         let (roots, listed) = read_tree(&mut bus, reused, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
         assert!(roots.is_empty() && listed.is_empty() && bus.info_reads.is_empty());
+    }
+
+    #[test]
+    fn only_the_next_container_can_request_children_with_bounds() {
+        let requests = |expand: Expansion, count| {
+            (0..BATCH)
+                .filter(|&i| expand.for_index(i, BATCH).needs_list(count))
+                .collect::<Vec<_>>()
+        };
+        assert!(requests(Expansion::None, Some(1)).is_empty());
+        assert!(requests(Expansion::First, Some(0)).is_empty());
+        assert_eq!(requests(Expansion::First, Some(1)), [0]);
+        assert_eq!(requests(Expansion::First, None), [0]);
+        assert_eq!(requests(Expansion::Branch, Some(0)), [BATCH - 1]);
+        assert_eq!(requests(Expansion::Branch, Some(1)), [BATCH - 1]);
     }
 
     #[test]
