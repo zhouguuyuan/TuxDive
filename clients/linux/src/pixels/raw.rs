@@ -35,9 +35,9 @@ impl RawFrame {
         let inside =
             x >= 0 && y >= 0 && w > 0 && h > 0 && x <= i64::from(self.width) - w && y <= i64::from(self.height) - h;
         let scale = pixels::scale_factor(w as u32, max_w);
-        // 原尺寸编码器要求连续行；缩小时直接从裁剪区域取样，越界补黑仍走画布。
+        // 原尺寸和缩小都按源行距读取裁剪区域，越界补黑仍走画布。
         let channels = usize::from(self.format.bits_per_pixel / 8);
-        let direct = inside && (scale == 1 && self.stride == w as usize * channels || (2..=4).contains(&scale));
+        let direct = inside && scale <= 4;
         let colors = match (direct, self.format) {
             (true, PixelFormat::BGRX) => Some((ColorType::Bgra, ColorType::Bgr)),
             (true, PixelFormat::RGBX) => Some((ColorType::Rgba, ColorType::Rgb)),
@@ -59,11 +59,11 @@ impl RawFrame {
                     pixels::scale::update::<4>(data, dims, self.stride, scale, [x as usize, y as usize], previous)
                 })
             };
-            let (bytes, color) = match &scaled {
-                Some(buf) => (buf.as_slice(), averaged),
-                None => (&data[..self.stride * h as usize], packed),
+            let (bytes, stride, color) = match &scaled {
+                Some(buf) => (buf.as_slice(), None, averaged),
+                None => (data, Some(self.stride), packed),
             };
-            let jpeg = pixels::encode_jpeg(bytes, width, height, color, pixels::JPEG_QUALITY)?;
+            let jpeg = pixels::encode_jpeg(bytes, width, height, stride, color, pixels::JPEG_QUALITY)?;
             return Ok((
                 Frame {
                     jpeg,

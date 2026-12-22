@@ -224,7 +224,7 @@ On 2026-12-19, release-build synthetic-frame time from read to RGB canvas (media
 
 ### Wayland JPEG encoding
 
-The desktop frontend defaults to a maximum width of 1280. At original size, contiguous BGR, RGB, BGRx and RGBx rows (including trailing alpha in place of `x`) go directly to the locked [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html) (`(MIT OR Apache-2.0) AND IJG`). At 2×, 3× and 4× downscaling, the client averages blocks directly from the source rows, including in-bounds crops and rows with padding. At 3840×2160 this avoids a 23.73 MiB full-resolution RGB buffer. The client still checks window ownership and validates the entire source frame before reading a crop. Regions requiring black borders, other pixel layouts and larger factors use the canvas path.
+The desktop frontend defaults to a maximum width of 1280. At original size, BGR, RGB, BGRx and RGBx rows (including trailing alpha in place of `x`) can have padding or come from an in-bounds crop. They go directly to the locked [jpeg-encoder 0.6.1](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/enum.ColorType.html) (`(MIT OR Apache-2.0) AND IJG`). At 2×, 3× and 4× downscaling, the client averages blocks directly from the source rows, including in-bounds crops and rows with padding. At 3840×2160 this avoids a 23.73 MiB full-resolution RGB buffer. The client still checks window ownership and validates the entire source frame before reading a crop. Regions requiring black borders, other pixel layouts and larger factors use the canvas path.
 
 From `clients/`, run the following commands. The first checks the packed layouts, odd dimensions, misaligned cropping, black padding, row padding, short frames, and ownership. The second compares complete JPEG bytes first, then alternates 21 measurements per path.
 
@@ -243,6 +243,31 @@ On 2026-12-19, synthetic BGRx, from in-memory frame to JPEG, median / p95 (ms), 
 | 2560×1440 → 1280×720 | 33.66 / 39.54 | 17.79 / 21.02 |
 
 The main gain is at 2× downscaling. Original-size encoding mainly saves memory; no stable tail-latency improvement was observed. We did not add [yuvutils-rs](https://github.com/awxkee/yuvutils-rs) (no separate YUV conversion is needed) or [fast_image_resize](https://github.com/Cykooz/fast_image_resize/) (it would need to reproduce the original integer averages and edge rules exactly). We also did not enable the encoder's optional `simd`: in an AVX2 versus original scalar encoding comparison on this machine, at quality 70 across 69 dimension × 4 layout combinations, 80 of 276 items differed in JPEG bytes. For the same batch of pixels with only the layout changed and scalar encoding retained, all 276 items matched the original RGB encoding byte-for-byte.
+
+### Byte-identical JPEG rows
+
+Both X11 and PipeWire use the encoder's [ImageBuffer](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/trait.ImageBuffer.html) interface. For each requested row, the client extends the three output planes once, then applies the library's [integer RGB conversion](https://docs.rs/jpeg-encoder/0.6.1/jpeg_encoder/fn.rgb_to_ycbcr.html) to disjoint slices. On x86-64 with AVX2 the compiler can vectorize just that loop; other CPUs run the same Rust code without requiring AVX2. The encoder's own `simd` feature stays off. The DCT, sampling, quality 70, entropy coding and complete JPEG framing are unchanged.
+
+The input starts at the crop origin and advances by the source stride, reading only the requested width. The final row needs no trailing padding. A 1280×720 in-bounds crop avoids a 2.64 MiB RGB canvas. This does not bypass the full-frame length check, ownership checks or X11 Private composition. Out-of-bounds crops still go through the black-backed canvas.
+
+From `clients/`, compare against the original `Encoder::encode` API, not just two callers of the new path:
+
+```bash
+cargo test --locked -j1 -p freefall-linux --lib -- pixels::jpeg:: portal_jpeg_matches_canvas
+cargo test --release --locked -j1 -p freefall-linux --lib -- jpeg_rows_cost jpeg_crop_cost --ignored --nocapture --test-threads=1
+```
+
+On 2026-12-21 (Ryzen 7 7435H), the earlier 69-size, four-layout comparison had **0 differences in 276 JPEGs** with the row adapter. The regular unit test covers widths 1–65 and 319×181; the larger comparison also included 960×540, 1280×720 and 1920×1080. Each timing below first checks complete JPEG equality, then alternates 21 measurements per path in one release binary. Median / p95 in ms, synthetic in-memory inputs, excluding capture, network and inference:
+
+| Input | Original | Row adapter |
+|---|---:|---:|
+| 960×540 BGR | 7.99 / 8.26 | 6.84 / 7.34 |
+| 1280×720 RGB | 12.27 / 12.85 | 10.48 / 12.42 |
+| 1920×1080 BGRx, high detail | 29.77 / 30.44 | 25.05 / 29.56 |
+| 1920×1080 RGBx, color blocks | 17.26 / 17.35 | 12.58 / 13.00 |
+| 1280×720 crop of padded 1080p BGRx, including original canvas copy | 13.63 / 13.96 | 11.23 / 11.42 |
+
+Reserving a quarter byte per pixel did not help consistently. [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo) 3.2.0 (IJG/BSD-style licenses), tested separately through Pillow with preconverted RGB, took 7.29 ms median on the detailed 1080p pattern and 3.77 ms on the block pattern. Both JPEGs decoded successfully but differed from the originals at quality 70 with 4:2:0 sampling. It would also add native dependencies to the Rust client. [VA-API](https://github.com/intel/libva) (MIT) failed to initialize on this host's NVIDIA render node; no hardware timing was possible. [NVENC](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html) does not output JPEG, and [nvJPEG](https://docs.nvidia.com/cuda/nvjpeg/index.html) would require an additional proprietary CUDA library. No extra runtime is required for the row adapter.
 
 ### Shared Linux scaling path
 

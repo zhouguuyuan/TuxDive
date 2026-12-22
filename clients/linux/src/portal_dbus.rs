@@ -1092,7 +1092,7 @@ mod tests {
                 reuse.then_some(area),
                 &ready,
             );
-            slot.lock()
+            slot.get_mut()
                 .unwrap()
                 .as_ref()
                 .unwrap()
@@ -1430,8 +1430,15 @@ mod tests {
                     f.encode(rect, cap, None).unwrap().jpeg
                 } else if k == 2 && padding == 0 && rect == f.full_rect() {
                     let half = half_size(&f.data, f.stride);
-                    pixels::encode_jpeg(&half, w / 2, h / 2, jpeg_encoder::ColorType::Bgr, pixels::JPEG_QUALITY)
-                        .unwrap()
+                    pixels::encode_jpeg(
+                        &half,
+                        w / 2,
+                        h / 2,
+                        None,
+                        jpeg_encoder::ColorType::Bgr,
+                        pixels::JPEG_QUALITY,
+                    )
+                    .unwrap()
                 } else {
                     f.canvas(rect)
                         .unwrap()
@@ -1466,6 +1473,25 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    #[ignore = "手动 release 基准：原尺寸带填充的裁剪，不请求真实桌面"]
+    fn jpeg_crop_cost() {
+        let frame = synthetic_frame(1920, 1080, PixelFormat::BGRX, 16);
+        let rect = [17, 9, 1280, 720];
+        compare_cost("1280x720 crop", ["canvas", "rows"], |direct| {
+            if direct {
+                frame.encode(rect, 0, None).unwrap().jpeg
+            } else {
+                let canvas = frame.canvas(rect).unwrap();
+                let mut jpeg = Vec::new();
+                jpeg_encoder::Encoder::new(&mut jpeg, pixels::JPEG_QUALITY)
+                    .encode(&canvas.rgb, 1280, 720, jpeg_encoder::ColorType::Rgb)
+                    .unwrap();
+                jpeg
+            }
+        });
     }
 
     #[test]
