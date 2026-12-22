@@ -56,7 +56,10 @@ pub struct X11 {
     root: Window,
     atoms: Atoms,
     require_local_pids: bool,
+    shm: RefCell<shm::Shm>,
 }
+
+mod shm;
 
 impl X11 {
     pub fn connect() -> Result<X11, String> {
@@ -78,6 +81,7 @@ impl X11 {
             root,
             atoms,
             require_local_pids: false,
+            shm: RefCell::default(),
         })
     }
 
@@ -271,21 +275,42 @@ impl X11 {
 
     /// 保留原始行布局，整屏无需先展开为 RGB。
     fn image(&self, drawable: u32, visual: u32, x: i16, y: i16, w: u16, h: u16) -> Result<RawFrame, String> {
-        let r = self
-            .conn
-            .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, w, h, !0)
-            .map_err(e)?
-            .reply()
-            .map_err(e)?;
-        let visual = if r.visual != x11rb::NONE { r.visual } else { visual };
-        let f = self.format(r.depth, visual)?;
-        let stride = pixels::x11_stride(w as u32, f.bits_per_pixel, self.scanline_pad(r.depth));
+        let shared = self.shm.borrow_mut().image(&self.conn, drawable, [x, y], [w, h]);
+        // A failed shared read (also a real BadMatch) repeats as GetImage, which reports it.
+        let pooled = shared.is_some();
+        let (depth, reply_visual, mut data) = match shared {
+            Some(image) => image,
+            None => {
+                let r = self
+                    .conn
+                    .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, w, h, !0)
+                    .map_err(e)?
+                    .reply()
+                    .map_err(e)?;
+                (r.depth, r.visual, r.data)
+            }
+        };
+        let visual = if reply_visual != x11rb::NONE {
+            reply_visual
+        } else {
+            visual
+        };
+        let f = self.format(depth, visual)?;
+        let stride = pixels::x11_stride(w as u32, f.bits_per_pixel, self.scanline_pad(depth));
+        // The server leaves row padding of a reused segment untouched; GetImage sends zeros.
+        let row = (usize::from(w) * usize::from(f.bits_per_pixel)).div_ceil(8);
+        if pooled && stride > row {
+            data.chunks_mut(stride).for_each(|r| {
+                let start = row.min(r.len());
+                r[start..].fill(0);
+            });
+        }
         Ok(RawFrame {
             width: w.into(),
             height: h.into(),
             stride,
             format: f,
-            data: r.data,
+            data,
         })
     }
 

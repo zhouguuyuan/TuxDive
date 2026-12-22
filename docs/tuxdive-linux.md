@@ -366,6 +366,26 @@ December 21, 2026, Ryzen 7 7435H, synthetic 1920×1080 BGRx, width cap 1280. Eac
 
 PipeWire compares the previous row algorithm with a rectangle, without a concurrent reader. Both X11 paths include an owned input copy and an eight-pixel black border. These are **processing times**, not capture or session latency: they exclude X server reads and region queries, PipeWire delivery, GPU synchronization, transport and inference. Separately, Xvfb exercised two real draws across window listings, a repeat and an unmap. A private PipeWire 1.6.2 daemon with a synthetic 320×180 source delivered four alternating frames with an 8×180 damage strip. This did not test a live Wayland desktop portal.
 
+### X11 shared-memory reads
+
+Every X11 image read (the full-screen root and each Private Composite pixmap) first tries [MIT-SHM](https://www.x.org/releases/X11R7.7/doc/xextproto/shm.html) 1.2. The client creates a close-on-exec `memfd`, maps it, passes the descriptor with `ShmAttachFd`, and asks `ShmGetImage` for the same drawable, rectangle and ZPixmap layout as `GetImage`. The server writes pixels into that segment rather than streaming them through the socket. After the reply arrives, the client copies the reported bytes into its own buffer, so later reads cannot alter a published frame. A reused segment keeps old bytes in row padding, where `GetImage` sends zeros, so the client clears that padding. The segment grows in whole MiB to the largest read size so far, for example about 32 MiB at 4K, and lives as long as the X connection.
+
+No permission, setting or authorization changes. Remote displays, servers without SHM 1.2 and failed attachments use `GetImage` for the rest of the connection. A failed shared read is repeated with `GetImage`, so real errors such as a rectangle outside a window still come from the server and never fall back to other pixels. Following x11rb's [shared-memory example](https://docs.rs/crate/x11rb-async/latest/source/examples/shared_memory_async.rs), the code enables x11rb's existing `shm` feature. Direct `memfd_create`, `ftruncate`, `mmap` and `munmap` calls avoid adding another crate.
+
+`shared_reads_match_get_image` compares shared and ordinary reads byte for byte for full and partial root reads, a window drawable, odd widths and a repeated size. It also checks that an invalid rectangle fails on both paths. It passed on isolated Xvfb servers at depths 24, 16 and 8. `shared_read_cost` alternates both paths 21 times on the root window after checking that the bytes match. December 21, 2026, Ryzen 7 7435H, isolated 3840×2160×24 Xvfb, release build (load average about 3 during the run). Median / p95 in milliseconds:
+
+| Root read into an owned buffer | `GetImage` | MIT-SHM |
+|---|---:|---:|
+| 1920×1080 | 4.48 / 6.21 | 2.41 / 2.95 |
+| 3840×2160 | 19.54 / 23.40 | 7.86 / 8.55 |
+
+Xvfb renders in system memory. On a GPU-backed server, the server may need to read pixels back from the GPU for either path. Reproduce from `clients/`:
+
+```bash
+FREEFALL_LINUX_E2E=1 xvfb-run -a -s '-screen 0 1280x800x16 -nolisten tcp' cargo test --locked -j1 -p freefall-linux --lib shared_reads_match_get_image -- --ignored
+FREEFALL_LINUX_E2E=1 xvfb-run -a -s '-screen 0 3840x2160x24 -nolisten tcp' cargo test --release --locked -j1 -p freefall-linux --lib shared_read_cost -- --ignored --nocapture
+```
+
 ### Private window composition
 
 X11 checks Damage after reading the target pixmaps and converts only the authorized intersection of each surviving BGRx/RGBx source directly into the black canvas. The same row conversion handles cropped PipeWire canvases. Unusual layouts keep the original RGB fallback. This reuses the existing SSSE3 and scalar converters rather than adding another [image library](https://github.com/image-rs/image). `private_paste_cost` measures one in-memory window with eight pixels of border, excluding X server reads and JPEG. From `clients/`, run `cargo test --release --locked -j1 -p freefall-linux --features pipewire --lib private_paste_cost -- --ignored --nocapture`. December 20, 2026, median / p95 in ms:
