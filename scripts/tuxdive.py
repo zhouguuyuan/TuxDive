@@ -41,7 +41,6 @@ MODE_LABELS = ["Dry run", "Guide", "Background", "Offline demo"]
 SPEECH = ["whisper:small", "whisper:turbo", "parakeet:v3", "canary:180m-flash"]
 DEFAULT_SETTINGS = {
     "mode": "dry-run",
-    "target": "",
     "width": 1280,
     "speech": "whisper:small",
     "speak": False,
@@ -191,10 +190,11 @@ class Job:
         except (OSError, ValueError):
             pass
 
-    def send(self, line):
+    def send(self, line, *, to_brain=False):
+        stream = (self.brain if to_brain else self.client).stdin
         try:
-            self.client.stdin.write(line + "\n")
-            self.client.stdin.flush()
+            stream.write(line + "\n")
+            stream.flush()
         except (OSError, ValueError):
             self.cancel()
 
@@ -236,11 +236,7 @@ class Job:
             raise RuntimeError(detail)
         self.post(request.get("kind", "log"), out.strip())
 
-    def session(self, request):
-        env = dict(os.environ, FREEFALL_OWNER_TOKEN=secrets.token_hex(32))
-        self.brain = spawn([*PY, "demo" if request["demo"] else "brain"], env, drain=True, job=self)
-        if self.cancelled.is_set():
-            return
+    def startup_message(self, timeout):
         ready_line = queue.Queue()
 
         def read_ready():
@@ -251,13 +247,32 @@ class Job:
 
         threading.Thread(target=read_ready, daemon=True).start()
         try:
-            line = ready_line.get(timeout=15)
+            line = ready_line.get(timeout=timeout)
         except queue.Empty:
-            raise RuntimeError("Brain startup timed out. Check Orchestra and terminal errors.") from None
+            raise RuntimeError("Task startup timed out. Check PraxisMesh in Diagnostics.") from None
         if not line:
-            raise RuntimeError("Brain did not start. Check the Orchestra URL and terminal errors.")
+            raise RuntimeError("Could not start the task.")
+        return json.loads(line)
+
+    def session(self, request):
+        env = dict(os.environ, FREEFALL_OWNER_TOKEN=secrets.token_hex(32))
+        demo = request["demo"]
+        self.brain = spawn([*PY, "demo" if demo else "task"], env, drain=True, job=self)
+        if self.cancelled.is_set():
+            return
+        if not demo:
+            self.send(json.dumps({"text": request["text"], "mode": request["mode"]}), to_brain=True)
+        # 应用匹配可能调用一次 decider（最多 30 秒），之后 Brain 才报告端口。
+        ready = self.startup_message(60)
+        if self.cancelled.is_set():
+            return
+        if target := ready.get("target"):
+            request = dict(request, target=target)
+            self.meta["target"] = target["label"]
+            self.post("log", "Matched app: " + target["label"])
+        elif not demo:
+            self.post("log", "No single app matched. Choose what to share in the system dialog.")
         threading.Thread(target=self._drain_stdout, args=(self.brain,), daemon=True).start()
-        ready = json.loads(line)
         env["FREEFALL_OWNER_BRAIN"] = f"ws://127.0.0.1:{int(ready['port'])}/v1/session"
         self.post("log", f"Planner: {ready['planner']}   Decider: {ready['decider']}")
         self.client = spawn([str(BIN / "tuxdive-session")], env, drain=True, job=self)
@@ -543,7 +558,7 @@ class Window(Gtk.ApplicationWindow):
         self.prepared_task = ""
         self.task_entry = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False, right_margin=8)
         self.task_buffer = self.task_entry.get_buffer()
-        example_text = "Describe a task, e.g. explain the options in the current window"
+        example_text = "Describe a task, e.g. summarize the article in my browser"
         self.task_entry.update_property(
             [Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.PLACEHOLDER], ["Task", example_text]
         )
@@ -580,26 +595,22 @@ class Window(Gtk.ApplicationWindow):
         self.mode = Gtk.DropDown.new_from_strings(MODE_LABELS)
         self.mode.update_property([Gtk.AccessibleProperty.LABEL], ["Run mode"])
         self.mode.connect("notify::selected", self.describe)
-        self.target = Gtk.Entry(hexpand=True)
-        self.target.update_property([Gtk.AccessibleProperty.LABEL], ["Share target"])
-        self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "computer-symbolic")
-        target_focus = Gtk.EventControllerFocus()
-        target_focus.connect("leave", self.changed)
-        self.target.add_controller(target_focus)
+        self.scope = label("", "caption")
+        self.scope.set_hexpand(True)
         self.demo_scope = style(row(7), "demo-scope")
         self.demo_scope.set_hexpand(True)
         self.demo_scope.append(icon("video-display", 16))
         self.demo_scope.append(style(Gtk.Label(label="Simulated screen"), "caption"))
         self.start = button("Start task", self.begin, "media-playback-start", "primary")
         self.start.set_tooltip_text("Start task (Ctrl+Enter)")
-        for item in (self.mode, self.target, self.demo_scope, self.start):
+        self.exit_demo = button("Exit demo", lambda _: self.select_mode("dry-run"), None, "flat")
+        for item in (self.scope, self.demo_scope, self.exit_demo, self.start):
             controls.append(item)
         composer.append(controls)
         self.invalid_entry = None
         self.input_error = label("", "input-error")
         self.input_error.set_visible(False)
         composer.append(self.input_error)
-        self.target.connect("changed", lambda entry: self.input_changed(entry, entry.get_text()))
         box.append(composer)
         info = row(9)
         info.append(style(icon("security-high", 16), "shield"))
@@ -616,7 +627,6 @@ class Window(Gtk.ApplicationWindow):
         self.resolution.set_tooltip_text("Adjust maximum screenshot width")
         self.width.connect("value-changed", self.update_width)
         self.update_width()
-        header.append(style(self.resolution, "resolution"))
         box.append(info)
 
         example = style(row(12), "example")
@@ -865,6 +875,17 @@ class Window(Gtk.ApplicationWindow):
         box = page(
             "Settings", "Mode, screenshot width, speech model, and read-aloud preference are saved on this device."
         )
+        options = style(column(12), "panel")
+        options.append(section("Task defaults", "preferences-system"))
+        for title, control in (("Run mode", self.mode), ("Screenshot width", self.resolution)):
+            line = row(12)
+            caption = label(title)
+            caption.set_hexpand(True)
+            line.append(caption)
+            line.append(control)
+            options.append(line)
+        options.append(label("Dry run sends no input. Background performs real actions in the matched app.", "caption"))
+        box.append(options)
         models = style(column(12), "panel")
         models.append(section("Models and decisions", "preferences-system"))
         for role, name in (
@@ -877,7 +898,7 @@ class Window(Gtk.ApplicationWindow):
             models.append(line)
         models.append(
             label(
-                "The Orchestra gateway only allows 127.0.0.1 and can be set with TUXDIVE_ORCHESTRA_URL."
+                "PraxisMesh locates the local Orchestra gateway on 127.0.0.1. "
                 "The app does not store API keys or switch models automatically.",
                 "caption",
             )
@@ -910,7 +931,7 @@ class Window(Gtk.ApplicationWindow):
     def diagnostics_tab(self):
         box = page(
             "Diagnostics",
-            "Check local dependencies and the Orchestra connection. No screen or microphone data is collected.",
+            "Check local dependencies and the PraxisMesh gateway. No screen or microphone data is collected.",
         )
         bar = section("Check results", "utilities-system-monitor")
         self.check = button("Run diagnostics", self.diagnose, "view-refresh", "primary")
@@ -942,7 +963,6 @@ class Window(Gtk.ApplicationWindow):
 
     def apply_settings(self, settings):
         self.select_mode(settings["mode"])
-        self.target.set_text(settings["target"])
         self.width.set_value(settings["width"])
         self.speech.set_selected(SPEECH.index(settings["speech"]))
         self.speak.set_active(settings["speak"])
@@ -951,7 +971,6 @@ class Window(Gtk.ApplicationWindow):
     def current_settings(self):
         return {
             "mode": MODES[self.mode.get_selected()],
-            "target": self.target.get_text().strip(),
             "width": self.width.get_value_as_int(),
             "speech": SPEECH[self.speech.get_selected()],
             "speak": self.speak.get_active(),
@@ -1127,8 +1146,6 @@ class Window(Gtk.ApplicationWindow):
             self.prepared_task = item["task"]
             self.task_buffer.set_text(self.prepared_task)
             mode = item.get("mode", "dry-run")
-            if mode != "demo":
-                self.target.set_text(item.get("target", ""))
             self.select_mode(mode)
             self.changed()
             self.stack.set_visible_child_name("task")
@@ -1189,26 +1206,18 @@ class Window(Gtk.ApplicationWindow):
 
     def describe(self, *_):
         mode = MODES[self.mode.get_selected()]
-        # 离线模式不展示上次的真实应用名，也不覆盖切回时要用的目标。
         self.demo_scope.set_visible(mode == "demo")
-        self.target.set_visible(mode != "demo")
-        self.resolution.set_visible(mode != "demo")
-        self.target.set_sensitive(not self.job and mode != "demo")
-        self.target.set_placeholder_text(
-            "Required: app name or pid:N"
-            if mode == "background"
-            else "App name or pid:N; leave blank to share the screen"
-        )
-        if mode != "background" and self.invalid_entry is self.target:
-            self.set_input_error(None)
+        self.exit_demo.set_visible(mode == "demo")
+        self.scope.set_visible(mode != "demo")
+        self.scope.set_text(f"{MODE_LABELS[self.mode.get_selected()]} · Automatic app selection")
         self.changed()
         note = {
             "dry-run": "No input will be sent.",
             "guide": "Guidance only. No input will be sent.",
-            "background": "Acts in the selected app. Requires a system stop shortcut.",
+            "background": "Acts in the automatically matched app. Requires a system stop shortcut.",
         }.get(mode)
         self.hint.set_text(
-            f"{note} Orchestra may send tasks and shared frames to a remote model and incur charges."
+            f"{note} PraxisMesh may send tasks and shared frames to a remote model and incur charges."
             if note
             else "This demo uses a simulated screen and does not call a model."
         )
@@ -1306,8 +1315,6 @@ class Window(Gtk.ApplicationWindow):
 
     def set_input_error(self, field):
         if previous := self.invalid_entry:
-            if previous is self.target:
-                self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, None)
             previous.reset_state(Gtk.AccessibleState.INVALID)
             previous.reset_property(Gtk.AccessibleProperty.DESCRIPTION)
         self.invalid_entry = field
@@ -1315,12 +1322,8 @@ class Window(Gtk.ApplicationWindow):
         self.task_warning.set_visible(field is self.task_entry)
         if field is None:
             return
-        message = (
-            "Enter a task first." if field is self.task_entry else "Background mode requires an app name or pid:N."
-        )
+        message = "Enter a task first."
         self.input_error.set_text(message)
-        if field is self.target:
-            self.target.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "dialog-warning-symbolic")
         field.update_state([Gtk.AccessibleState.INVALID], [int(Gtk.AccessibleInvalidState.TRUE)])
         field.update_property([Gtk.AccessibleProperty.DESCRIPTION], [message])
         field.grab_focus()
@@ -1329,22 +1332,20 @@ class Window(Gtk.ApplicationWindow):
         mode = MODES[self.mode.get_selected()]
         draft = self.task_buffer.props.text
         task = draft.strip()
-        target = None if mode == "demo" else self.target.get_text().strip() or None
-        if not task or (mode == "background" and not target):
-            self.set_input_error(self.target if task else self.task_entry)
+        if not task:
+            self.set_input_error(self.task_entry)
             return
         self.prepared_task = draft
-        scope = target or ("Simulated screen" if mode == "demo" else "Screen")
+        scope = "Simulated screen" if mode == "demo" else "Finding an open app…"
         self.log(f"{MODE_LABELS[self.mode.get_selected()]} · {scope}\n{task}")
         self.launch(
             dict(
                 mode="dry-run" if mode == "demo" else mode,
                 demo=mode == "demo",
-                private=target,
                 text=task,
                 width=self.width.get_value_as_int(),
             ),
-            meta={"task": task, "mode": mode, "target": target or ""},
+            meta={"task": task, "mode": mode, "target": ""},
         )
 
     def dictate(self, _):
@@ -1450,6 +1451,7 @@ class Window(Gtk.ApplicationWindow):
             self.mode,
             self.mic,
             self.demo,
+            self.exit_demo,
             self.resolution,
             self.task_entry,
             self.history_box,
@@ -1459,7 +1461,6 @@ class Window(Gtk.ApplicationWindow):
             self.check,
         ):
             control.set_sensitive(on)
-        self.target.set_sensitive(on and MODES[self.mode.get_selected()] != "demo")
 
     # ------------------------------------------------------------------ events
 
@@ -1588,8 +1589,13 @@ class Window(Gtk.ApplicationWindow):
 
     def show_diagnostics(self, text):
         checks = []
-        for name in ("tuxdive-session", "freefall-portal", "freefall", "orchestra"):
-            path = shutil.which(name) if name == "orchestra" else (str(BIN / name) if (BIN / name).exists() else None)
+        for name in ("tuxdive-session", "freefall-portal", "freefall", "praxismesh"):
+            if name == "praxismesh":
+                path = shutil.which(
+                    name, path=os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local/bin")])
+                )
+            else:
+                path = str(BIN / name) if (BIN / name).exists() else None
             checks.append(f"{name}: {path or 'Not found'}")
         checks.append(f"spd-say: {shutil.which('spd-say') or 'Not found'}")
         checks.append(f"xdg-open: {shutil.which('xdg-open') or 'Not found'}")

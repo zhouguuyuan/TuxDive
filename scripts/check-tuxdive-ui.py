@@ -160,11 +160,10 @@ def history_safety(ui, window):
     window.clear_all.emit("clicked")
     dialog().get_default_widget().emit("clicked")
     assert window.history and window.history == ui["load_history"]()
-    window.target.set_text("原来的真实应用")
     window.history_box.get_row_at_index(0).get_child().get_first_child().get_next_sibling().emit("clicked")
     dialog().emit("response", Gtk.ResponseType.YES)
     assert window.task_buffer.props.text == "待保存任务" and window.demo_scope.get_visible()
-    assert window.target.get_text() == "原来的真实应用" and not window.target.get_visible()
+    assert "target" not in window.current_settings() and not window.scope.get_visible()
     window.launch.assert_not_called()
 
 
@@ -253,11 +252,17 @@ def check(directory=None):
         assert window.compact and window.sidebar.get_width() < 100
         view = window.stack.get_visible_child()
         assert view.get_hadjustment().get_upper() <= view.get_hadjustment().get_page_size()
+        assert not hasattr(window, "target") and not window.mode.get_mapped()
+        assert not window.resolution.get_mapped() and window.scope.get_mapped()
+        window.nav["settings"].emit("clicked")
+        await_paint(GLib, window, "Task defaults", window.mode)
         window.resolution.popup()
         await_paint(GLib, window, "Width popover", window.width)
         window.width.set_value(960)
         window.resolution.popdown()
         assert window.resolution.get_label() == "960 px" and ui["load_settings"]()["width"] == 960
+        window.nav["task"].emit("clicked")
+        await_paint(GLib, window, "Task only", window.task_entry)
         editor = window.task_entry
         editor.grab_focus()
         assert not editor.get_accepts_tab() and not window.on_key(None, Gdk.KEY_Return, 0, 0)
@@ -280,37 +285,31 @@ def check(directory=None):
         editor.emit("insert-at-cursor", "  ")
         assert window.input_error.get_visible() and window.demo.get_mapped()
         assert not window.buffer.get_char_count()
-        window.target.grab_focus()
-        window.target.set_text("上次的应用")
-        assert ui["load_settings"]()["target"] == "" and window.input_error.get_visible()
-        window.task_entry.grab_focus()
-        assert ui["load_settings"]()["target"] == "上次的应用"
+        assert "target" not in ui["load_settings"]()
         window.demo.emit("clicked")
         window.launch.assert_not_called()
         assert not window.input_error.get_visible() and window.invalid_entry is None
-        assert (
-            window.demo_scope.get_visible() and not window.target.get_visible() and not window.resolution.get_visible()
-        )
-        assert not window.target.get_sensitive() and "does not call a model" in window.hint.get_text()
+        assert window.demo_scope.get_visible() and not window.scope.get_visible()
+        assert window.exit_demo.get_visible() and "does not call a model" in window.hint.get_text()
         text = window.task_buffer.props.text + "\n\n  <b>原文</b>\nyes\nc_123 ok=false"
         window.task_buffer.set_text(text)
         assert window.on_key(None, Gdk.KEY_Return, 0, Gdk.ModifierType.CONTROL_MASK)
         window.launch.assert_called_once()
         request = window.launch.call_args.args[0]
         assert request["text"] == window.launch.call_args.kwargs["meta"]["task"] == text
-        assert request["demo"] and request["private"] is None and request["mode"] == "dry-run"
+        assert request["demo"] and "target" not in request and "private" not in request and request["mode"] == "dry-run"
         window.launch.reset_mock()
+        window.exit_demo.emit("clicked")
+        assert window.current_settings()["mode"] == "dry-run"
         window.select_mode("background")
-        assert not window.demo_scope.get_visible() and window.target.get_visible() and window.resolution.get_visible()
-        assert window.target.get_text() == "上次的应用"
-        window.target.set_text("")
-        previous_log = window.buffer.get_char_count()
+        assert not window.demo_scope.get_visible() and window.scope.get_visible()
+        assert "Background" in window.scope.get_text()
+        window.task_buffer.set_text("帮我整理下载目录里的文件")
         window.start.emit("clicked")
-        await_paint(GLib, window, "Background target error", window.input_error)
-        assert window.invalid_entry is window.target and window.get_focus().is_ancestor(window.target)
-        assert window.buffer.get_char_count() == previous_log > 0
-        window.target.set_text(" ")
-        assert window.input_error.get_visible()
+        window.launch.assert_called_once()
+        request = window.launch.call_args.args[0]
+        assert request == {"mode": "background", "demo": False, "width": 960, "text": "帮我整理下载目录里的文件"}
+        window.launch.reset_mock()
         window.select_mode("guide")
         assert not window.input_error.get_visible() and window.invalid_entry is None
         window.launch.assert_not_called()
@@ -379,7 +378,7 @@ def check(directory=None):
         window.history_search.set_text("")
         expander.get_next_sibling().emit("clicked")
         assert window.nav["task"].get_active() and window.task_buffer.props.text == "示例任务"
-        assert window.target.get_text() == "示例应用" and window.current_settings()["mode"] == "guide"
+        assert "target" not in window.current_settings() and window.current_settings()["mode"] == "guide"
         window.launch.assert_not_called()
         window.reset.emit("clicked")
         assert window.current_settings() == ui["DEFAULT_SETTINGS"]

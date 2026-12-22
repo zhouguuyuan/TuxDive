@@ -20,21 +20,46 @@ def desktop_config(demo=False):
     )
 
 
-async def brain(demo):
+NO_APP = "No single open app matches this task. Name the app in your task, or close unrelated instances."
+
+
+async def select_app(request, cfg, choose=None):
+    """只凭任务文本选应用。Background 必须唯一命中；其余模式改由用户在系统对话框中选屏幕。"""
+    from .app_target import choose_app
+
+    task, mode = request.get("text"), request.get("mode")
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("Enter a task first.")
+    app = await (choose or choose_app)(task, cfg)
+    if app is None:
+        if mode == "background":
+            raise ValueError(NO_APP)
+        return None
+    return {"pid": app.pid, "start_time": app.start_time, "label": app.names[0]}
+
+
+async def brain(demo, *, automatic=False):
     from .cli import exit_with_app
     from .server import Hub, listen, take_owner_token, ws_logger
 
     token = take_owner_token()
     if not token:
         raise RuntimeError("Start the session from TuxDive")
-    exit_with_app()
+    cfg = desktop_config(demo)
+    target = None
     if not demo:
         os.environ["TUXDIVE_ORCHESTRA_URL"] = gateway().removesuffix("/v1")
-    cfg = desktop_config(demo)
+        if automatic:
+            # 在 exit_with_app 接管 stdin 之前读取界面发来的唯一一行请求。
+            request = json.loads(sys.stdin.buffer.readline())
+            if not isinstance(request, dict):
+                raise ValueError("Enter a task first.")
+            target = await select_app(request, cfg)
+    exit_with_app()
     hub = Hub(cfg, owner_token=token)
     async with listen(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None], logger=ws_logger()) as server:
         port = server.sockets[0].getsockname()[1]
-        print(json.dumps(dict(port=port, planner=cfg.provider, decider=cfg.decider)), flush=True)
+        print(json.dumps(dict(port=port, planner=cfg.provider, decider=cfg.decider, target=target)), flush=True)
         await asyncio.Future()
 
 
@@ -107,9 +132,11 @@ if __name__ == "__main__":
                 print(asyncio.run(dictate(model)))
             case ["brain"] | ["demo"]:
                 asyncio.run(brain(sys.argv[1] == "demo"))
+            case ["task"]:
+                asyncio.run(brain(False, automatic=True))
             case ["status"]:
                 print(json.dumps(status(), ensure_ascii=False, indent=1))
             case _:
-                raise ValueError("Expected brain, demo, status or dictate MODEL")
+                raise ValueError("Expected task, brain, demo, status or dictate MODEL")
     except Exception as exc:
         sys.exit(str(exc) or type(exc).__name__)

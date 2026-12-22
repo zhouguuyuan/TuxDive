@@ -18,6 +18,7 @@ from freefall.types import Frame
 @pytest.mark.parametrize(
     "url",
     [
+        "",
         "http://localhost:9",
         "http://127.0.0.1:65536",
         "http://127.0.0.1:0",
@@ -33,15 +34,65 @@ def test_gateway_rejects_other_destinations(monkeypatch, url):
 
 def test_discovery(monkeypatch):
     monkeypatch.delenv("TUXDIVE_ORCHESTRA_URL", raising=False)
+    monkeypatch.setattr(orchestra, "_command_path", lambda name: "/tmp/praxismesh")
 
     def locate(args, **kw):
-        assert args == ["orchestra", "url"]
-        return "http://127.0.0.1:8888/\n"
+        assert args == ["/tmp/praxismesh", "orchestra", "status"]
+        assert kw["stderr"] is orchestra.subprocess.DEVNULL
+        return '{"status":"ready","running":true,"url":"http://127.0.0.1:8888"}'
 
     monkeypatch.setattr(orchestra.subprocess, "check_output", locate)
     assert orchestra.gateway() == "http://127.0.0.1:8888/v1"
     with pytest.raises(ConfigError):
         get_provider("orchestra:other")
+
+
+def test_discovery_falls_back_only_when_praxismesh_is_missing(monkeypatch):
+    monkeypatch.delenv("TUXDIVE_ORCHESTRA_URL", raising=False)
+    monkeypatch.setattr(orchestra, "_command_path", lambda name: None)
+
+    def locate(args, **kw):
+        assert args == ["orchestra", "url"]
+        assert kw["stderr"] is orchestra.subprocess.DEVNULL
+        return "http://127.0.0.1:8888/\n"
+
+    monkeypatch.setattr(orchestra.subprocess, "check_output", locate)
+    assert orchestra.gateway() == "http://127.0.0.1:8888/v1"
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        '{"status":"starting","running":true,"url":"http://127.0.0.1:8888"}',
+        '{"status":"ready","running":false,"url":"http://127.0.0.1:8888"}',
+        '{"status":"ready","running":true,"url":"http://localhost:8888"}',
+        "not json",
+    ],
+)
+def test_discovery_does_not_fall_back_after_praxismesh_is_found(monkeypatch, status):
+    monkeypatch.delenv("TUXDIVE_ORCHESTRA_URL", raising=False)
+    monkeypatch.setattr(orchestra, "_command_path", lambda name: "/tmp/praxismesh")
+    monkeypatch.setattr(orchestra.subprocess, "check_output", lambda *args, **kwargs: status)
+
+    with pytest.raises(ConfigError):
+        orchestra.gateway()
+
+
+def test_discovery_adds_local_bin_to_command_search(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin")
+    seen = {}
+
+    def locate(name, *, path):
+        seen["name"] = name
+        seen["path"] = path
+        return "/home/test/.local/bin/praxismesh"
+
+    monkeypatch.setattr(orchestra.shutil, "which", locate)
+    assert orchestra._command_path("praxismesh") == "/home/test/.local/bin/praxismesh"
+    assert seen == {
+        "name": "praxismesh",
+        "path": "/usr/bin:" + orchestra.os.path.expanduser("~/.local/bin"),
+    }
 
 
 def test_desktop_roles(monkeypatch):

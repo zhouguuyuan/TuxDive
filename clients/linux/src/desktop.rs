@@ -20,10 +20,38 @@ use serde_json::json;
 struct Request {
     mode: String,
     text: String,
-    private: Option<String>,
+    target: Option<Selection>,
     width: u32,
     #[serde(default)]
     demo: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    pid: u32,
+    start_time: u64,
+    label: String,
+}
+
+impl Selection {
+    fn verify(&self, actual: Option<freefall_client_core::privacy::TargetBinding>) -> Result<(), String> {
+        if actual.is_some_and(|t| t.pid == self.pid && t.start_time == self.start_time) {
+            Ok(())
+        } else {
+            Err("The app closed or restarted. Start the task again.".into())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_apps() -> Result<(), String> {
+    let apps: Vec<_> = freefall_linux::running_apps()?
+        .into_iter()
+        .map(|app| json!({"pid": app.binding.pid, "start_time": app.binding.start_time, "names": app.names}))
+        .collect();
+    println!("{}", json!(apps));
+    Ok(())
 }
 
 fn emit(kind: &str, message: &str) {
@@ -83,6 +111,10 @@ impl Control {
 }
 
 fn run() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--apps") {
+        return list_apps();
+    }
     let brain = std::env::var(owner::BRAIN_ENV).map_err(|_| "launch from TuxDive")?;
     let token = owner::from_env(&brain).ok_or("missing app identity")?;
     let mut line = String::new();
@@ -95,18 +127,15 @@ fn run() -> Result<(), String> {
     if mode == Mode::Drive {
         return Err("Drive is disabled until takeover and key release are verified".into());
     }
-    if request.demo && (mode != Mode::DryRun || request.private.is_some()) {
+    if request.demo && (mode != Mode::DryRun || request.target.is_some()) {
         return Err("The offline demo requires a simulated screen and dry run mode".into());
-    }
-    if mode == Mode::Background && request.private.is_none() {
-        return Err("Background requires a private target".into());
     }
     freefall_linux::pixels::set_frame_width(request.width);
     let a = Args {
         brain,
         text: Some(request.text),
         mode,
-        private: request.private,
+        private: request.target.as_ref().map(|app| app.label.clone()),
         fake: false,
         seconds: 300,
         yes: false,
@@ -134,23 +163,38 @@ fn run() -> Result<(), String> {
             |s| emit("log", &s),
         );
     }
-    emit(
-        "log",
-        "Connecting to your desktop. Review the sharing and shortcut prompts…",
-    );
-    let real = real_backends(mode, a.private.as_deref())?;
+    // 已匹配的应用在建立会话时重新核验，关闭或 PID 复用不会退化为全屏共享。
+    // 未匹配时只有只读模式可由用户在系统对话框中选择屏幕；Background 必须绑定单个应用。
+    let (real, mut scope) = match &request.target {
+        Some(app) => {
+            emit(
+                "log",
+                &format!("Choose the {} window if your desktop asks to share it.", app.label),
+            );
+            let real = real_backends(mode, Some(&format!("pid:{}", app.pid)))?;
+            app.verify(real.target)?;
+            let scope = format!(
+                "Share only windows and accessible elements from {} (PID {})",
+                app.label, app.pid
+            );
+            (real, scope)
+        }
+        None if mode == Mode::Background => {
+            return Err("Background needs one matched app. Nothing was shared.".into());
+        }
+        None => {
+            emit("log", "Choose a screen in your desktop's sharing dialog.");
+            (real_backends(mode, None)?, "Share the selected screen".to_string())
+        }
+    };
     let stop = match real.stop_shortcut {
         Some(key) => format!("Stop shortcut: {key}"),
         None => "System shortcut unavailable. Use Stop in TuxDive.".into(),
     };
     let monitor = require_monitor(mode, real.monitor).map_err(|e| with_cause(e, real.monitor_error))?;
-    let scope = match &a.private {
-        Some(app) if std::env::var_os("TUXDIVE_CANVAS_ENDPOINT_FILE").is_some() => format!(
-            "Share only windows and accessible elements from {app}. On X11, also check the selected local browser page for Canvas geometry"
-        ),
-        Some(app) => format!("Share only windows and accessible elements from {app}"),
-        None => "Share the selected screen".into(),
-    };
+    if request.target.is_some() && std::env::var_os("TUXDIVE_CANVAS_ENDPOINT_FILE").is_some() {
+        scope.push_str(". On X11, also check the selected local browser page for Canvas geometry");
+    }
     let action = if mode == Mode::Background {
         "This will perform real actions in the background."
     } else {
@@ -198,5 +242,28 @@ fn main() {
     if let Err(e) = run() {
         emit("error", &e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use freefall_client_core::privacy::TargetBinding;
+
+    #[test]
+    fn selected_app_must_still_be_the_same_process() {
+        let app = Selection {
+            pid: 42,
+            start_time: 7,
+            label: "Editor".into(),
+        };
+        assert!(app.verify(Some(TargetBinding { pid: 42, start_time: 7 })).is_ok());
+        for stale in [
+            None,
+            Some(TargetBinding { pid: 42, start_time: 8 }),
+            Some(TargetBinding { pid: 41, start_time: 7 }),
+        ] {
+            assert!(app.verify(stale).is_err());
+        }
     }
 }

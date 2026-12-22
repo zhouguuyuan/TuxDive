@@ -221,6 +221,9 @@ pub fn real_backends(mode: Mode, private: Option<&str>) -> Result<Real, String> 
 }
 
 #[cfg(target_os = "linux")]
+pub use linux::running_apps;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use freefall_client_core::backend::{Accessibility, AxAction, Input};
@@ -257,6 +260,21 @@ mod linux {
                 })
             })
             .collect()
+    }
+
+    /// 只枚举应用身份，不读取控件、抓屏或申请输入权限。最终绑定时再核验启动时间。
+    pub fn running_apps() -> Result<Vec<Candidate>, String> {
+        let mut apps = match display::detect(&|k| std::env::var(k).ok()) {
+            DisplayServer::None => return Err("No graphical session".into()),
+            DisplayServer::X11 => x11::X11::connect()?.candidates(&ProcProbe),
+            DisplayServer::Wayland => Vec::new(),
+        };
+        match atspi_dbus::DbusSource::connect() {
+            Ok(mut src) => apps.extend(atspi_candidates(&mut src, &ProcProbe, None)),
+            Err(e) if apps.is_empty() => return Err(format!("Cannot discover open apps: {e}")),
+            Err(_) => {} // X11 仍须在建立会话时独立验证窗口进程。
+        }
+        Ok(target::merge(apps))
     }
 
     pub fn build(mode: Mode, private: Option<&str>) -> Result<Real, String> {
