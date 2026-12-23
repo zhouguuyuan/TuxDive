@@ -1,11 +1,11 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from freefall import app_target, desktop
 from freefall.app_target import App, choose_app, infer_app, local_target
-from freefall.decide.base import Answer
 
 FIREFOX = App(10, 1, ("firefox", "Firefox"))
 GEDIT = App(11, 2, ("gedit",))
@@ -14,15 +14,19 @@ APPS = [FIREFOX, GEDIT, GIMP]
 CFG = SimpleNamespace(decider="structured:orchestra:sub")
 
 
-def decider(monkeypatch, choice, confidence=None, probabilities=None):
+def model(monkeypatch, reply):
     seen = {}
 
     class Fake:
-        async def decide(self, questions, *, text="", images=(), state=None):
-            seen.update(question=questions[0], text=text, images=images)
-            return [Answer("app", "choice", choice=choice, confidence=confidence, probabilities=probabilities)]
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            seen.update(messages=messages, images=images)
+            yield reply
 
-    monkeypatch.setattr(app_target, "get_decider", lambda spec, cfg: Fake())
+    def provider(spec, cfg):
+        seen["spec"] = spec
+        return Fake()
+
+    monkeypatch.setattr(app_target, "get_provider", provider)
     return seen
 
 
@@ -45,7 +49,7 @@ def test_local_match_needs_no_model():
     ],
 )
 def test_clear_task_skips_model(monkeypatch, task, name):
-    monkeypatch.setattr(app_target, "get_decider", lambda *_: pytest.fail("unexpected model call"))
+    monkeypatch.setattr(app_target, "get_provider", lambda *_: pytest.fail("unexpected model call"))
     target = App(20, 2, (name,))
     assert asyncio.run(choose_app(task, CFG, lambda: [GEDIT, target])) is target
 
@@ -61,28 +65,43 @@ def test_local_hints_must_agree():
 
 
 def test_model_chooses_among_open_app_names_only(monkeypatch):
-    seen = decider(monkeypatch, "gimp-2.10 / GNU Image Manipulation Program", probabilities=None)
+    seen = model(monkeypatch, '```json\n{"app": 3, "confidence": 0.92}\n```')
     assert asyncio.run(infer_app("帮我修一下这张照片的红眼", APPS, CFG)) is GIMP
-    question = seen["question"]
-    assert question.options[-1] == "unknown" and "firefox / Firefox" in question.options
-    assert seen["text"] == "帮我修一下这张照片的红眼" and not seen["images"]
+    system, user = seen["messages"]
+    payload = json.loads(user.content)
+    assert seen["spec"] == "orchestra:sub" and not seen["images"]
+    assert payload == {
+        "apps": "1. firefox / Firefox\n2. gedit\n3. gimp-2.10 / GNU Image Manipulation Program",
+        "task": "帮我修一下这张照片的红眼",
+    }
+    assert "10" not in user.content.replace("gimp-2.10", "")  # 不发送 PID 或启动时间
 
 
-@pytest.mark.parametrize(
-    "choice,confidence,probabilities",
-    [
-        ("unknown", None, None),
-        ("gedit", 0.5, None),
-        ("gedit", None, {"gedit": 0.4}),
-    ],
-)
-def test_uncertain_answers_select_nothing(monkeypatch, choice, confidence, probabilities):
-    decider(monkeypatch, choice, confidence, probabilities)
+@pytest.mark.parametrize("reply", ['{"app":0,"confidence":0.9}', '{"app":2,"confidence":0.5}'])
+def test_uncertain_answers_select_nothing(monkeypatch, reply):
+    model(monkeypatch, reply)
     assert asyncio.run(infer_app("解释当前窗口", APPS, CFG)) is None
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "I cannot tell.",
+        '{"app":4,"confidence":0.9}',
+        '{"app":"2","confidence":0.9}',
+        '{"app":true,"confidence":0.9}',
+        '{"app":2}',
+        '{"app":1,"confidence":0.9} {"app":2,"confidence":0.9}',
+    ],
+)
+def test_unreadable_answers_fail_clearly(monkeypatch, reply):
+    model(monkeypatch, reply)
+    with pytest.raises(RuntimeError, match="unreadable"):
+        asyncio.run(infer_app("写一段笔记", APPS, CFG))
+
+
 def test_duplicate_instances_are_not_guessed(monkeypatch):
-    decider(monkeypatch, "gedit")
+    model(monkeypatch, '{"app":1,"confidence":0.95}')
     assert asyncio.run(infer_app("写一段笔记", [GEDIT, App(13, 4, ("gedit",))], CFG)) is None
 
 
