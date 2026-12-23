@@ -23,34 +23,48 @@ from ._tesseract import OCRWorker
 
 _EDGE = [0] * 96 + [255] * 160
 _CHANGE = [0] * 25 + [255] * 231
+_NONZERO = [0] + [255] * 255
 _WORD_LIMIT = 32
+
+
+def _dilate(mask: Image.Image) -> Image.Image:
+    # 仅用于 0/255 掩码。3×3 内哪怕只有一个白点，均值也至少为 28；
+    # 非零即等同于 MaxFilter(3)，无需逐点做通用排序。
+    return mask.filter(ImageFilter.BoxBlur(1)).point(_NONZERO)
 
 
 def _regions(mask: Image.Image, size: tuple[int, int]) -> list[list[int]]:
     # 仅在缩略图上做连通域。密集纹理不等同于数百个控件。
     w, h = mask.size
-    bits = bytearray(mask.tobytes())
+    # 二值掩码四周补零，水平段不会跨行，上下两行也总能安全地探测。
+    stride = w + 2
+    bits = bytearray(mask.crop((-1, -1, w + 1, h + 1)).tobytes())
     if bits.count(255) > w * h // 3:
         return []
     boxes = []
-    for i, active in enumerate(bits):
-        if not active:
-            continue
-        stack = [i]
-        bits[i] = 0
-        left = right = i % w
-        top = bottom = i // w
+    cursor = 0
+    while (seed := bits.find(255, cursor)) != -1:
+        cursor = seed + 1
+        stack = [(seed, cursor)]
+        left = right = seed % stride - 1
+        top = bottom = seed // stride - 1
         count = 0
         while stack:
-            j = stack.pop()
-            y, x = divmod(j, w)
-            count += 1
-            left, right = min(left, x), max(right, x)
-            bottom = max(bottom, y)
-            for k in (j - 1 if x else j, j + 1 if x + 1 < w else j, j - w, j + w):
-                if 0 <= k < len(bits) and bits[k]:
-                    bits[k] = 0
-                    stack.append(k)
+            start, stop = stack.pop()
+            # 只查与父段正交相邻的列。找到交点后，整段一次计数并清零。
+            while (hit := bits.find(255, start, stop)) != -1:
+                a = bits.rfind(0, 0, hit) + 1
+                b = bits.find(0, hit)
+                length = b - a
+                bits[a:b] = b"\0" * length
+                count += length
+                y, x = divmod(a, stride)
+                x -= 1  # 去掉左侧补零列
+                left, right = min(left, x), max(right, x + length - 1)
+                bottom = max(bottom, y - 1)
+                stack.append((a - stride, b - stride))
+                stack.append((a + stride, b + stride))
+                start = b
         if count < 12 or right - left < 3 or bottom - top < 2:
             continue
         if (right - left + 1) * (bottom - top + 1) > w * h * 0.85:
@@ -226,11 +240,11 @@ def _analyze(
     small = gray.resize((max(1, round(size[0] * scale)), max(1, round(size[1] * scale))), Image.Resampling.BILINEAR)
     edges = small.filter(ImageFilter.FIND_EDGES)
     ImageDraw.Draw(edges).rectangle((0, 0, edges.width - 1, edges.height - 1), outline=0)
-    mask = edges.point(_EDGE).filter(ImageFilter.MaxFilter(3))
-    data = {"source": "pixels", "regions": _regions(mask, size)}
+    mask = edges.point(_EDGE)
+    data = {"source": "pixels", "regions": _regions(_dilate(mask), size)}
     if previous is not None and previous.size == small.size:
         diff = ImageChops.difference(previous, small).point(_CHANGE)
-        data["changes"] = _regions(diff.filter(ImageFilter.MaxFilter(3)), size)
+        data["changes"] = _regions(_dilate(diff), size)
     if lang:
         data.update(_read_words(gray, lang, prior_ocr, worker))
     return data, small

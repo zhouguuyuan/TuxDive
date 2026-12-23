@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from freefall.brain.prompt import build_context
 from freefall.capture.canvas import CanvasVision
-from freefall.capture.visual import VisualObserver, visual_lines
+from freefall.capture.visual import VisualObserver, _dilate, _regions, visual_lines
 from freefall.types import Frame
 
 FONT = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
@@ -34,6 +34,33 @@ def observe(frame, *, platform="linux", **kw):
 
 def overlaps(a, b):
     return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+
+
+def test_binary_dilation_matches_max_filter_including_edges():
+    from PIL import ImageFilter
+
+    for pattern in range(1 << 9):
+        mask = Image.frombytes("L", (3, 3), bytes(255 if pattern & (1 << i) else 0 for i in range(9)))
+        assert _dilate(mask) == mask.filter(ImageFilter.MaxFilter(3))
+
+
+def test_regions_keep_diagonals_and_wrapped_rows_separate():
+    mask = Image.new("L", (24, 12))
+    draw = ImageDraw.Draw(mask)
+    # 两块恰好 12 个像素，只在斜角相接。最右一块也不能与下一行左边相连。
+    for box in ((0, 0, 3, 2), (4, 3, 7, 5), (20, 0, 23, 2), (20, 9, 23, 11)):
+        draw.rectangle(box, fill=255)
+    assert _regions(mask, (48, 24)) == [[0, 0, 8, 6], [40, 0, 8, 6], [8, 6, 8, 6], [40, 18, 8, 6]]
+
+
+def test_regions_follow_split_and_rejoined_runs_once():
+    mask = Image.new("L", (24, 12))
+    draw = ImageDraw.Draw(mask)
+    draw.rectangle((2, 2, 18, 8), outline=255)
+    draw.line((9, 2, 9, 8), fill=255)
+    assert _regions(mask, mask.size) == [[2, 2, 17, 7]]
+    draw.rectangle((0, 0, 23, 5), fill=255)
+    assert _regions(mask, mask.size) == []
 
 
 def test_canvas_without_accessibility_gets_layout_regions(monkeypatch):

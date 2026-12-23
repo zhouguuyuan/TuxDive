@@ -55,9 +55,12 @@ def run_brain(demo, *, automatic=False):
 
         cfg = desktop_config(demo)
         if discovery is not None:
-            # 仅真实任务预载请求模块，不建立连接，也不等到首次选应用才导入。
+            # 在网关查询期间加载请求模块和首帧所需的解码器，不连接、不采集。
+            from PIL import Image
+
             from .providers import _http  # noqa: F401
 
+            Image.preinit()
             os.environ["TUXDIVE_ORCHESTRA_URL"] = discovery.result().removesuffix("/v1")
 
     async def serve():
