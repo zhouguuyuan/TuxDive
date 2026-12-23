@@ -26,13 +26,13 @@ import math
 import re
 import time
 import wave
-from typing import Protocol
-
-import httpx
+from typing import TYPE_CHECKING, Protocol
 
 from ..config import Config, split_spec
-from ..providers._http import _safe_error_text, client
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
+
+if TYPE_CHECKING:
+    import httpx
 
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
@@ -142,6 +142,8 @@ class OpenAITranscription:
         return not self._key and self.vendor not in KEYLESS_VENDORS
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
+        from ..providers._http import _safe_error_text, client
+
         if self.key_missing:
             raise MissingSTTKey(self.name)
         t0 = time.perf_counter()
@@ -152,7 +154,7 @@ class OpenAITranscription:
             headers={"authorization": f"Bearer {self._key}"} if self._key else {},
             data=data,
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
-            timeout=httpx.Timeout(30.0),
+            timeout=30.0,
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
@@ -182,6 +184,8 @@ class GeminiTranscription:
         return not self._key
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
+        from ..providers._http import _safe_error_text, client
+
         if self.key_missing:
             raise MissingSTTKey(self.name)
         audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
@@ -202,7 +206,7 @@ class GeminiTranscription:
             f"{self.base_url}/models/{self.model}:generateContent",
             headers={"x-goog-api-key": self._key, "content-type": "application/json"},
             json=payload,
-            timeout=httpx.Timeout(30.0),
+            timeout=30.0,
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
@@ -226,6 +230,8 @@ def loopback_url(url: str) -> str:
     Only literal 127.0.0.0/8 or ::1 pass: a name such as "localhost" could be
     pointed elsewhere in /etc/hosts, and anything else would send the audio
     off the Mac."""
+    import httpx
+
     try:
         u = httpx.URL(url)
     except Exception as exc:
@@ -259,11 +265,15 @@ class LocalWhisper(OpenAITranscription):
         return False  # a Whisper server on this Mac takes no key
 
     def _client(self) -> httpx.AsyncClient:
+        import httpx
+
         return httpx.AsyncClient(
             trust_env=False, follow_redirects=False, timeout=httpx.Timeout(self.timeout_s, connect=2.0)
         )
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
+        import httpx
+
         from .sources import resample
 
         t0 = time.perf_counter()
@@ -311,6 +321,8 @@ async def probe_local(base_url: str, timeout_s: float = 1.0) -> str:
 
     Asks for a tiny GET (the model list when the server has one, else its
     front page); sends no audio. Same loopback, no-redirect, no-proxy rules."""
+    import httpx
+
     try:
         base = loopback_url(base_url)
     except LocalURLError as exc:
@@ -361,6 +373,8 @@ class DeepSeekTranscription:
         return not self._key
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
+        from ..providers._http import _safe_error_text, client
+
         if self.key_missing:
             raise MissingSTTKey(self.name)
         # Checked before upload: a longer recording would only come back as an
@@ -372,7 +386,7 @@ class DeepSeekTranscription:
             f"{self.base_url}/v1/tools/asr",
             headers={"authorization": f"Bearer {self._key}"},
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
-            timeout=httpx.Timeout(30.0),
+            timeout=30.0,
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:

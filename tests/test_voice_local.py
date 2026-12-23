@@ -396,7 +396,7 @@ def test_cloud_transcription_gets_the_language_too(monkeypatch):
         urls.append(base_url)
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    monkeypatch.setattr("freefall.audio.stt.client", fake_client)
+    monkeypatch.setattr("freefall.providers._http.client", fake_client)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-0000000000000000")
     cfg = Config(stt="openai:gpt-4o-mini-transcribe", stt_language="pt-BR")
     cfg.stt_language = normalize_language(cfg.stt_language)

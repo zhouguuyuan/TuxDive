@@ -95,6 +95,24 @@ def test_discovery_adds_local_bin_to_command_search(monkeypatch):
     }
 
 
+def test_offline_brain_setup_does_not_load_http_client():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # pytest 本身已加载 httpx；在新解释器内检查真实导入路径。
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from freefall import desktop
+assert 'asyncio' not in sys.modules
+from freefall.server import Hub
+hub = Hub(desktop.desktop_config(demo=True), owner_token='x' * 64)
+assert 'httpx' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-I", "-c", script, str(Path(__file__).resolve().parents[1] / "src")], check=True)
+
+
 def test_discovery_overlaps_setup_without_inheriting_owner_token(monkeypatch):
     import os
     import threading
@@ -118,7 +136,7 @@ def test_discovery_overlaps_setup_without_inheriting_owner_token(monkeypatch):
     monkeypatch.setattr(desktop, "gateway", discover)
     monkeypatch.setattr(desktop, "desktop_config", configure)
     with pytest.raises(ConfigError, match="gateway not ready"):
-        asyncio.run(desktop.brain(False, automatic=True))
+        desktop.run_brain(False, automatic=True)
 
 
 def test_desktop_roles(monkeypatch):

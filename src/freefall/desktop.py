@@ -1,6 +1,5 @@
 """GTK 启动的独占 Brain；不复用其他进程的默认端口。"""
 
-import asyncio
 import json
 import os
 import sys
@@ -38,33 +37,47 @@ async def select_app(request, cfg, choose=None):
     return {"pid": app.pid, "start_time": app.start_time, "label": app.names[0]}
 
 
-async def brain(demo, *, automatic=False):
+def run_brain(demo, *, automatic=False):
+    from concurrent.futures import ThreadPoolExecutor
+
     from ._owner import take_owner_token
 
     token = take_owner_token()
     if not token:
         raise RuntimeError("Start the session from TuxDive")
-    # 先移除身份凭据，再让网关查询与服务模块加载并行。每次任务仍重新确认网关状态。
-    discovery = None if demo else asyncio.get_running_loop().run_in_executor(None, gateway)
-    from .cli import exit_with_app
-    from .server import Hub, listen, ws_logger
+    # 每次启动都重新确认网关；先移除凭据，再让查询覆盖 asyncio 和服务模块的导入。
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        discovery = None if demo else pool.submit(gateway)
+        import asyncio
 
-    cfg = desktop_config(demo)
-    target = None
-    if discovery is not None:
-        os.environ["TUXDIVE_ORCHESTRA_URL"] = (await discovery).removesuffix("/v1")
-        if automatic:
+        from .cli import exit_with_app
+        from .server import Hub, listen, ws_logger
+
+        cfg = desktop_config(demo)
+        if discovery is not None:
+            # 仅真实任务预载请求模块，不建立连接，也不等到首次选应用才导入。
+            from .providers import _http  # noqa: F401
+
+            os.environ["TUXDIVE_ORCHESTRA_URL"] = discovery.result().removesuffix("/v1")
+
+    async def serve():
+        target = None
+        if automatic and not demo:
             # 在 exit_with_app 接管 stdin 之前读取界面发来的唯一一行请求。
             request = json.loads(sys.stdin.buffer.readline())
             if not isinstance(request, dict):
                 raise ValueError("Enter a task first.")
             target = await select_app(request, cfg)
-    exit_with_app()
-    hub = Hub(cfg, owner_token=token)
-    async with listen(hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None], logger=ws_logger()) as server:
-        port = server.sockets[0].getsockname()[1]
-        print(json.dumps(dict(port=port, planner=cfg.provider, decider=cfg.decider, target=target)), flush=True)
-        await asyncio.Future()
+        exit_with_app()
+        hub = Hub(cfg, owner_token=token)
+        async with listen(
+            hub.websocket, "127.0.0.1", 0, max_size=8 << 20, origins=[None], logger=ws_logger()
+        ) as server:
+            port = server.sockets[0].getsockname()[1]
+            print(json.dumps(dict(port=port, planner=cfg.provider, decider=cfg.decider, target=target)), flush=True)
+            await asyncio.Future()
+
+    asyncio.run(serve())
 
 
 def _orchestra_models(url):
@@ -111,6 +124,8 @@ def status():
 
 
 async def dictate(spec):
+    import asyncio
+
     from .audio.local_speech import is_local, problem
     from .audio.sources import mic_chunks
     from .audio.stt import make_stt
@@ -133,11 +148,13 @@ if __name__ == "__main__":
     try:
         match sys.argv[1:]:
             case ["dictate", model]:
+                import asyncio
+
                 print(asyncio.run(dictate(model)))
             case ["brain"] | ["demo"]:
-                asyncio.run(brain(sys.argv[1] == "demo"))
+                run_brain(sys.argv[1] == "demo")
             case ["task"]:
-                asyncio.run(brain(False, automatic=True))
+                run_brain(False, automatic=True)
             case ["status"]:
                 print(json.dumps(status(), ensure_ascii=False, indent=1))
             case _:
