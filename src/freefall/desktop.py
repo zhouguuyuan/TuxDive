@@ -61,6 +61,10 @@ def run_brain(demo, *, automatic=False):
             from .providers import _http  # noqa: F401
 
             Image.preinit()
+            if not discovery.done():
+                # HTTPX 到首次创建传输层时才导入 httpcore；只在仍等待网关时预加载。
+                import httpcore  # noqa: F401
+
             os.environ["TUXDIVE_ORCHESTRA_URL"] = discovery.result().removesuffix("/v1")
 
     async def serve():

@@ -108,7 +108,7 @@ from freefall import desktop
 assert 'asyncio' not in sys.modules
 from freefall.server import Hub
 hub = Hub(desktop.desktop_config(demo=True), owner_token='x' * 64)
-assert 'httpx' not in sys.modules
+assert 'httpx' not in sys.modules and 'httpcore' not in sys.modules
 """
     subprocess.run([sys.executable, "-I", "-c", script, str(Path(__file__).resolve().parents[1] / "src")], check=True)
 
