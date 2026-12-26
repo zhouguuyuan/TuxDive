@@ -44,6 +44,31 @@ def test_binary_dilation_matches_max_filter_including_edges():
         assert _dilate(mask) == mask.filter(ImageFilter.MaxFilter(3))
 
 
+def test_sparse_dilation_preserves_full_frame_density_and_coordinates(monkeypatch):
+    from freefall.capture import visual
+
+    processed = []
+
+    def record(mask):
+        processed.append(mask.size)
+        return _dilate(mask)
+
+    monkeypatch.setattr(visual, "_dilate", record)
+    size = (103, 67)
+    mask = Image.new("L", (32, 20))
+    assert visual._dilated_regions(mask, size) == []
+    assert not processed
+    for box in ((0, 0, 3, 2), (28, 17, 31, 19), (9, 8, 12, 10)):
+        mask = Image.new("L", (32, 20))
+        ImageDraw.Draw(mask).rectangle(box, fill=255)
+        expected = _regions(_dilate(mask), size)
+        assert expected and visual._dilated_regions(mask, size) == expected
+    assert processed == [(5, 4), (5, 4), (6, 5)]
+    ImageDraw.Draw(mask).rectangle((0, 0, 31, 19), outline=255)
+    assert visual._dilated_regions(mask, size) == _regions(_dilate(mask), size)
+    assert processed[-1] == mask.size
+
+
 def test_regions_keep_diagonals_and_wrapped_rows_separate():
     mask = Image.new("L", (24, 12))
     draw = ImageDraw.Draw(mask)

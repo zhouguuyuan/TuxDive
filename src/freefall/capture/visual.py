@@ -33,6 +33,21 @@ def _dilate(mask: Image.Image) -> Image.Image:
     return mask.filter(ImageFilter.BoxBlur(1)).point(_NONZERO)
 
 
+def _dilated_regions(mask: Image.Image, size: tuple[int, int]) -> list[list[int]]:
+    bounds = mask.getbbox()
+    if not bounds:
+        return []
+    left, top, right, bottom = bounds
+    w, h = mask.size
+    if (right - left) * (bottom - top) > w * h // 2:
+        return _regions(_dilate(mask), size)
+    # 3×3 扩张最多多出一圈。放回原画布后再统计密度、筛选连通域和缩放坐标。
+    box = max(0, left - 1), max(0, top - 1), min(w, right + 1), min(h, bottom + 1)
+    expanded = Image.new("L", mask.size)
+    expanded.paste(_dilate(mask.crop(box)), box)
+    return _regions(expanded, size)
+
+
 def _regions(mask: Image.Image, size: tuple[int, int]) -> list[list[int]]:
     # 仅在缩略图上做连通域。密集纹理不等同于数百个控件。
     w, h = mask.size
@@ -241,10 +256,10 @@ def _analyze(
     edges = small.filter(ImageFilter.FIND_EDGES)
     ImageDraw.Draw(edges).rectangle((0, 0, edges.width - 1, edges.height - 1), outline=0)
     mask = edges.point(_EDGE)
-    data = {"source": "pixels", "regions": _regions(_dilate(mask), size)}
+    data = {"source": "pixels", "regions": _dilated_regions(mask, size)}
     if previous is not None and previous.size == small.size:
         diff = ImageChops.difference(previous, small).point(_CHANGE)
-        data["changes"] = _regions(_dilate(diff), size)
+        data["changes"] = _dilated_regions(diff, size)
     if lang:
         data.update(_read_words(gray, lang, prior_ocr, worker))
     return data, small
